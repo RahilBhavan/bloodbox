@@ -1,0 +1,442 @@
+/// Large files: threads work on pieces of them at the same time, and lines that no command touches are
+/// passed over in bulk. This needs a script that treats each line for itself.
+namespace sed
+
+/// What makes a line worth a closer look: that a regular expression matches it, or its number.
+@derive(Copy)
+enum Cue {
+    Find { k: u64, not: bool }
+    Line { n: u64 }
+    Step { first: u64, step: u64 }
+    /// From one number to another.
+    Lines { n: u64, to: u64 }
+    /// The range of command `at` is open, or hasn't begun and the line has at least the number `n`.
+    Open { at: u64, n: u64 }
+}
+
+/// What the script allows.
+struct Plan {
+    /// Whether each line stands for itself.
+    alone: bool = false
+    /// Whether every line that no cue points at stays as it is.
+    skips: bool = true
+    /// Whether line numbers matter.
+    counts: bool = false
+    cues: kit.Few<Cue>
+    /// The regular expressions of the cues, for searching through many lines.
+    quick: Vec<kit.Regex>
+}
+
+const FOREVER: u64 = 0xFFFFFFFFFFFFFFFF
+
+fn Plan.find(mut p: Plan, s: Script, re: u64, not: bool) {
+    let r = s.shelf.at(re)[0].by_line(s.end)
+    if r is .Some(quick) {
+        p.quick.push(quick)
+        p.cues.push(.Find { k: p.quick.len() - 1, not })
+    } else {
+        p.skips = false
+    }
+}
+
+/// Finds out what the script allows. Where it is certain which regular expression an empty one stands for,
+/// that is put in its place.
+fn Plan.of(mut s: Script) -> Plan {
+    let p = Plan { cues: kit.Few.new(Cue.Line { n: 0 }), quick: [] }
+    p.alone = true
+    let known = LATEST
+    // Commands before this one are in a block.
+    let inside: u64 = 0
+    for k in 0..s.commands.len() {
+        let c = s.commands.at(k)
+        if c.code == ':' || c.code == '}' {
+            known = LATEST
+            continue
+        }
+        let cue: Option<Cue> = .None
+        let always = false
+        // The regular expression that every line is held against.
+        let looks = LATEST
+        let range = !(c.second is .None)
+        match c.first {
+            .None => { always = true }
+            .Line { n } => {
+                p.counts = true
+                match c.second {
+                    .None => { cue = .Some(Cue.Line { n }) }
+                    .Line { n: to } => { cue = .Some(Cue.Lines { n, to }) }
+                    .Last => { cue = .Some(Cue.Lines { n, to: FOREVER }) }
+                    _ => {
+                        p.alone = false
+                        cue = .Some(Cue.Open { at: k, n })
+                    }
+                }
+            }
+            .Step { first, step } => {
+                p.counts = true
+                cue = .Some(Cue.Step { first, step })
+            }
+            // Whoever passes over lines never gets to the last one.
+            .Last => ()
+            .Match { re } => {
+                looks = if re == LATEST { known } else { re }
+                if looks == LATEST {
+                    p.alone = false
+                    p.skips = false
+                } else {
+                    c.first = .Match { re: looks }
+                    if !range { known = looks }
+                }
+            }
+            _ => {
+                p.alone = false
+                p.skips = false
+            }
+        }
+        if range && !(c.first is .Line { .. }) {
+            p.alone = false
+            // Its end may count lines, and which regular expression was used last isn't clear.
+            p.counts = true
+            known = LATEST
+            if k >= inside { p.cues.push(.Open { at: k, n: FOREVER }) }
+        }
+        match c.code {
+            '{' | 'p' | 'd' | 'y' | 'b' | 't' | 'T' | 'P' | 'D' | 'l' | 'i' | 'a' | 'z' => {}
+            '=' => { p.counts = true }
+            // In a range, the text only comes at its end.
+            'c' => { if range { p.alone = false } }
+            's' => {
+                let x = s.changes.at(c.n)
+                if x.run || x.file != NOWHERE { p.alone = false }
+                if x.re == LATEST && known != LATEST && (!x.groups || s.shelf.at(known)[0].size() >= 9) {
+                    x.re = known
+                    s.changes.put(c.n, x)
+                }
+                if x.re == LATEST {
+                    p.alone = false
+                    if always { p.skips = false }
+                } else if k >= inside && always {
+                    p.find(s, x.re, false)
+                }
+                known = if always || known == x.re { x.re } else { LATEST }
+            }
+            _ => { p.alone = false }
+        }
+        s.commands.put(k, c)
+        if k < inside { continue }
+        if c.code == '{' { inside = c.to }
+        if always {
+            // Without a change, `t` goes nowhere.
+            if c.code != 's' && c.code != 't' { p.skips = false }
+        } else if looks != LATEST {
+            if range && c.not { p.skips = false } else { p.find(s, looks, c.not) }
+        } else if c.not {
+            p.skips = false
+        } else if cue is .Some(x) {
+            p.cues.push(x)
+        }
+    }
+    // An empty regular expression that is only known while running stands for the last one used, even on
+    // a line that would be passed over.
+    for c in s.commands.all() { if latest(c.first) || latest(c.second) || (c.code == 's' && s.changes.at(c.n).re == LATEST) { p.skips = false } }
+    if s.commands.len() == 0 { p.alone = false }
+    p
+}
+
+priv fn latest(a: Address) -> bool { if a is .Match { re } { re == LATEST } else { false } }
+
+/// The first line number from `line` on that `cue` points at.
+fn Cue.after(cue: Cue, line: u64) -> u64 {
+    match cue {
+        .Line { n } => if line <= n { n } else { FOREVER },
+        .Step { first, step } => if line <= first { first } else { first + (line - first + step - 1) / step * step },
+        .Lines { n, to } => if line <= n { n } else if line <= to { line } else { FOREVER },
+        _ => FOREVER,
+    }
+}
+
+/// One thread's memory for the cues: how to search, and where each points next.
+struct Scout {
+    matchers: Vec<kit.Matcher>
+    next: kit.Few<u64>
+    /// How many lines in a row were pointed at, and how many to take without asking because of that.
+    row: u64 = 0
+    rest: u64 = 0
+    /// Which text `next` is about, and where its last whole line starts.
+    round: u64 = 0
+    edge: u64 = 0
+}
+
+fn Scout.new(p: Plan) -> Scout {
+    let c = Scout { matchers: [], next: kit.Few.new(0u64) }
+    for _ in 0..p.quick.len() { c.matchers.push(kit.Matcher.new()) }
+    c
+}
+
+/// Forgets where the cues point.
+fn Scout.forget(mut c: Scout, p: Plan) {
+    c.next.cut(0)
+    for _ in 0..p.cues.len() { c.next.push(NOWHERE) }
+}
+
+/// Where the first line of `text` from `at` on starts that a cue points at. The line at `at` is number `line`.
+fn Scout.go(mut c: Scout, p: Plan, ranges: kit.Few<u64>, text: [u8], at: u64, line: u64, end: u8) -> u64 {
+    if c.rest > 0 {
+        c.rest -= 1
+        return at
+    }
+    let best = text.len()
+    for k in 0..p.cues.len() {
+        let cue = p.cues.at(k)
+        let to = c.next.at(k)
+        if to < at || to == NOWHERE || cue is .Open { .. } {
+            to = text.len()
+            if cue is .Find { k: re, not } {
+                if not {
+                    to = at
+                    while to < text.len() {
+                        let .Some(m) = c.matchers[re].line(p.quick[re], text, to, end) else { break }
+                        if m.from > to { break }
+                        to = m.to
+                    }
+                } else if c.matchers[re].line(p.quick[re], text, at, end) is .Some(m) {
+                    to = m.from
+                }
+            } else {
+                let n = cue.after(line)
+                if cue is .Open { at: command, n: first } {
+                    let state = ranges.at(command)
+                    n = if state == OVER { FOREVER } else if state != IDLE { line } else { std.num.max(first, line) }
+                }
+                if n != FOREVER {
+                    let left = n - line
+                    to = at + kit.skip(text[at..], end, mut left)
+                    if left > 0 { to = text.len() }
+                }
+            }
+            c.next.put(k, to)
+        }
+        best = std.num.min(best, to)
+        if best == at { break }
+    }
+    if best > at {
+        c.row = 0
+    } else {
+        c.row += 1
+        if c.row > 16 {
+            c.rest = 64
+            c.row = 8
+        }
+    }
+    best
+}
+
+/// Goes on to the next line that a cue points at, as far as the text at hand goes.
+fn Machine.pass_over(mut m: Machine, s: Script, p: Plan, mut c: Scout) needs { std.os.Libc } fails { Trouble } {
+    if c.round != m.input.round {
+        c.round = m.input.round
+        c.forget(p)
+        // The last line may need a closer look.
+        c.edge = 0
+        if std.bytes.rfind_byte(m.input.text()[m.input.at..m.input.have], s.end) is .Some(last) {
+            if std.bytes.rfind_byte(m.input.text()[m.input.at..m.input.at + last], s.end) is .Some(before) { c.edge = m.input.at + before + 1 }
+        }
+    }
+    let at = m.input.at
+    if at >= c.edge { return }
+    let go = c.go(p, m.ranges, m.input.text()[..c.edge], at, m.line + 1, s.end)
+    if go == at { return }
+    if !s.quiet {
+        m.out.settle(s.end)?
+        m.out.push(m.input.text()[at..go])?
+    }
+    if p.counts { m.line += kit.count(m.input.text()[at..go], s.end) }
+    m.input.at = go
+}
+
+/// Runs the script on the lines `lines` of the input's text, all of them whole and none of them the last one.
+fn Machine.sweep(mut m: Machine, s: Script, p: Plan, mut c: Scout, lines: kit.Span) needs { kit.Sys, std.os.Libc } fails { Trouble } {
+    let none = Edit.none()
+    let at = lines.from
+    c.forget(p)
+    while at < lines.to {
+        if p.skips {
+            let go = c.go(p, m.ranges, m.input.large.view_range(0, lines.to), at, m.line + 1, s.end)
+            if go > at {
+                if !s.quiet { m.out.text.push(m.input.large.view_range(at, go)) }
+                if p.counts { m.line += kit.count(m.input.large.view_range(at, go), s.end) }
+                at = go
+                if at >= lines.to { break }
+            }
+        }
+        let stop = std.bytes.find_byte(m.input.large, at, lines.to, s.end)
+        m.input.line = kit.Span { from: at, to: stop }
+        m.line += 1
+        m.pattern.own = 0
+        m.whole = true
+        m.input.whole = true
+        m.changed = false
+        loop {
+            match m.cycle(s, b"", mut none)? {
+                .Print => { if !s.quiet { m.show(s)? } },
+                .Again => continue,
+                _ => {}
+            }
+            break
+        }
+        if m.later.len() > 0 { m.catch_up(s)? }
+        at = stop + 1
+    }
+}
+
+/// Files with at least this much left are worth starting threads for.
+const LARGE: u64 = 1048576
+
+const LANES: u64 = 4
+
+/// How much a thread takes at a time.
+const STEP: u64 = 32768
+
+/// Output that wasn't written yet, handed from piece to piece, and what went wrong.
+struct Queue { text: std.bytes.Bytes, trouble: Vec<Trouble> }
+
+/// Adds `d`, and writes everything once it is enough.
+fn Queue.push(mut q: Queue, fd: i32, d: [u8]) needs { std.os.Libc } fails { Trouble } {
+    if q.text.len() + d.len() <= BLOCK {
+        q.text.push_bytes(d)
+        return
+    }
+    let first: u64 = 0
+    if q.text.len() > 0 {
+        // Errors tell how much was lost, up to a limit.
+        first = if q.text.len() <= 8192 { std.num.min(d.len(), 8192) } else { 0 }
+        q.text.push_bytes(d[..first])
+        write(fd, b"stdout", q.text)?
+        q.text.clear()
+    }
+    if d.len() > first { write(fd, b"stdout", d[first..])? }
+}
+
+/// Handles what is left of the current file, up to its last lines, if that is worth starting threads for.
+@inline(never)
+fn Machine.leap(mut m: Machine, s: Script, p: Plan) needs { kit.Sys, std.os.Libc, std.tasks.Tasks } fails { Trouble } {
+    let st = std.sys.CStat { words: [0; 18] }
+    let fd = m.input.fd
+    let _ = try std.os.Libc.fstat(fd, mut st)
+    if !kit.is_regular(st) { return }
+    let to = std.sys.stat_size(st).to_u64()
+    let place: i64 = 0
+    try { place = kit.Sys.lseek(fd, 0, 1)? } catch { std.os.Errno { .. } => { return } }
+    let from = place.to_u64() - (m.input.have - m.input.at)
+    if from >= to || to - from < LARGE { return }
+    // The last step is left for later.
+    let steps = (to - from + STEP - 1) / STEP - 1
+    let claimed = std.sync.Atomic.new(0u64)
+    let passed = std.sync.Atomic.new(0u64)
+    let turn = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(false)
+    let number = std.sync.Atomic.new(m.line)
+    let reached = std.sync.Atomic.new(from)
+    let out = m.out.fd
+    let owed = std.sync.Atomic.new(m.out.owed)
+    let start = Queue { text: std.bytes.Bytes.new(), trouble: [] }
+    start.text.push_bytes(m.out.text.text())
+    let shared = std.sync.Channel.new<Queue>(1)
+    let _ = shared.try_send(move start)
+    let parts = std.tasks.run_workers(LANES) { _ =>
+        let w = Machine.new()
+        w.begin(s)
+        w.out.held = true
+        // Made in one go: growing would leave smaller ones behind.
+        w.out.text.large.reserve(STEP + 4096)
+        w.input.big = true
+        w.wrap = m.wrap
+        let c = Scout.new(p)
+        loop {
+            // Asked before taking a piece: others wait for the turn of every piece that was taken.
+            if stop.load(.Relaxed) { break }
+            let k = claimed.fetch_add(1, .Relaxed)
+            if k >= steps { break }
+            let lines = kit.Span { from: 0, to: 0 }
+            let base: u64 = 0
+            let good = true
+            try {
+                let piece = kit.read_step(fd, from, to, k, STEP, s.end, mut w.input.large)?
+                lines = piece.lines
+                base = piece.base
+            } catch {
+                // Whoever reads on from here meets the error again.
+                std.os.Errno { .. } => { good = false }
+            }
+            if lines.from < lines.to && base + lines.to >= to {
+                // Never the last line.
+                lines.to = if std.bytes.rfind_byte(w.input.large.view_range(lines.from, lines.to - 1), s.end) is .Some(at) { lines.from + at + 1 } else { lines.from }
+            }
+            if p.counts {
+                let here = if lines.from < lines.to && good { kit.count(w.input.large.view_range(lines.from, lines.to), s.end) } else { 0 }
+                kit.wait_for(passed, k)
+                w.line = number.load(.Relaxed)
+                number.store(w.line + here, .Relaxed)
+                passed.store(k + 1, .Release)
+            }
+            w.out.text.clear()
+            let bad: Vec<Trouble> = []
+            if good && lines.from < lines.to {
+                try { w.sweep(s, p, mut c, lines)? } catch { Trouble { message, status } => bad.push(Trouble { message, status }) }
+            }
+            kit.wait_for(turn, k)
+            if !stop.load(.Relaxed) {
+                if !good {
+                    stop.store(true, .Relaxed)
+                    number.store(w.line, .Relaxed)
+                } else if shared.try_recv() is .Ok(held) {
+                    let q = held
+                    try {
+                        if owed.load(.Relaxed) && w.out.text.used > 0 {
+                            owed.store(false, .Relaxed)
+                            q.push(out, [s.end])?
+                        }
+                        q.push(out, w.out.text.text())?
+                        if lines.from < lines.to { reached.store(base + lines.to, .Relaxed) }
+                    } catch {
+                        Trouble { message, status } => bad.push(Trouble { message, status })
+                    }
+                    if bad.len() > 0 {
+                        std.mem.swap(mut q.trouble, mut bad)
+                        stop.store(true, .Relaxed)
+                    }
+                    let _ = shared.try_send(move q)
+                }
+            }
+            turn.store(k + 1, .Release)
+        }
+        0u8
+    }
+    let _ = parts.len()
+    if p.counts { m.line = number.load(.Relaxed) }
+    m.out.owed = owed.load(.Relaxed)
+    m.out.text.clear()
+    let q = Queue { text: std.bytes.Bytes.new(), trouble: [] }
+    if shared.try_recv() is .Ok(held) { q = held }
+    std.sync.Channel.release(move shared)
+    if q.trouble.len() > 0 {
+        let message = std.bytes.Bytes.new()
+        message.push_bytes(q.trouble[0].message)
+        fail Trouble { message, status: q.trouble[0].status }
+    }
+    m.out.text.push(q.text)
+    let _ = try kit.Sys.lseek(fd, reached.load(.Relaxed).to_i64(), 0)
+    m.input.at = 0
+    m.input.round += 1
+    m.input.have = 0
+    m.input.line = kit.Span { from: 0, to: 0 }
+}
+
+test "the first line that a number points at" {
+    let line = Cue.Line { n: 5 }
+    assert line.after(1) == 5 && line.after(5) == 5 && line.after(6) == FOREVER
+    let step = Cue.Step { first: 2, step: 3 }
+    assert step.after(1) == 2 && step.after(2) == 2 && step.after(3) == 5 && step.after(5) == 5 && step.after(6) == 8
+    let lines = Cue.Lines { n: 4, to: 6 }
+    assert lines.after(1) == 4 && lines.after(5) == 5 && lines.after(6) == 6 && lines.after(7) == FOREVER
+}

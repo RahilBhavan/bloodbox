@@ -69,6 +69,8 @@ priv fn Needle.is_at(n: Needle, text: [u8], at: u64) -> bool {
 /// Where the text starts for the first time from `from` on.
 @overflow(wrap)
 pub fn Needle.find(n: Needle, text: [u8], from: u64) -> Option<u64> {
+    // An empty text is everywhere.
+    if n.used == 0 { return if from <= text.len() { .Some(from) } else { .None } }
     let at = from
     let a = std.simd.u8x32.splat(n.bytes[n.first])
     let b = std.simd.u8x32.splat(n.bytes[n.second])
@@ -90,6 +92,20 @@ pub fn Needle.find(n: Needle, text: [u8], from: u64) -> Option<u64> {
         }
         at += 64
     }
+    // The last block may overlap the one before.
+    let need = n.used + 31
+    while at + n.used <= text.len() && from + need <= text.len() {
+        at = std.num.min(at, text.len() - need)
+        let x = std.simd.u8x32.load_slice(text, at + n.first)
+        let y = std.simd.u8x32.load_slice(text, at + n.second)
+        let m = std.simd.boolx32.bitmask((x | fa) == a) & std.simd.boolx32.bitmask((y | fb) == b)
+        while m != 0 {
+            let place = at + std.u32.trailing_zeros(m).to_u64()
+            if n.is_at(text, place) { return .Some(place) }
+            m &= m - 1
+        }
+        at += 32
+    }
     while at + n.used <= text.len() {
         if n.is_at(text, at) { return .Some(at) }
         at += 1
@@ -110,5 +126,14 @@ test "finds a text wherever it is" {
             assert n.find(text, 0) == .Some(at)
             assert n.find(text, at + 1).is_none()
         }
+    }
+}
+
+test "finds an empty text at once" {
+    let n = Needle.new()
+    n.aim()
+    for size in [0u64, 1, 31, 32, 33, 100] {
+        let text = std.bytes.Bytes.zeroed(size)
+        assert n.find(text, 0) == .Some(0) && n.find(text, size) == .Some(size) && n.find(text, size + 1).is_none()
     }
 }

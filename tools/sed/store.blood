@@ -1,0 +1,127 @@
+/// Text that grows, off the heap while it is short.
+namespace sed
+
+struct Store { small: [u8; 2048], used: u64, large: std.bytes.Bytes }
+
+fn Store.new() -> Store { Store { small: [0; 2048], used: 0, large: std.bytes.Bytes.new() } }
+
+@inline
+fn Store.text(s: Store) -> [u8] { if s.used <= 2048 { s.small[..s.used] } else { s.large.view_of() } }
+
+@inline
+fn Store.of(s: Store, at: kit.Span) -> [u8] { s.text()[at.from..at.to] }
+
+@inline
+fn Store.push(mut s: Store, d: [u8]) {
+    let end = s.used + d.len()
+    if d.len() >= 32 && d.len() <= 64 && end <= 2048 {
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(d, 0), mut s.small, s.used)
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(d, d.len() - 32), mut s.small, end - 32)
+    } else if end <= 2048 {
+        let _ = std.slice.copy_bytes(mut s.small[s.used..end], d)
+    } else {
+        if s.used <= 2048 {
+            s.large.clear()
+            s.large.push_bytes(s.small[..s.used])
+        }
+        s.large.push_bytes(d)
+    }
+    s.used = end
+}
+
+@inline
+fn Store.push_byte(mut s: Store, c: u8) {
+    if s.used < 2048 {
+        s.small[s.used] = c
+        s.used += 1
+    } else {
+        s.push([c])
+    }
+}
+
+@inline
+fn Store.clear(mut s: Store) { s.used = 0 }
+
+/// Drops the first `n` bytes.
+fn Store.drop(mut s: Store, n: u64) {
+    let left = s.used - n
+    if s.used <= 2048 {
+        if n >= 32 && s.used <= 2016 {
+            // Whole blocks never overlap what is still to be moved.
+            let at: u64 = 0
+            while at < left {
+                std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(s.small, n + at), mut s.small, at)
+                at += 32
+            }
+        } else {
+            std.slice.copy_within(mut s.small, 0, n, left)
+        }
+    } else {
+        s.large.copy_within(0, n, left)
+        s.large.truncate(left)
+        if left <= 2048 { let _ = std.slice.copy_bytes(mut s.small[..left], s.large.view_range(0, left)) }
+    }
+    s.used = left
+}
+
+/// Exchanges two texts.
+@inline
+fn exchange(mut a: Store, mut b: Store) {
+    let size = std.num.max(a.used, b.used)
+    if size <= 128 {
+        let at: u64 = 0
+        while at < size {
+            let x = std.simd.u8x32.load_slice(a.small, at)
+            let y = std.simd.u8x32.load_slice(b.small, at)
+            std.simd.u8x32.store_slice(y, mut a.small, at)
+            std.simd.u8x32.store_slice(x, mut b.small, at)
+            at += 32
+        }
+        std.mem.swap(mut a.used, mut b.used)
+    } else {
+        std.mem.swap(mut a, mut b)
+    }
+}
+
+fn Store.cut(mut s: Store, size: u64) {
+    if s.used > 2048 {
+        s.large.truncate(size)
+        if size <= 2048 { let _ = std.slice.copy_bytes(mut s.small[..size], s.large.view_range(0, size)) }
+    }
+    s.used = size
+}
+
+/// Changes every byte to what `table` says.
+fn Store.map(mut s: Store, table: [u8; 256]) {
+    if s.used <= 2048 {
+        for k in 0..s.used { s.small[k] = table[s.small[k].to_u64()] }
+    } else {
+        for k in 0..s.used { s.large.set(k, table[s.large.byte(k).to_u64()]) }
+    }
+}
+
+test "a text that grows, shrinks and changes places" {
+    for size in [0u64, 1, 31, 32, 33, 64, 65, 127, 129, 2015, 2017, 2048, 2049, 5000] {
+        let s = Store.new()
+        let want = std.bytes.Bytes.new()
+        for k in 0..size {
+            s.push_byte('a' + (k % 23).to_u8())
+            want.push_byte('a' + (k % 23).to_u8())
+        }
+        let t = Store.new()
+        t.push(want)
+        assert s.text() == want.view_of() && t.text() == want.view_of()
+        for n in [0u64, 1, 31, 32, 40, 2000] {
+            if n > size { continue }
+            let u = Store.new()
+            u.push(want)
+            u.drop(n)
+            assert u.text() == want.view_range(n, size)
+            exchange(mut u, mut t)
+            assert u.text() == want.view_of() && t.text() == want.view_range(n, size)
+            exchange(mut u, mut t)
+        }
+        t.cut(size / 2)
+        assert t.text() == want.view_range(0, size / 2)
+    }
+}

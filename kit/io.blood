@@ -26,6 +26,18 @@ pub shareable extern service Sys {
     fn poll(mut entries: [u64], milliseconds: i32) -> i32 = "poll";
     fn inotify_init1(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1";
     fn inotify_add_watch(fd: i32, @ptr path: [u8], events: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch";
+    fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
+    fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink";
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
+    fn fchown(fd: i32, user: u32, group: u32) -> i32 fails { std.os.Errno } = "fchown";
+    fn getpid() -> i32 = "getpid";
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
+    /// Fills `into`, of 4096 bytes, with the path that `path` leads to once all links are followed.
+    fn realpath(@ptr path: [u8], @ptr mut into: [u8]) -> Option<std.ffi.Ptr<u8>> = "realpath";
+    /// Starts a shell that runs `command`. Its output can be read from the stream.
+    fn popen(@ptr command: [u8], @ptr mode: [u8]) -> Option<std.ffi.MutPtr<u8>> = "popen";
+    fn fileno(stream: std.ffi.MutPtr<u8>) -> i32 = "fileno";
+    fn pclose(stream: std.ffi.MutPtr<u8>) -> i32 = "pclose";
 }
 
 const INTERRUPTED: i32 = 4

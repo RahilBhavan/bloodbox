@@ -1,0 +1,189 @@
+/// The input: lines from one file after the other.
+namespace sed
+
+/// Something that ends the program: a message, and the status to end with.
+struct Trouble { message: std.bytes.Bytes, status: i32 }
+
+fn trouble(before: str, name: [u8], code: i32) -> Trouble {
+    let m = kit.phrase_plain(before, name)
+    m.push_str(": ")
+    m.push_str(kit.reason(code))
+    Trouble { message: m, status: TROUBLE }
+}
+
+enum Step { Line, File, Done, End }
+
+/// `line` is the current line in the text that was read, without its end; `whole` says if it had one.
+/// The bytes from `at` to `have` weren't used yet.
+struct In {
+    small: [u8; 4096]
+    large: std.bytes.Bytes
+    big: bool = false
+    at: u64 = 0
+    have: u64 = 0
+    line: kit.Span
+    whole: bool = true
+    /// The current file, or -1.
+    fd: i32 = -1
+    name: kit.Span
+    /// The file that the current line comes from.
+    here: kit.Span
+    files: kit.Few<kit.Span>
+    next: u64 = 0
+    end: u8 = '\n'
+    /// Whether a file was opened and nobody asked yet if it is large.
+    fresh: bool = false
+    /// How often the text was moved or added to.
+    round: u64 = 0
+    /// Whether each file counts for itself.
+    separate: bool = false
+    /// Whether files are replaced. Then only ordinary ones are taken.
+    edits: bool = false
+    /// Whether `Done` is still to come.
+    busy: bool = false
+    /// The first complaint about a file, which doesn't end the program.
+    missing: std.bytes.Bytes
+    status: i32 = 0
+    /// Whether to find out if a line is the last one, and the answer.
+    asks_last: bool = false
+    last: bool = false
+}
+
+fn In.new() -> In {
+    let nothing = kit.Span { from: 0, to: 0 }
+    In { small: [0; 4096], large: std.bytes.Bytes.new(), line: nothing, name: nothing, here: nothing, files: kit.Few.new(nothing), missing: std.bytes.Bytes.new() }
+}
+
+@inline
+fn In.text(i: In) -> [u8] { if i.big { i.large.view_of() } else { i.small } }
+
+@inline
+fn In.current(i: In) -> [u8] { i.text()[i.line.from..i.line.to] }
+
+/// Goes to the next line. `File` says that a new file was opened that counts for itself. When files are
+/// replaced, `Done` comes after each one, before the next is opened: it may be the same one again.
+@inline
+fn In.step(mut i: In, args: [u8]) -> Step needs { kit.Sys, std.os.Libc } fails { Trouble } {
+    let k = std.bytes.find_byte(i.text(), i.at, i.have, i.end)
+    if k < i.have && (!i.asks_last || k + 1 < i.have) {
+        i.line = kit.Span { from: i.at, to: k }
+        i.at = k + 1
+        i.whole = true
+        i.last = false
+        i.here = i.name
+        return .Line
+    }
+    i.step_far(args, mut k)?
+}
+
+@inline(never)
+priv fn In.step_far(mut i: In, args: [u8], mut k: u64) -> Step needs { kit.Sys, std.os.Libc } fails { Trouble } {
+    i.line = kit.Span { from: i.at, to: i.at }
+    while k == i.have {
+        if i.fd >= 0 {
+            // Looks only at what is new.
+            let seen = i.have - i.at
+            if i.fill(args)? {
+                k = std.bytes.find_byte(i.text(), i.at + seen, i.have, i.end)
+                continue
+            }
+            i.close()
+            // What was read may have moved.
+            k = i.have
+        }
+        if i.at < i.have { break }
+        if i.busy {
+            i.busy = false
+            return .Done
+        }
+        if !i.open(args) { return .End }
+        if i.separate { return .File }
+        k = i.have
+    }
+    i.whole = k < i.have
+    i.line = kit.Span { from: i.at, to: k }
+    i.at = if i.whole { k + 1 } else { k }
+    i.here = i.name
+    if i.asks_last {
+        i.last = false
+        while i.at == i.have {
+            if i.fd >= 0 {
+                if i.fill(args)? { break }
+                i.close()
+            }
+            if i.separate {
+                i.last = true
+                break
+            }
+            if !i.open(args) {
+                i.last = true
+                break
+            }
+        }
+    }
+    .Line
+}
+
+fn In.close(mut i: In) needs { kit.Sys } {
+    if i.fd > 0 { let _ = kit.Sys.close(i.fd) }
+    i.fd = -1
+}
+
+/// Reads more, and keeps everything from the current line on. False at the end of the file.
+priv fn In.fill(mut i: In, args: [u8]) -> bool needs { kit.Sys, std.os.Libc } fails { Trouble } {
+    let from = i.line.from
+    i.round += 1
+    if from > 0 && (from == i.have || i.text().len() - i.have < 4096) {
+        if i.big { i.large.copy_within(0, from, i.have - from) } else { std.slice.copy_within(mut i.small, 0, from, i.have - from) }
+        i.have -= from
+        i.at -= from
+        i.line = kit.Span { from: 0, to: i.line.to - from }
+    }
+    if i.text().len() - i.have < 1024 || (i.have > 0 && !i.big && i.have == i.small.len()) {
+        if i.big {
+            i.large.resize(i.large.len() * 2, 0)
+        } else {
+            i.large.resize(65536, 0)
+            let _ = std.slice.copy_bytes(mut i.large.slice_mut(0, i.have), i.small[..i.have])
+            i.big = true
+        }
+    }
+    try {
+        let got = if i.big { kit.read(i.fd, mut i.large.slice_mut(i.have, i.large.len()))? } else { kit.read(i.fd, mut i.small[i.have..])? }
+        i.have += got
+        return got > 0
+    } catch {
+        std.os.Errno { code } => { fail trouble("read error on ", i.name.of(args), code) },
+    }
+}
+
+/// Opens the next file that can be opened. False if there is none.
+priv fn In.open(mut i: In, args: [u8]) -> bool needs { kit.Sys, std.os.Libc } {
+    while i.next < i.files.len() {
+        let at = i.files.at(i.next)
+        i.next += 1
+        let name = at.of(args)
+        i.name = at
+        if at.to == 0 || (name == b"-"[..] && !i.edits) {
+            i.fd = 0
+            i.fresh = true
+            return true
+        }
+        try {
+            i.fd = kit.open(name, 0o2000000)?
+            i.busy = i.edits
+            i.fresh = true
+            return true
+        } catch {
+            std.os.Errno { code } => {
+                let m = kit.phrase_plain("can't read ", name)
+                m.push_str(": ")
+                m.push_str(kit.reason(code))
+                i.missing.push_bytes(m)
+                i.missing.push_byte(0)
+                i.status = 2
+            }
+        }
+    }
+    false
+}

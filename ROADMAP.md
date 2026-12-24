@@ -14,6 +14,7 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 | `cat` | correct, not measured yet | | see whether plain copying can beat the kernel's one call |
 | `sort` | correct except `--debug`, not measured yet | | `--debug`; measure `-m` on sorted files |
 | `grep` | correct except `-P`, not measured yet | | context lines on several threads; `-o` with many matches |
+| `sed` | correct except `--debug` and `--posix`, not measured yet | | a second thread that writes, for scripts that need one line after the other |
 
 ## What every tool can reuse
 

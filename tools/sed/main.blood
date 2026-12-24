@@ -1,0 +1,169 @@
+/// `sed [OPTION]... {SCRIPT} [FILE]...`: edits text line by line.
+///
+/// Supports every command and address of the original, and its options `-b -e -E -f -i -l -n -r -s -u
+/// -z --follow-symlinks --sandbox` with their long names. Refuses `--debug`, `--posix`, `--help` and
+/// `--version`. Text is read in the C locale: one byte is one character.
+namespace sed
+
+const SHORT: str = "be:Ef:i?l:nrsuz"
+
+fn long_names() -> [kit.Long; 21] {
+    [
+        kit.Long { name: "binary", takes: .Nothing, code: 'b' }, kit.Long { name: "regexp-extended", takes: .Nothing, code: 'E' }, kit.Long { name: "debug", takes: .Nothing, code: 1 },
+        kit.Long { name: "in-place", takes: .Maybe, code: 'i' }, kit.Long { name: "expression", takes: .Value, code: 'e' }, kit.Long { name: "file", takes: .Value, code: 'f' },
+        kit.Long { name: "line-length", takes: .Value, code: 'l' }, kit.Long { name: "null-data", takes: .Nothing, code: 'z' }, kit.Long { name: "zero-terminated", takes: .Nothing, code: 'z' },
+        kit.Long { name: "quiet", takes: .Nothing, code: 'n' }, kit.Long { name: "posix", takes: .Nothing, code: 2 }, kit.Long { name: "silent", takes: .Nothing, code: 'n' },
+        kit.Long { name: "sandbox", takes: .Nothing, code: 3 }, kit.Long { name: "separate", takes: .Nothing, code: 's' }, kit.Long { name: "unbuffered", takes: .Nothing, code: 'u' },
+        kit.Long { name: "version", takes: .Nothing, code: 0 }, kit.Long { name: "help", takes: .Nothing, code: 0 }, kit.Long { name: "follow-symlinks", takes: .Nothing, code: 4 },
+        kit.Long { name: "line-length", takes: .Value, code: 'l' }, kit.Long { name: "quiet", takes: .Nothing, code: 'n' }, kit.Long { name: "file", takes: .Value, code: 'f' },
+    ]
+}
+
+fn stop(why: str) needs { kit.Io } {
+    kit.complain(std.bytes.of_str(why))
+    kit.Sys.exit(TROUBLE)
+}
+
+/// The script in the file `name`, or `-` for standard input.
+fn read_script(name: [u8], mut into: Store) needs { kit.Io } {
+    let fd: i32 = 0
+    if name != b"-"[..] {
+        try { fd = kit.open(name, 0o2000000)? } catch { std.os.Errno { code } => cannot_open(name, code) }
+    }
+    let block: [u8; 4096] = [0; 4096]
+    loop {
+        let got: u64 = 0
+        try { got = kit.read(fd, mut block)? } catch { std.os.Errno { .. } => {} }
+        if got == 0 { break }
+        into.push(block[..got])
+    }
+    if fd != 0 { let _ = kit.Sys.close(fd) }
+}
+
+fn work(args: [u8]) -> u8 needs { kit.Io, std.tasks.Tasks } {
+    let nothing = kit.Span { from: 0, to: 0 }
+    let s = Script.new()
+    let parser = Parser.new()
+    let expressions: u64 = 0
+    let files = kit.Few.new(nothing)
+    let edit = Edit.none()
+    let separate = false
+    let flushes = false
+    let wrap: u64 = 70
+    let long = long_names()
+    let walk = kit.Walk.start(args)
+    walk.about = .Editor
+    loop {
+        match walk.next(args, std.bytes.of_str(SHORT), long, BAD_USAGE) {
+            .End => break,
+            .Operand { at } => files.push(at),
+            .Opt { code, value } => {
+                let v = value ?? nothing
+                match code {
+                    'n' => { s.quiet = true }
+                    'E' | 'r' => { s.extended = true }
+                    's' => { separate = true }
+                    'z' => { s.end = 0 }
+                    'u' => { flushes = true }
+                    'b' => {}
+                    'i' => {
+                        edit.on = true
+                        separate = true
+                        if value.is_some() { edit.suffix = v }
+                    }
+                    'l' => { wrap = leading_number(v.of(args)) }
+                    'e' => {
+                        expressions += 1
+                        let from = s.code.used
+                        s.code.push(v.of(args))
+                        parser.take(mut s, Origin { from, to: s.code.used, file: nothing, number: expressions })
+                    }
+                    'f' => {
+                        let from = s.code.used
+                        read_script(v.of(args), mut s.code)
+                        let name = s.words.used
+                        s.words.push(v.of(args))
+                        parser.take(mut s, Origin { from, to: s.code.used, file: kit.Span { from: name, to: s.words.used }, number: 0 })
+                    }
+                    1 => stop("this rebuild has no '--debug'"),
+                    2 => stop("this rebuild has no '--posix'"),
+                    3 => { s.sandbox = true }
+                    _ => { edit.follow = true }
+                }
+            }
+        }
+    }
+    let first: u64 = 0
+    if parser.count == 0 {
+        if files.len() == 0 { walk.advise(BAD_USAGE) }
+        s.code.push(files.at(0).of(args))
+        parser.take(mut s, Origin { from: 0, to: s.code.used, file: nothing, number: 1 })
+        first = 1
+    }
+    parser.close(mut s)
+    s.posix = kit.has_env(b"POSIXLY_CORRECT\0")
+    let m = Machine.new()
+    m.begin(s)
+    m.wrap = wrap
+    if s.targets.len() > 0 { m.prepare(s) }
+    m.flushes = flushes
+    m.input.separate = separate
+    m.input.edits = edit.on
+    m.apart = edit.on
+    // Where a file ends, `n` and `N` don't go on to the next one.
+    if separate { m.input.asks_last = true }
+    for k in first..files.len() { m.input.files.push(files.at(k)) }
+    if m.input.files.len() == 0 {
+        if edit.on { stop("no input files") }
+        // Never part of the arguments: an empty span stands for standard input.
+        m.input.files.push(nothing)
+    }
+    let status: i32 = 0
+    try {
+        status = m.run(mut s, args, mut edit)?
+        edit.finish(mut m.out, args)?
+        m.close_files()?
+        if !m.apart { m.out.flush()? }
+        m.real.flush()?
+    } catch {
+        Trouble { message, status: code } => {
+            say_missing(m.input)
+            for k in 0..m.files.len() { let _ = try m.files[k].flush() }
+            if !m.apart { let _ = try m.out.flush() }
+            if edit.open { edit.drop() }
+            kit.complain(message)
+            return code.to_u8()
+        }
+    }
+    say_missing(m.input)
+    if m.input.status != 0 { return m.input.status.to_u8() }
+    (status & 255).to_u8()
+}
+
+/// The complaints about files that could not be read.
+fn say_missing(i: In) needs { kit.Io } {
+    let from: u64 = 0
+    while from < i.missing.len() {
+        let to = std.bytes.find_byte(i.missing, from, i.missing.len(), 0)
+        kit.complain(i.missing.view_range(from, to))
+        from = to + 1
+    }
+}
+
+/// The number that `t` starts with, or 0.
+fn leading_number(t: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in t {
+        if c < '0' || c > '9' { break }
+        n = std.num.min(n * 10 + (c - '0').to_u64(), 1000000000)
+    }
+    n
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys, std.tasks.PoolTasks } {
+        let args = kit.Args.load()
+        kit.finish(work(args.text()))
+        0
+    }
+}

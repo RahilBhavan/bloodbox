@@ -1,0 +1,120 @@
+/// `-i`: the output goes to a new file, which then takes the place of the old one.
+namespace sed
+
+struct Edit {
+    on: bool = false
+    /// Whether a link stays and the file it leads to is replaced.
+    follow: bool = false
+    /// What the name of a copy of the old file is made from. Empty if there is none.
+    suffix: kit.Span
+    /// The file that is open, and what the new one is called until it is done.
+    name: std.bytes.Bytes
+    new: std.bytes.Bytes
+    open: bool = false
+}
+
+fn Edit.none() -> Edit { Edit { suffix: kit.Span { from: 0, to: 0 }, name: std.bytes.Bytes.new(), new: std.bytes.Bytes.new() } }
+
+/// Prepares to replace the file that `i` has just opened.
+fn Edit.start(mut e: Edit, mut out: Sink, i: In, args: [u8]) needs { kit.Sys, std.os.Libc } fails { Trouble } {
+    let given = i.name.of(args)
+    let st = std.sys.CStat { words: [0; 18] }
+    let _ = try std.os.Libc.fstat(i.fd, mut st)
+    if !kit.is_regular(st) {
+        let m = kit.phrase_plain("couldn't edit ", given)
+        m.push_str(": not a regular file")
+        fail Trouble { message: m, status: TROUBLE }
+    }
+    e.name.clear()
+    e.name.push_bytes(given)
+    if e.follow {
+        let z = std.bytes.Bytes.new()
+        z.push_bytes(given)
+        z.push_byte(0)
+        let full: [u8; 4096] = [0; 4096]
+        if kit.Sys.realpath(z, mut full).is_some() {
+            e.name.clear()
+            e.name.push_bytes(full[..std.bytes.find_byte(full, 0, 4096, 0)])
+        }
+    }
+    let folder = if std.bytes.rfind_byte(e.name, '/') is .Some(at) { at + 1 } else { 0 }
+    let tries = kit.Sys.getpid().to_u64() * 7919
+    loop {
+        e.new.clear()
+        e.new.push_bytes(e.name.view_range(0, folder))
+        e.new.push_str("sed")
+        let rest = tries
+        for _ in 0..6 {
+            e.new.push_byte('A' + (rest % 26).to_u8())
+            rest = rest / 26
+        }
+        try {
+            // To write, and only if there is no such file yet.
+            out.fd = kit.open(e.new, 0o301 | 0o2000000)?
+            break
+        } catch {
+            std.os.Errno { code } => { if code != 17 { fail trouble("couldn't open temporary file ", e.new, code) } },
+        }
+        tries += 1
+    }
+    e.open = true
+    out.owed = false
+    let _ = try kit.Sys.fchown(out.fd, (st.words[3] >> 32).to_u32(), (st.words[4] & 0xFFFFFFFF).to_u32())
+    let _ = try kit.Sys.fchmod(out.fd, (std.sys.stat_mode(st) & 0o7777).to_u32())
+}
+
+/// Puts the new file in its place.
+fn Edit.finish(mut e: Edit, mut out: Sink, args: [u8]) needs { kit.Sys, std.os.Libc } fails { Trouble } {
+    if !e.open { return }
+    out.flush()?
+    let _ = kit.Sys.close(out.fd)
+    e.open = false
+    let suffix = e.suffix.of(args)
+    if !suffix.is_empty() {
+        let folder = if std.bytes.rfind_byte(e.name, '/') is .Some(at) { at + 1 } else { 0 }
+        let base = std.bytes.Bytes.new()
+        base.push_bytes(e.name.view_range(folder, e.name.len()))
+        let old = std.bytes.Bytes.new()
+        if std.bytes.find_byte(suffix, 0, suffix.len(), '*') == suffix.len() {
+            old.push_bytes(base)
+            old.push_bytes(suffix)
+        } else {
+            for c in suffix { if c == '*' { old.push_bytes(base) } else { old.push_byte(c) } }
+        }
+        let to = std.bytes.Bytes.new()
+        if std.bytes.find_byte(old, 0, old.len(), '/') == old.len() { to.push_bytes(e.name.view_range(0, folder)) }
+        to.push_bytes(old)
+        e.move_to(e.name, to)?
+    }
+    e.move_to(e.new, e.name)?
+}
+
+priv fn Edit.move_to(e: Edit, from: [u8], to: [u8]) needs { kit.Sys } fails { Trouble } {
+    let a = std.bytes.Bytes.new()
+    a.push_bytes(from)
+    a.push_byte(0)
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(to)
+    b.push_byte(0)
+    try {
+        let _ = kit.Sys.rename(a, b)?
+    } catch {
+        std.os.Errno { code } => {
+            e.drop()
+            let m = kit.phrase_plain("cannot rename ", from)
+            m.push_str(" to ")
+            m.push_bytes(to)
+            m.push_str(": ")
+            m.push_str(kit.reason(code))
+            fail Trouble { message: m, status: TROUBLE }
+        }
+    }
+}
+
+/// Removes the unfinished file.
+fn Edit.drop(e: Edit) needs { kit.Sys } {
+    let z = std.bytes.Bytes.new()
+    z.push_bytes(e.new)
+    z.push_byte(0)
+    let _ = try kit.Sys.unlink(z)
+}

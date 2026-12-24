@@ -237,16 +237,19 @@ pub struct Piece { base: u64, before: Option<Span>, lines: Span }
 const NOTHING: Span = Span { from: 0, to: 0 }
 
 /// Reads the lines that start in step `k`, and the line before them, into `text`.
-pub fn read_piece(fd: i32, from: u64, to: u64, k: u64, end: u8, mut text: std.bytes.Bytes) -> Piece needs { std.os.Libc } fails { std.os.Errno } {
-    let first = from + k * STEP
-    let last = std.num.min(first + STEP, to)
+pub fn read_piece(fd: i32, from: u64, to: u64, k: u64, end: u8, mut text: std.bytes.Bytes) -> Piece needs { std.os.Libc } fails { std.os.Errno } { read_step(fd, from, to, k, STEP, end, mut text)? }
+
+/// Like `read_piece`, with steps of `step` bytes.
+pub fn read_step(fd: i32, from: u64, to: u64, k: u64, step: u64, end: u8, mut text: std.bytes.Bytes) -> Piece needs { std.os.Libc } fails { std.os.Errno } {
+    let first = from + k * step
+    let last = std.num.min(first + step, to)
     let back: u64 = 512
     loop {
         let base = if first - from > back { first - back } else { from }
         let skip = first - base
         let want = std.num.min(last + 512, to) - base
         // Sized once for nearly every piece: growing in small steps would copy and keep several sizes.
-        if text.len() < want + 1 { text.resize(std.num.max(want + 1, STEP + 2048), 0) }
+        if text.len() < want + 1 { text.resize(std.num.max(want + 1, step + 2048), 0) }
         let have = fill(fd, mut text, 0, want, base)?
         if have <= skip { return Piece { base, before: .None, lines: NOTHING } }
         let start: u64 = 0

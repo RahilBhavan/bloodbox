@@ -1,0 +1,838 @@
+/// The script: reading it, and what it looks like afterwards.
+namespace sed
+
+const BAD_USAGE: i32 = 1
+const TROUBLE: i32 = 4
+
+/// Stands for the last regular expression used, which is only known while running.
+const LATEST: u64 = 0xFFFFFFFFFFFFFFFF
+const NOWHERE: u64 = 0xFFFFFFFFFFFFFFFF
+
+@derive(Copy)
+enum Address {
+    None
+    Line { n: u64 }
+    Step { first: u64, step: u64 }
+    Last
+    Match { re: u64 }
+    /// Only as a second address: so many lines more, or up to a multiple.
+    More { n: u64 }
+    Multiple { n: u64 }
+}
+
+/// One command. What `a`, `to` and `n` mean depends on `code`.
+@derive(Copy)
+struct Command {
+    first: Address
+    second: Address
+    not: bool
+    code: u8
+    /// The text of `a`, `i` and `c`, a file name, a label, or what `e` runs.
+    text: kit.Span = kit.Span { from: 0, to: 0 }
+    /// Where to go: the end of a block, or a label.
+    to: u64 = 0
+    n: u64 = 0
+}
+
+/// `s`. The replacement is the parts from `from` to `to`.
+@derive(Copy)
+struct Change { re: u64, from: u64, to: u64, all: bool, print: bool, run: bool, nth: u64, file: u64, plain: bool, groups: bool }
+
+@derive(Eq, Copy)
+enum Case { None, Upper, Lower }
+
+@derive(Copy)
+enum Part {
+    Text { at: kit.Span }
+    Group { n: u64 }
+    /// From here on, letters change to `rest`, and the next one to `next`.
+    Turn { rest: Case, next: Case, keep: bool }
+}
+
+/// Where the script came from: an argument or a file, with its place in `code`.
+@derive(Copy)
+struct Origin { from: u64, to: u64, file: kit.Span, number: u64 }
+
+/// Regular expressions, the first two off the heap.
+struct Shelf { pair: [kit.Regex; 2], more: Vec<kit.Regex>, count: u64 }
+
+fn Shelf.new() -> Shelf { Shelf { pair: [kit.Regex.none(), kit.Regex.none()], more: [], count: 0 } }
+
+fn Shelf.push(mut s: Shelf, move r: kit.Regex) -> u64 {
+    if s.count < 2 { s.pair[s.count] = r } else { s.more.push(r) }
+    s.count += 1
+    s.count - 1
+}
+
+/// The regular expression `k`, as a slice that holds only that.
+@inline
+fn Shelf.at(s: Shelf, k: u64) -> [kit.Regex] from { s } { if k < 2 { s.pair[k..k + 1] } else { s.more[k - 2..k - 1] } }
+
+/// A file that `w` writes to. The first one is standard output.
+struct Target { fd: i32, name: kit.Span }
+
+struct Script {
+    code: Store
+    /// File names, texts and replacements with their escapes worked out.
+    words: Store
+    commands: kit.Few<Command>
+    changes: kit.Few<Change>
+    parts: kit.Few<Part>
+    tables: Vec<[u8; 256]>
+    shelf: Shelf
+    /// Files to write to, without standard output (0) and standard error (1).
+    targets: Vec<Target>
+    quiet: bool = false
+    extended: bool = false
+    end: u8 = '\n'
+    posix: bool = false
+    sandbox: bool = false
+    /// Whether any command needs to know if a line is the last one.
+    asks_last: bool = false
+}
+
+fn Script.new() -> Script {
+    let nothing = kit.Span { from: 0, to: 0 }
+    Script {
+        code: Store.new(), words: Store.new(), commands: kit.Few.new(Command { first: .None, second: .None, not: false, code: 0 }),
+        changes: kit.Few.new(Change { re: 0, from: 0, to: 0, all: false, print: false, run: false, nth: 0, file: 0, plain: false, groups: false }),
+        parts: kit.Few.new(Part.Text { at: nothing }), tables: [], shelf: Shelf.new(), targets: [],
+    }
+}
+
+/// Reads the script. `at` is the next byte of `code`, and `stop` where the current origin ends. `pending`
+/// is a command whose text goes on in the next origin.
+struct Parser { origin: Origin, count: u64 = 0, at: u64 = 0, stop: u64 = 0, open: kit.Few<u64>, place: kit.Few<Origin>, pending: u64 = NOWHERE }
+
+const END: i32 = -1
+
+fn Parser.new() -> Parser {
+    let nothing = kit.Span { from: 0, to: 0 }
+    let start = Origin { from: 0, to: 0, file: nothing, number: 0 }
+    Parser { origin: start, open: kit.Few.new(0u64), place: kit.Few.new(start) }
+}
+
+/// Ends the program with a message about the place that was reached, or about `count` bytes if given.
+@inline(never)
+fn Parser.fail_at(p: Parser, s: Script, o: Origin, count: Option<u64>, why: [u8]) needs { kit.Io } {
+    let m = std.bytes.Bytes.new()
+    if o.file.to > o.file.from {
+        m.push_str("file ")
+        m.push_bytes(s.words.of(o.file))
+        let line = 1 + kit.count(s.code.text()[o.from..std.num.max(o.from, std.num.min(p.at, o.to))], '\n')
+        if p.at > o.from && p.at <= o.to && s.code.text()[p.at - 1] == '\n' { line -= 1 }
+        m.push_str(" line ${count ?? line}: ")
+    } else {
+        m.push_str("-e expression #${o.number}, char ${count ?? (p.at - o.from)}: ")
+    }
+    m.push_bytes(why)
+    kit.complain(m)
+    kit.Sys.exit(BAD_USAGE)
+}
+
+fn Parser.fail(p: Parser, s: Script, why: str) needs { kit.Io } { p.fail_at(s, p.origin, .None, std.bytes.of_str(why)) }
+
+fn Parser.next(mut p: Parser, s: Script) -> i32 {
+    if p.at >= p.stop { return END }
+    p.at += 1
+    s.code.text()[p.at - 1].to_i32()
+}
+
+/// Takes the last byte back, unless the end was reached.
+fn Parser.back(mut p: Parser, c: i32) { if c != END { p.at -= 1 } }
+
+fn Script.style(s: Script) -> kit.Style { kit.Style { extended: s.extended, whole: true, tracks: true, end: s.end } }
+
+fn is_blank(c: i32) -> bool { c == 32 || c == 9 || c == 11 || c == 12 || c == 13 }
+
+fn is(c: i32, b: u8) -> bool { c == b.to_i32() }
+
+fn is_number(c: i32) -> bool { c >= 48 && c <= 57 }
+
+/// The next byte that isn't a space.
+fn Parser.after_blanks(mut p: Parser, s: Script) -> i32 {
+    let c = p.next(s)
+    while is_blank(c) { c = p.next(s) }
+    c
+}
+
+/// The number that starts with `c`. Large ones stop at the highest value.
+fn Parser.number(mut p: Parser, s: Script, c: i32) -> u64 {
+    let n: u64 = 0
+    let d = c
+    while is_number(d) {
+        n = if n > 1000000000000000000 { n } else { n * 10 + (d - 48).to_u64() }
+        d = p.next(s)
+    }
+    p.back(d)
+    n
+}
+
+/// Reads the part of the script that `o` tells about.
+fn Parser.take(mut p: Parser, mut s: Script, o: Origin) needs { kit.Io } {
+    p.origin = o
+    p.at = o.from
+    p.stop = o.to
+    let text = s.code.text()
+    if p.count == 0 && p.stop - p.at >= 2 && text[p.at] == '#' && text[p.at + 1] == 'n' { s.quiet = true }
+    p.count += 1
+    if p.pending != NOWHERE {
+        let k = s.commands.at(p.pending)
+        let w = Store.new()
+        w.push(s.words.of(k.text))
+        // Both parts are lines of their own, unless the first one was only a backslash.
+        if k.n > 0 { w.push_byte('\n') }
+        k.n = 1
+        let more = p.text_line(s, mut w)
+        k.text = s.keep(w)
+        s.commands.put(p.pending, k)
+        if more { return }
+        p.pending = NOWHERE
+    }
+    p.read(mut s)
+}
+
+/// Checks what can only be checked at the end of the script, and finds the places to jump to.
+fn Parser.close(mut p: Parser, mut s: Script) needs { kit.Io } {
+    if p.open.len() > 0 { p.fail_at(s, p.place.at(p.place.len() - 1), .Some(0), b"unmatched '{'") }
+    // Now that all labels are known, jumps can go there.
+    for k in 0..s.commands.len() {
+        let c = s.commands.at(k)
+        if c.code != 'b' && c.code != 't' && c.code != 'T' { continue }
+        let to = if c.text.from == c.text.to { s.commands.len() } else { find_label(s, s.words.of(c.text)) }
+        if to == NOWHERE {
+            let m = kit.phrase_plain("can't find label for jump to '", s.words.of(c.text))
+            m.push_byte('\'')
+            kit.complain(m)
+            kit.Sys.exit(TROUBLE)
+        }
+        c.to = to
+        s.commands.put(k, c)
+    }
+}
+
+fn find_label(s: Script, name: [u8]) -> u64 {
+    for k in 0..s.commands.len() {
+        let c = s.commands.at(k)
+        if c.code == ':' && s.words.of(c.text) == name { return k }
+    }
+    NOWHERE
+}
+
+/// Reads commands up to the end of the current origin.
+fn Parser.read(mut p: Parser, mut s: Script) needs { kit.Io } {
+    loop {
+        let c = p.after_blanks(s)
+        while is(c, ';') || c == 10 { c = p.after_blanks(s) }
+        if c == END { return }
+        let k = Command { first: .None, second: .None, not: false, code: 0 }
+        p.back(c)
+        k.first = p.address(mut s, false)
+        let given = !(k.first is .None)
+        c = p.after_blanks(s)
+        if given && is(c, ',') {
+            k.second = p.address(mut s, true)
+            if k.second is .None {
+                let _ = p.after_blanks(s)
+                p.fail(s, "unexpected ','")
+            }
+            c = p.after_blanks(s)
+        }
+        if k.first is .More { .. } {
+            k.first = .None
+            k.second = .None
+        }
+        if k.first is .Line { n: 0 } {
+            if !(k.second is .Match { .. }) { p.fail(s, "invalid usage of line address 0") }
+        }
+        if is(c, '!') {
+            k.not = true
+            c = p.after_blanks(s)
+            if is(c, '!') { p.fail(s, "multiple '!'s") }
+        }
+        if c == END { p.fail(s, "missing command") }
+        k.code = c.to_u8()
+        p.command(mut s, mut k, given)
+        if k.code != '#' && k.code != 'v' { s.commands.push(k) }
+    }
+}
+
+/// Reads an address. As the `second`, it can also be `+N` or `~N`.
+fn Parser.address(mut p: Parser, mut s: Script, second: bool) -> Address needs { kit.Io } {
+    let c = p.after_blanks(s)
+    if is(c, '/') || is(c, '\\') {
+        if is(c, '\\') {
+            c = p.next(s)
+            if c == END { p.fail(s, "unterminated address regex") }
+        }
+        let text = Store.new()
+        if !p.until(s, c.to_u8(), true, mut text) { p.fail(s, "unterminated address regex") }
+        let style = s.style()
+        loop {
+            c = p.after_blanks(s)
+            if is(c, 'I') {
+                style.fold = true
+            } else if is(c, 'M') {
+                style.multi = true
+            } else {
+                break
+            }
+        }
+        p.back(c)
+        return .Match { re: p.compile(mut s, text.text(), style) }
+    }
+    if is_number(c) {
+        let n = p.number(s, c)
+        c = p.after_blanks(s)
+        if is(c, '~') {
+            c = p.after_blanks(s)
+            let step = if is_number(c) { p.number(s, c) } else { 0 }
+            if !is_number(c) { p.back(c) }
+            return if step > 0 { .Step { first: n, step } } else { .Line { n } }
+        }
+        p.back(c)
+        return .Line { n }
+    }
+    if is(c, '+') || is(c, '~') {
+        let more = is(c, '+')
+        c = p.after_blanks(s)
+        let n = if is_number(c) { p.number(s, c) } else { 0 }
+        if !is_number(c) { p.back(c) }
+        if !second {
+            // Without a number, it stands for every line.
+            if n == 0 { return .More { n } }
+            if !is_number(c) { let _ = p.next(s) }
+            p.fail(s, "invalid usage of +N or ~N as first address")
+        }
+        return if more { .More { n } } else { .Multiple { n } }
+    }
+    if is(c, '$') {
+        s.asks_last = true
+        return .Last
+    }
+    p.back(c)
+    .None
+}
+
+/// Copies up to the next `mark` into `into`. A backslash before the mark goes away, and so does one
+/// before a line end, except that in a `pattern`, `\n` stays. False if there is no mark.
+fn Parser.until(mut p: Parser, s: Script, mark: u8, pattern: bool, mut into: Store) -> bool {
+    // Inside brackets the mark means itself.
+    let inside = false
+    let first: u64 = 0
+    loop {
+        let c = p.next(s)
+        if c == END { return false }
+        let b = c.to_u8()
+        // A line end needs a backslash.
+        if b == '\n' {
+            p.at -= 1
+            return false
+        }
+        if inside {
+            into.push_byte(b)
+            if b == '[' && p.at < p.stop {
+                let kind = s.code.text()[p.at]
+                if kind == ':' || kind == '.' || kind == '=' {
+                    // A class goes on to its own end.
+                    let to = p.at + 1
+                    let text = s.code.text()
+                    while to + 1 < p.stop && !(text[to] == kind && text[to + 1] == ']') { to += 1 }
+                    if to + 1 < p.stop {
+                        into.push(text[p.at..to + 2])
+                        p.at = to + 2
+                    }
+                }
+            } else if b == ']' && p.at - 1 > first {
+                inside = false
+            }
+            continue
+        }
+        if b == mark { return true }
+        if b == '\\' {
+            let d = p.next(s)
+            if d == END { return false }
+            if d.to_u8() == mark {
+                if !pattern && mark == '&' { into.push_byte('\\') }
+                into.push_byte(mark)
+            } else if is(d, 'c') && pattern {
+                // The byte after it belongs to it, even if it is the mark.
+                let e = p.next(s)
+                if e == END { return false }
+                into.push([b, d.to_u8(), e.to_u8()])
+            } else if is(d, 'n') && pattern {
+                into.push_byte('\n')
+            } else if d == 10 && pattern {
+                into.push_byte('\n')
+            } else {
+                into.push_byte('\\')
+                into.push_byte(d.to_u8())
+            }
+            continue
+        }
+        into.push_byte(b)
+        if b == '[' && pattern {
+            inside = true
+            first = p.at
+            if p.at < p.stop && s.code.text()[p.at] == '^' {
+                into.push_byte('^')
+                p.at += 1
+                first = p.at
+            }
+        }
+    }
+}
+
+/// Compiles a regular expression. An empty one stands for the latest one used.
+fn Parser.compile(mut p: Parser, mut s: Script, text: [u8], style: kit.Style) -> u64 needs { kit.Io } {
+    if text.is_empty() {
+        if style.fold || style.multi { p.fail(s, "cannot specify modifiers on empty regexp") }
+        return LATEST
+    }
+    let clean = Store.new()
+    unescape(text, mut clean)
+    let q = kit.Patterns.new(style)
+    try {
+        q.add(clean.text())?
+        if q.late.len() > 0 {
+            kit.complain(std.bytes.of_str(q.late))
+            kit.Sys.exit(TROUBLE)
+        }
+        return s.shelf.push(q.finish(.Anything)?)
+    } catch {
+        kit.BadPattern { why } => p.fail(s, why),
+    }
+    0
+}
+
+fn digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { 99 }
+}
+
+/// The byte that an escape at `t[at]`, just after the backslash, stands for, and how long it is.
+fn escape(t: [u8], at: u64) -> Option<(u8, u64)> {
+    if at >= t.len() { return .None }
+    let base: u64 = 0
+    let most: u64 = 0
+    match t[at] {
+        'a' => return .Some((7, 1)),
+        'f' => return .Some((12, 1)),
+        'n' => return .Some((10, 1)),
+        'r' => return .Some((13, 1)),
+        't' => return .Some((9, 1)),
+        'v' => return .Some((11, 1)),
+        'c' => {
+            if at + 1 >= t.len() { return .None }
+            let c = t[at + 1]
+            return .Some(((if c >= 'a' && c <= 'z' { c - 32 } else { c }) ^ 64, 2))
+        }
+        'd' => {
+            base = 10
+            most = 3
+        }
+        'o' => {
+            base = 8
+            most = 3
+        }
+        'x' => {
+            base = 16
+            most = 2
+        }
+        _ => return .None,
+    }
+    let k = at + 1
+    let n: u64 = 0
+    while k < t.len() && k < at + 1 + most && digit(t[k]) < base {
+        n = n * base + digit(t[k])
+        k += 1
+    }
+    if k == at + 1 { .None } else { .Some(((n & 255).to_u8(), k - at)) }
+}
+
+/// Works out the escapes in a regular expression. The bytes they stand for mean what they always mean there.
+fn unescape(t: [u8], mut into: Store) {
+    let at: u64 = 0
+    while at < t.len() {
+        if t[at] != '\\' || at + 1 == t.len() {
+            into.push_byte(t[at])
+            at += 1
+            continue
+        }
+        if escape(t, at + 1) is .Some((c, size)) {
+            into.push_byte(c)
+            at += 1 + size
+        } else {
+            // Without a number after them, these stand for themselves.
+            let letter = t[at + 1] == 'd' || t[at + 1] == 'o' || t[at + 1] == 'x'
+            into.push(t[(if letter { at + 1 } else { at })..at + 2])
+            at += 2
+        }
+    }
+}
+
+/// Reads the rest of a command whose letter is `k.code`. `given` says that it has an address.
+fn Parser.command(mut p: Parser, mut s: Script, mut k: Command, given: bool) needs { kit.Io } {
+    match k.code {
+        '#' => {
+            if given { p.fail(s, "comments don't accept any addresses") }
+            let c = p.next(s)
+            while c != END && c != 10 { c = p.next(s) }
+        }
+        ':' => {
+            if given { p.fail(s, ": doesn't want any addresses") }
+            k.text = p.word(mut s)
+            if k.text.from == k.text.to { p.fail(s, "\":\" lacks a label") }
+        }
+        '{' => {
+            p.open.push(s.commands.len())
+            p.place.push(p.origin)
+        }
+        '}' => {
+            if p.open.len() == 0 { p.fail(s, "unexpected '}'") }
+            if given { p.fail(s, "'}' doesn't want any addresses") }
+            let _ = p.place.pop()
+            let first = p.open.pop()
+            let block = s.commands.at(first)
+            block.to = s.commands.len()
+            s.commands.put(first, block)
+            p.done(s)
+        }
+        '=' | 'd' | 'D' | 'F' | 'g' | 'G' | 'h' | 'H' | 'n' | 'N' | 'p' | 'P' | 'z' | 'x' => p.done(s),
+        'a' | 'i' | 'c' => p.text(mut s, mut k),
+        'b' | 't' | 'T' => { k.text = p.word(mut s) }
+        'q' | 'Q' => {
+            if !(k.second is .None) { p.fail(s, "command only uses one address") }
+            k.n = p.maybe(s) ?? 0
+            p.done(s)
+        }
+        'l' => {
+            k.n = p.maybe(s) ?? NOWHERE
+            p.done(s)
+        }
+        'e' => {
+            p.guard(s)
+            let c = p.after_blanks(s)
+            p.back(c)
+            k.text = p.line(mut s)
+        }
+        'r' | 'R' | 'w' | 'W' => {
+            p.guard(s)
+            k.text = p.file(mut s)
+            if k.code == 'w' || k.code == 'W' { k.n = s.target(k.text) }
+        }
+        's' => p.change(mut s, mut k),
+        'y' => p.table(mut s, mut k),
+        'v' => p.version(mut s),
+        _ => {
+            let m = kit.phrase_plain("unknown command: '", [k.code])
+            m.push_byte('\'')
+            p.fail_at(s, p.origin, .None, m)
+        }
+    }
+}
+
+fn Parser.guard(p: Parser, s: Script) needs { kit.Io } {
+    if s.sandbox { p.fail(s, "e/r/w commands disabled in sandbox mode") }
+}
+
+/// Makes sure that the command ends here.
+fn Parser.done(mut p: Parser, s: Script) needs { kit.Io } {
+    let c = p.after_blanks(s)
+    if is(c, '}') || is(c, '#') {
+        p.back(c)
+    } else if c != END && c != 10 && !is(c, ';') {
+        p.fail(s, "extra characters after command")
+    }
+}
+
+fn Parser.maybe(mut p: Parser, s: Script) -> Option<u64> {
+    let c = p.after_blanks(s)
+    if is_number(c) { return .Some(p.number(s, c)) }
+    p.back(c)
+    .None
+}
+
+/// Keeps `text` in `words`.
+fn Script.keep(mut s: Script, text: Store) -> kit.Span {
+    let from = s.words.used
+    s.words.push(text.text())
+    kit.Span { from, to: s.words.used }
+}
+
+/// A label or a version.
+fn Parser.word(mut p: Parser, mut s: Script) -> kit.Span {
+    let w = Store.new()
+    let c = p.after_blanks(s)
+    while c != END && !is_blank(c) && c != 10 && !is(c, ';') && !is(c, '}') {
+        w.push_byte(c.to_u8())
+        c = p.next(s)
+    }
+    p.back(c)
+    s.keep(w)
+}
+
+/// The rest of the line.
+fn Parser.line(mut p: Parser, mut s: Script) -> kit.Span {
+    let w = Store.new()
+    let c = p.next(s)
+    while c != END && c != 10 {
+        w.push_byte(c.to_u8())
+        c = p.next(s)
+    }
+    s.keep(w)
+}
+
+fn Parser.file(mut p: Parser, mut s: Script) -> kit.Span needs { kit.Io } {
+    let c = p.after_blanks(s)
+    if c == END || c == 10 { p.fail(s, "missing filename in r/R/w/W commands") }
+    p.back(c)
+    p.line(mut s)
+}
+
+/// The number of the file `name` among those that are written to. Opens it when it is new.
+fn Script.target(mut s: Script, at: kit.Span) -> u64 needs { kit.Io } {
+    let name = std.bytes.Bytes.new()
+    name.push_bytes(s.words.of(at))
+    if name.view_of() == b"/dev/stdout" { return 0 }
+    if name.view_of() == b"/dev/stderr" { return 1 }
+    for k in 0..s.targets.len() { if s.words.of(s.targets[k].name) == name.view_of() { return k + 2 } }
+    try {
+        // To write, and to create or empty it.
+        s.targets.push(Target { fd: kit.open(name, 0o1101 | 0o2000000)?, name: at })
+    } catch {
+        std.os.Errno { code } => cannot_open(name, code),
+    }
+    s.targets.len() + 1
+}
+
+/// Ends the program because a file can't be opened.
+fn cannot_open(name: [u8], code: i32) needs { kit.Io } {
+    let m = kit.phrase_plain("couldn't open file ", name)
+    m.push_str(": ")
+    m.push_str(kit.reason(code))
+    kit.complain(m)
+    kit.Sys.exit(TROUBLE)
+}
+
+/// The text of `a`, `i` and `c`. `k.n` is 0 if there is none, not even an empty line.
+fn Parser.text(mut p: Parser, mut s: Script, mut k: Command) needs { kit.Io } {
+    let c = p.after_blanks(s)
+    if c == END { p.fail(s, "expected \\ after 'a', 'c' or 'i'") }
+    k.n = 1
+    if is(c, '\\') {
+        if p.at == p.stop {
+            k.n = 0
+            p.pending = s.commands.len()
+            return
+        }
+        c = p.next(s)
+        if is_blank(c) {
+            // Blanks before the line end don't count.
+            let here = p.at
+            let d = p.after_blanks(s)
+            if d != 10 { p.at = here } else { c = d }
+        }
+        if c != 10 { p.back(c) }
+    } else {
+        p.back(c)
+    }
+    let w = Store.new()
+    if p.text_line(s, mut w) { p.pending = s.commands.len() }
+    k.text = s.keep(w)
+}
+
+/// Reads a text up to a line end without a backslash. True if there was a backslash at the very end.
+fn Parser.text_line(mut p: Parser, s: Script, mut w: Store) -> bool {
+    loop {
+        let c = p.next(s)
+        if c == END || c == 10 { return false }
+        if !is(c, '\\') {
+            w.push_byte(c.to_u8())
+            continue
+        }
+        if p.at == p.stop { return true }
+        if escape(s.code.text()[..p.stop], p.at) is .Some((b, size)) {
+            w.push_byte(b)
+            p.at += size
+        } else {
+            w.push_byte(p.next(s).to_u8())
+        }
+    }
+}
+
+/// `s`: the pattern, the replacement and the options.
+fn Parser.change(mut p: Parser, mut s: Script, mut k: Command) needs { kit.Io } {
+    let mark = p.next(s)
+    let text = Store.new()
+    let new = Store.new()
+    if mark == END || !p.until(s, mark.to_u8(), true, mut text) || !p.until(s, mark.to_u8(), false, mut new) { p.fail(s, "unterminated 's' command") }
+    let style = s.style()
+    let x = Change { re: 0, from: 0, to: 0, all: false, print: false, run: false, nth: 0, file: NOWHERE, plain: true, groups: false }
+    loop {
+        let c = p.next(s)
+        if c == END || c == 10 || is(c, ';') { break }
+        if is(c, '}') || is(c, '#') {
+            p.back(c)
+            break
+        }
+        if is_blank(c) { continue }
+        if is_number(c) {
+            if x.nth != 0 { p.fail(s, "multiple number options to 's' command") }
+            x.nth = p.number(s, c)
+            if x.nth == 0 { p.fail(s, "number option to 's' command may not be zero") }
+            continue
+        }
+        match c.to_u8() {
+            'i' | 'I' => { style.fold = true }
+            'm' | 'M' => { style.multi = true }
+            'e' => {
+                p.guard(s)
+                x.run = true
+            }
+            'p' => {
+                if x.print { p.fail(s, "multiple 'p' options to 's' command") }
+                x.print = true
+            }
+            'g' => {
+                if x.all { p.fail(s, "multiple 'g' options to 's' command") }
+                x.all = true
+            }
+            'w' => {
+                p.guard(s)
+                x.file = s.target(p.file(mut s))
+                break
+            }
+            _ => p.fail(s, "unknown option to 's'"),
+        }
+    }
+    x.re = p.compile(mut s, text.text(), style)
+    x.from = s.parts.len()
+    let most = p.parts(mut s, new.text(), mut x.plain)
+    x.to = s.parts.len()
+    x.groups = most > 0
+    if x.re != LATEST && most > s.shelf.at(x.re)[0].size() { p.fail_at(s, p.origin, .None, bad_group(most)) }
+    k.n = s.changes.len()
+    s.changes.push(x)
+}
+
+fn bad_group(n: u64) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    m.push_str("invalid reference \\$n on 's' command's RHS")
+    m
+}
+
+/// Splits a replacement into parts. `plain` stays set if there are only texts and groups. Returns the
+/// highest group.
+fn Parser.parts(mut p: Parser, mut s: Script, t: [u8], mut plain: bool) -> u64 {
+    let most: u64 = 0
+    let from = s.words.used
+    let at: u64 = 0
+    while at < t.len() {
+        let c = t[at]
+        at += 1
+        if c != '&' && (c != '\\' || at == t.len()) {
+            s.words.push_byte(c)
+            continue
+        }
+        let part: Option<Part> = .None
+        if c == '&' {
+            part = .Some(.Group { n: 0 })
+        } else if t[at] >= '0' && t[at] <= '9' {
+            let n = (t[at] - '0').to_u64()
+            most = std.num.max(most, n)
+            part = .Some(.Group { n })
+        } else {
+            part = match t[at] {
+                'U' => .Some(.Turn { rest: .Upper, next: .None, keep: false }),
+                'L' => .Some(.Turn { rest: .Lower, next: .None, keep: false }),
+                'E' => .Some(.Turn { rest: .None, next: .None, keep: false }),
+                'u' => .Some(.Turn { rest: .None, next: .Upper, keep: true }),
+                'l' => .Some(.Turn { rest: .None, next: .Lower, keep: true }),
+                _ => .None,
+            }
+            if part.is_some() { plain = false }
+        }
+        if part is .Some(x) {
+            if s.words.used > from { s.parts.push(.Text { at: kit.Span { from, to: s.words.used } }) }
+            s.parts.push(x)
+            from = s.words.used
+            if c != '&' { at += 1 }
+        } else if escape(t, at) is .Some((b, size)) {
+            s.words.push_byte(b)
+            at += size
+        } else {
+            s.words.push_byte(if t[at] == 'c' { '\\' } else { t[at] })
+            at += 1
+        }
+    }
+    if s.words.used > from { s.parts.push(.Text { at: kit.Span { from, to: s.words.used } }) }
+    let _ = p
+    most
+}
+
+/// `y`: the two texts.
+fn Parser.table(mut p: Parser, mut s: Script, mut k: Command) needs { kit.Io } {
+    let mark = p.next(s)
+    let old = Store.new()
+    let new = Store.new()
+    if mark == END || !p.until(s, mark.to_u8(), false, mut old) || !p.until(s, mark.to_u8(), false, mut new) { p.fail(s, "unterminated 'y' command") }
+    let a = letters(old.text())
+    let b = letters(new.text())
+    if a.used != b.used { p.fail(s, "'y' command strings have different lengths") }
+    let t: [u8; 256] = [0; 256]
+    for c in 0..256u64 { t[c] = c.to_u8() }
+    // The first of two equal letters counts.
+    for c in 0..a.used {
+        let at = a.used - 1 - c
+        t[a.text()[at].to_u64()] = b.text()[at]
+    }
+    k.n = s.tables.len()
+    s.tables.push(t)
+    p.done(s)
+}
+
+fn letters(t: [u8]) -> Store {
+    let into = Store.new()
+    let at: u64 = 0
+    while at < t.len() {
+        if t[at] != '\\' || at + 1 == t.len() {
+            into.push_byte(t[at])
+            at += 1
+        } else if escape(t, at + 1) is .Some((b, size)) {
+            into.push_byte(b)
+            at += 1 + size
+        } else {
+            into.push_byte(t[at + 1])
+            at += 2
+        }
+    }
+    into
+}
+
+/// `v`: this is a rebuild of version 4.10.
+fn Parser.version(mut p: Parser, mut s: Script) needs { kit.Io } {
+    let at = p.word(mut s)
+    let word = s.words.of(at)
+    if word.is_empty() { return }
+    let have: [u64; 3] = [4, 10, 0]
+    let want: [u64; 3] = [0; 3]
+    let part: u64 = 0
+    let good = is_number(word[0].to_i32())
+    for c in word {
+        if c == '.' {
+            part += 1
+        } else if is_number(c.to_i32()) {
+            if part < 3 { want[part] = std.num.min(want[part] * 10 + (c - '0').to_u64(), 100000) }
+        } else {
+            good = false
+        }
+    }
+    let newer = false
+    for x in 0..3u64 {
+        if want[x] != have[x] {
+            newer = want[x] > have[x]
+            break
+        }
+    }
+    if !good || newer { p.fail(s, "expected newer version of sed") }
+}

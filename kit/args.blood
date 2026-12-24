@@ -48,9 +48,9 @@ pub struct Long { name: str, takes: Takes, code: u8 }
 @derive(Copy)
 pub enum Item { Opt { code: u8, value: Option<Span> }, Operand { at: Span }, End }
 
-/// What some originals say about their usage after a complaint, before they point at `--help`.
+/// What some originals say about their usage after a complaint, before or instead of pointing at `--help`.
 @derive(Eq, Copy)
-pub enum About { Nothing, Patterns }
+pub enum About { Nothing, Patterns, Editor }
 
 /// A position in the arguments. `ended` says that a `--` was passed. Walking twice gives the same items twice.
 @derive(Copy)
@@ -71,6 +71,14 @@ priv fn Walk.reject(w: Walk, before: str, name: [u8], after: str, status: i32) n
 
 /// Says how to get help and ends the program with `status`.
 pub fn Walk.advise(w: Walk, status: i32) needs { Io } {
+    if w.about == .Editor {
+        let page = std.bytes.Bytes.new()
+        page.push_str("Usage: ")
+        page.push_bytes(std.os.argv0_bytes() ?? std.bytes.Bytes.new())
+        page.push_str(EDITOR)
+        let _ = try write_all(2, page)
+        Sys.exit(status)
+    }
     if w.about == .Patterns {
         let line = std.bytes.Bytes.new()
         line.push_str("Usage: ")
@@ -82,7 +90,8 @@ pub fn Walk.advise(w: Walk, status: i32) needs { Io } {
 }
 
 /// The next option or operand, with the usual rules: grouped letters, `--name=value`, unique
-/// prefixes of long names, operands in any order. `short` lists the letters, each followed by `:` if it takes a value.
+/// prefixes of long names, operands in any order. `short` lists the letters, each followed by `:` if it takes a value,
+/// or by `?` if a value can follow it directly.
 /// A mistake prints the usual message and ends the program with `status`.
 pub fn Walk.next(mut w: Walk, text: [u8], short: [u8], long: [Long], status: i32) -> Item needs { Io } {
     if w.letter == 0 {
@@ -110,7 +119,7 @@ pub fn Walk.next(mut w: Walk, text: [u8], short: [u8], long: [Long], status: i32
     let next = w.letter + 1
     let last = text[next] == 0
     let where = std.bytes.find_byte(short, 0, short.len(), c)
-    if where == short.len() || c == ':' { w.reject("invalid option -- '", text[w.letter..next], "'", status) }
+    if where == short.len() || c == ':' || c == '?' { w.reject("invalid option -- '", text[w.letter..next], "'", status) }
     if where + 1 < short.len() && short[where + 1] == ':' {
         let from = if last { next + 1 } else { next }
         if from >= text.len() { w.reject("option requires an argument -- '", text[w.letter..next], "'", status) }
@@ -122,6 +131,11 @@ pub fn Walk.next(mut w: Walk, text: [u8], short: [u8], long: [Long], status: i32
     if last {
         w.at = next + 1
         w.letter = 0
+    } else if where + 1 < short.len() && short[where + 1] == '?' {
+        let to = std.bytes.find_byte(text, next, text.len(), 0)
+        w.at = to + 1
+        w.letter = 0
+        return .Opt { code: c, value: .Some(Span { from: next, to }) }
     } else {
         w.letter = next
     }

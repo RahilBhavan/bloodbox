@@ -1,0 +1,176 @@
+/// `s`: replacing what matches.
+namespace sed
+
+/// The state of the case changes in a replacement.
+struct Shift {
+    rest: Case, next: Case
+    /// The next change has already passed over one empty piece. After a second one it is forgotten.
+    waited: bool
+}
+
+/// Adds `d` with its case changed.
+fn shifted(mut into: Store, d: [u8], mut turn: Shift) {
+    if d.is_empty() {
+        if turn.waited { turn.next = .None }
+        turn.waited = true
+        return
+    }
+    let from: u64 = 0
+    if turn.next != .None {
+        into.push_byte(cased(d[0], turn.next))
+        turn.next = .None
+        from = 1
+    }
+    if turn.rest == .None {
+        into.push(d[from..])
+    } else {
+        for c in d[from..] { into.push_byte(cased(c, turn.rest)) }
+    }
+}
+
+/// The original turns bytes that aren't characters into 255.
+fn cased(c: u8, to: Case) -> u8 {
+    if c >= 128 { return 255 }
+    if to == .Upper && c >= 'a' && c <= 'z' { c - 32 } else if to == .Lower && c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// Puts the replacement for the match `at` into `into`.
+@inline
+fn replace(s: Script, x: Change, r: kit.Regex, text: [u8], at: kit.Span, mut into: Store) {
+    let groups: [u64; 20] = [NOWHERE; 20]
+    if x.groups { r.groups_at(text, at, mut groups) }
+    let turn = Shift { rest: .None, next: .None, waited: false }
+    for k in x.from..x.to {
+        let piece = match s.parts.at(k) {
+            .Text { at: here } => s.words.of(here),
+            .Group { n } => if n == 0 { text[at.from..at.to] } else if groups[2 * n] == NOWHERE || groups[2 * n + 1] == NOWHERE { text[..0] } else { text[groups[2 * n]..groups[2 * n + 1]] },
+            .Turn { rest, next, keep } => {
+                if !keep { turn.rest = rest }
+                turn.next = next
+                turn.waited = false
+                continue
+            }
+        }
+        if x.plain { into.push(piece) } else { shifted(mut into, piece, mut turn) }
+    }
+}
+
+/// Puts `text` with the matches replaced into `into`. False if nothing was replaced.
+fn change(s: Script, x: Change, r: kit.Regex, text: [u8], mut into: Store, mut h: Hunter) -> bool {
+    if x.all && x.plain && x.nth <= 1 {
+        if r.single() is .Some(set) {
+            if change_bytes(s, x, set, text, mut into) is .Some(hit) { return hit }
+        }
+    }
+    let .Some(at) = h.find(r, text, 0) else { return false }
+    into.clear()
+    let count: u64 = 0
+    // Everything up to here is in `into`.
+    let copied: u64 = 0
+    // Where the match before ended.
+    let ended = NOWHERE
+    let done = false
+    loop {
+        // An empty match right after another one doesn't count.
+        if at.from < at.to || at.from != ended {
+            count += 1
+            if count >= x.nth {
+                into.push(text[copied..at.from])
+                replace(s, x, r, text, at, mut into)
+                copied = at.to
+                done = true
+                if !x.all { break }
+            }
+        }
+        ended = at.to
+        let from = if at.from == at.to { at.to + 1 } else { at.to }
+        if from > text.len() { break }
+        let .Some(next) = h.find(r, text, from) else { break }
+        at = next
+    }
+    if done { into.push(text[copied..]) }
+    done
+}
+
+/// Like `change`, where every byte in `set` is replaced, with short texts only. None if that isn't the case.
+priv fn change_bytes(s: Script, x: Change, set: [u64; 4], text: [u8], mut into: Store) -> Option<bool> {
+    // What goes in place of a byte: `block`, with the byte itself at `here` if that's less than 8.
+    let block: [u8; 16] = [0; 16]
+    let size: u64 = 0
+    let here: u64 = 8
+    for k in x.from..x.to {
+        match s.parts.at(k) {
+            .Text { at } => {
+                let t = s.words.of(at)
+                if size + t.len() > 8 { return .None }
+                let _ = std.slice.copy_bytes(mut block[size..size + t.len()], t)
+                size += t.len()
+            }
+            .Group { n } => {
+                if n != 0 || here != 8 || size > 7 { return .None }
+                here = size
+                size += 1
+            }
+            _ => { return .None }
+        }
+    }
+    if text.len() * std.num.max(size, 1) + 32 > 2048 { return .None }
+    let used: u64 = 0
+    let done = false
+    for c in text {
+        if (set[(c >> 6).to_u64()] >> (c & 63)) & 1 != 0 {
+            block[here] = c
+            std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(block, 0), mut into.small, used)
+            used += size
+            done = true
+        } else {
+            into.small[used] = c
+            used += 1
+        }
+    }
+    if done { into.used = used }
+    .Some(done)
+}
+
+/// Changes the pattern space from one of its places to another.
+@inline
+priv fn apply(s: Script, x: Change, r: kit.Regex, mut p: Space, i: In, mut h: Hunter) -> bool {
+    let hit = if p.own == 1 { change(s, x, r, p.a.text(), mut p.b, mut h) } else if p.own == 2 { change(s, x, r, p.b.text(), mut p.a, mut h) } else { change(s, x, r, i.current(), mut p.a, mut h) }
+    if hit { p.own = if p.own == 1 { 2 } else { 1 } }
+    hit
+}
+
+/// Runs `s` on the pattern space. Returns whether something was replaced.
+@inline
+fn Machine.change(mut m: Machine, s: Script, x: Change) -> bool needs { kit.Sys, std.os.Libc } fails { Trouble } {
+    let re = x.re
+    if re == LATEST {
+        re = m.latest
+        if re == LATEST { fail no_regex() }
+        if x.groups { check_groups(s, x, re)? }
+    }
+    m.latest = re
+    let r = s.shelf.at(re)
+    let hit = if re == 0 {
+        apply(s, x, r[0], mut m.pattern, m.input, mut m.hunters.one)
+    } else if re == 1 {
+        apply(s, x, r[0], mut m.pattern, m.input, mut m.hunters.two)
+    } else {
+        apply(s, x, r[0], mut m.pattern, m.input, mut m.hunters.more[re - 2])
+    }
+    if !hit { return false }
+    if x.run { m.obey(s)? }
+    if x.print { m.show(s)? }
+    if x.file != NOWHERE { m.save(s, x.file, m.pattern.text(m.input).len())? }
+    true
+}
+
+@inline(never)
+priv fn check_groups(s: Script, x: Change, re: u64) fails { Trouble } {
+    let most: u64 = 0
+    for k in x.from..x.to { if s.parts.at(k) is .Group { n } { most = std.num.max(most, n) } }
+    if most > s.shelf.at(re)[0].size() {
+        let m = kit.phrase_plain("-e expression #1, char 0: ", bad_group(most))
+        fail Trouble { message: m, status: BAD_USAGE }
+    }
+}

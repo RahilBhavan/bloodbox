@@ -1,0 +1,695 @@
+/// Running a script on one line after the other.
+namespace sed
+
+/// What the program collects before it writes, after the first time.
+const BLOCK: u64 = 65536
+
+/// What the original collects. It shows when a file is read while it is written, and in errors.
+const PAGE: u64 = 4096
+
+/// Where lines are printed to. `owed` says that the last one had no end, which is only added when more follows.
+struct Sink {
+    fd: i32
+    name: std.bytes.Bytes
+    text: Store
+    owed: bool = false
+    /// Whether everything stays here.
+    held: bool = false
+    /// How much is collected. The very first write goes out by itself if it fills a page.
+    limit: u64 = 4095
+    /// Whether to write page by page, always like the original.
+    exact: bool = false
+}
+
+fn Sink.new(fd: i32, name: [u8]) -> Sink {
+    let n = std.bytes.Bytes.new()
+    n.push_bytes(name)
+    Sink { fd, name: n, text: Store.new() }
+}
+
+fn write(fd: i32, name: [u8], d: [u8]) needs { std.os.Libc } fails { Trouble } {
+    try {
+        kit.write_all(fd, d)?
+    } catch {
+        std.os.Errno { code } => { fail unwritten(name, d, code, false) },
+    }
+}
+
+/// The original writes 4096 bytes at a time. It counts the bytes of the line that filled these up, and
+/// says something else about what is left at the end, unless there was `more` to come.
+@inline(never)
+priv fn unwritten(name: [u8], d: [u8], code: i32, more: bool) -> Trouble {
+    if d.len() <= 4096 && !more {
+        let m = kit.phrase_plain("couldn't flush ", name)
+        return trouble("", m, code)
+    }
+    let from = if std.bytes.rfind_byte(d[..4096], '\n') is .Some(at) { at + 1 } else { 0 }
+    let size = std.num.max(std.bytes.find_byte(d, 4096, d.len(), '\n') - from, 1)
+    let m = std.bytes.Bytes.new()
+    m.push_str("couldn't write $size item${if size == 1 { "" } else { "s" }} to ")
+    m.push_bytes(name)
+    trouble("", m, code)
+}
+
+fn Sink.flush(mut o: Sink) needs { std.os.Libc } fails { Trouble } {
+    if o.text.used > 0 { write(o.fd, o.name, o.text.text())? }
+    o.text.clear()
+}
+
+@inline
+fn Sink.push(mut o: Sink, d: [u8]) needs { std.os.Libc } fails { Trouble } {
+    if o.text.used + d.len() > o.limit && !o.held { o.spill(d)? } else { o.text.push(d) }
+}
+
+@inline(never)
+priv fn Sink.spill(mut o: Sink, d: [u8]) needs { std.os.Libc } fails { Trouble } {
+    if o.limit == BLOCK {
+        o.flush()?
+        if d.len() > BLOCK { write(o.fd, o.name, d)? } else { o.text.push(d) }
+        return
+    }
+    let before = o.text.used
+    o.text.push(d)
+    let size = o.text.used
+    if size == PAGE && before > 0 {
+        o.limit = PAGE
+        return
+    }
+    let whole = size - size % PAGE
+    try { kit.write_all(o.fd, o.text.text()[..whole])? } catch {
+        std.os.Errno { code } => {
+            let t = unwritten(o.name, o.text.text(), code, true)
+            o.text.clear()
+            fail t
+        }
+    }
+    o.text.drop(whole)
+    o.limit = if o.exact { PAGE } else { BLOCK }
+}
+
+/// Adds the end that the last line still needs.
+@inline
+fn Sink.settle(mut o: Sink, end: u8) needs { std.os.Libc } fails { Trouble } {
+    if o.owed {
+        o.push([end])?
+        o.owed = false
+    }
+}
+
+@inline
+fn Sink.line(mut o: Sink, d: [u8], whole: bool, end: u8) needs { std.os.Libc } fails { Trouble } {
+    o.settle(end)?
+    o.push(d)?
+    if whole { o.push([end])? } else { o.owed = true }
+}
+
+/// The pattern space: the current line of the input until it is changed, and then one of two texts,
+/// so that a change can be made from one to the other.
+struct Space { own: u8, a: Store, b: Store }
+
+@inline
+fn Space.text(p: Space, i: In) -> [u8] from { p, i } { if p.own == 0 { i.current() } else if p.own == 1 { p.a.text() } else { p.b.text() } }
+
+fn Space.keep(mut p: Space, i: In) {
+    if p.own == 0 {
+        p.a.clear()
+        p.a.push(i.current())
+        p.own = 1
+    }
+}
+
+fn Space.push_byte(mut p: Space, c: u8) { if p.own == 1 { p.a.push_byte(c) } else { p.b.push_byte(c) } }
+
+fn Space.push(mut p: Space, d: [u8]) { if p.own == 1 { p.a.push(d) } else { p.b.push(d) } }
+
+fn Space.set(mut p: Space, d: [u8]) {
+    p.own = 1
+    p.a.clear()
+    p.a.push(d)
+}
+
+/// Working memory for the regular expressions, in the order of the `Shelf`.
+struct Hunter { any: kit.Matcher, fixed: kit.Matcher }
+
+fn Hunter.new() -> Hunter { Hunter { any: kit.Matcher.new(), fixed: kit.Matcher.fixed() } }
+
+struct Hunters { one: Hunter, two: Hunter, more: Vec<Hunter> }
+
+fn Hunters.matches(mut h: Hunters, s: Script, re: u64, text: [u8]) -> bool {
+    let r = s.shelf.at(re)
+    if re == 0 { h.one.any.matches(r[0], text) } else if re == 1 { h.two.any.matches(r[0], text) } else { h.more[re - 2].any.matches(r[0], text) }
+}
+
+@inline
+fn Hunter.find(mut h: Hunter, r: kit.Regex, text: [u8], from: u64) -> Option<kit.Span> { h.any.find(mut h.fixed, r, text, from) }
+
+/// What is printed after the cycle: a text, a file, or a line of a file.
+@derive(Copy)
+struct Later { code: u8, at: kit.Span, some: bool }
+
+/// A file that `R` reads line by line.
+/// Once its end was seen, what is added later isn't read.
+struct Reader { name: kit.Span, fd: i32, text: std.bytes.Bytes, at: u64, have: u64, ended: bool }
+
+/// How a range stands: not begun, over for good, or going on up to a line or until something matches.
+const IDLE: u64 = 0
+const OVER: u64 = 0xFFFFFFFFFFFFFFFE
+const OPEN: u64 = 0xFFFFFFFFFFFFFFFF
+
+struct Machine {
+    input: In
+    out: Sink
+    /// Standard output, when `out` is a file that is edited.
+    real: Sink
+    apart: bool = false
+    /// The files that `w` writes to, without standard output and standard error.
+    files: Vec<Sink>
+    /// Whether standard output and standard error still need a line end from `w`.
+    owed: [bool; 2]
+    pattern: Space
+    whole: bool = true
+    hold: Store
+    hold_whole: bool = true
+    line: u64 = 0
+    ranges: kit.Few<u64>
+    later: kit.Few<Later>
+    bag: Store
+    hunters: Hunters
+    latest: u64 = LATEST
+    changed: bool = false
+    readers: Vec<Reader>
+    wrap: u64 = 70
+    work: Store
+    flushes: bool = false
+}
+
+fn Machine.new() -> Machine {
+    Machine {
+        input: In.new(), out: Sink.new(1, b"stdout"), real: Sink.new(1, b"stdout"), files: [], owed: [false; 2], pattern: Space { own: 0, a: Store.new(), b: Store.new() }, hold: Store.new(),
+        ranges: kit.Few.new(IDLE), later: kit.Few.new(Later { code: 0, at: kit.Span { from: 0, to: 0 }, some: false }), bag: Store.new(), hunters: Hunters { one: Hunter.new(), two: Hunter.new(), more: [] }, readers: [], work: Store.new(),
+    }
+}
+
+/// Gets ready to run `s`. Apart from `new`, so that the large structure is made in place.
+fn Machine.begin(mut m: Machine, s: Script) {
+    for _ in 2..std.num.max(s.shelf.count, 2) { m.hunters.more.push(Hunter.new()) }
+    for k in 0..s.commands.len() { m.ranges.push(resting(s.commands.at(k))) }
+    m.input.end = s.end
+    m.input.asks_last = s.asks_last
+}
+
+/// How a range stands before the first line.
+fn resting(c: Command) -> u64 {
+    if c.first is .Line { n: 0 } { return OPEN }
+    IDLE
+}
+
+/// Starts afresh for a file that counts for itself.
+fn Machine.renew(mut m: Machine, s: Script) needs { kit.Sys } {
+    m.line = 0
+    m.hold.clear()
+    for k in 0..s.commands.len() { m.ranges.put(k, resting(s.commands.at(k))) }
+    // `R` starts over too, in the file as it was when it was opened.
+    for k in 0..m.readers.len() {
+        if m.readers[k].fd >= 0 { let _ = try kit.Sys.lseek(m.readers[k].fd, 0, 0) }
+        m.readers[k].at = 0
+        m.readers[k].have = 0
+        m.readers[k].ended = false
+    }
+}
+
+/// Prints the pattern space.
+@inline
+fn Machine.show(mut m: Machine, s: Script) needs { std.os.Libc } fails { Trouble } {
+    if m.pattern.own == 0 && m.whole && m.input.whole && !m.out.owed {
+        // Its end comes right after it.
+        m.out.push(m.input.text()[m.input.line.from..m.input.line.to + 1])?
+    } else {
+        m.out.line(m.pattern.text(m.input), m.whole, s.end)?
+    }
+}
+
+enum Then { Print, Skip, Again, Quit { status: i32, print: bool } }
+
+/// Reads the next line into the pattern space. False at the end of the input.
+@inline
+fn Machine.read(mut m: Machine, s: Script, args: [u8], mut edit: Edit) -> bool needs { kit.Sys, std.os.Libc } fails { Trouble } {
+    loop {
+        match m.input.step(args)? {
+            .Line => {
+                m.line += 1
+                if m.later.len() > 0 { m.catch_up(s)? }
+                return true
+            }
+            .End => { return false }
+            .File => {
+                if m.later.len() > 0 { m.catch_up(s)? }
+                if edit.on { edit.start(mut m.out, m.input, args)? }
+                m.renew(s)
+            }
+            .Done => {
+                if m.later.len() > 0 { m.catch_up(s)? }
+                edit.finish(mut m.out, args)?
+            }
+        }
+    }
+}
+
+/// Runs the script until the input or the script ends. Returns the status to end with.
+fn Machine.run(mut m: Machine, mut s: Script, args: [u8], mut edit: Edit) -> i32 needs { kit.Sys, std.os.Libc, std.tasks.Tasks } fails { Trouble } {
+    let again = false
+    let plans: Vec<Plan> = []
+    let scouts: Vec<Scout> = []
+    loop {
+        if !again {
+            // Small files have been read whole by now.
+            if m.input.fresh && m.input.fd >= 0 && m.input.have - m.input.at > 1024 {
+                m.input.fresh = false
+                if plans.is_empty() {
+                    plans.push(Plan.of(mut s))
+                    scouts.push(Scout.new(plans[0]))
+                }
+                if plans[0].alone && !m.flushes { m.leap(s, plans[0])? }
+            }
+            if !plans.is_empty() && plans[0].skips && !m.flushes { m.pass_over(s, plans[0], mut scouts[0])? }
+            if !m.read(s, args, mut edit)? { return 0 }
+            m.pattern.own = 0
+            m.whole = m.input.whole
+            m.changed = false
+        }
+        again = false
+        match m.cycle(s, args, mut edit)? {
+            .Print => { if !s.quiet { m.show(s)? } },
+            .Skip => {}
+            .Again => {
+                again = true
+                continue
+            }
+            .Quit { status, print } => {
+                if print {
+                    if !s.quiet { m.show(s)? }
+                    m.catch_up(s)?
+                    m.out.settle(s.end)?
+                }
+                return status
+            }
+        }
+        if m.later.len() > 0 { m.catch_up(s)? }
+        if m.flushes { m.out.flush()? }
+    }
+}
+
+/// Prints what `a`, `r` and `R` left for the end of the cycle.
+@inline(never)
+fn Machine.catch_up(mut m: Machine, s: Script) needs { kit.Sys, std.os.Libc } fails { Trouble } {
+    for k in 0..m.later.len() {
+        let l = m.later.at(k)
+        m.out.settle(s.end)?
+        if l.code == 'R' {
+            m.out.push(m.bag.of(l.at))?
+        } else if l.code == 'a' {
+            m.out.push(s.words.of(l.at))?
+            if l.some { m.out.push(b"\n")? }
+        } else {
+            let name = s.words.of(l.at)
+            let fd: i32 = -1
+            try { fd = kit.open(name, 0o2000000)? } catch { std.os.Errno { .. } => {} }
+            if fd < 0 { continue }
+            let block: [u8; 8192] = [0; 8192]
+            loop {
+                let got: u64 = 0
+                try {
+                    got = kit.read(fd, mut block)?
+                } catch {
+                    std.os.Errno { code } => { fail trouble("read error on ", name, code) },
+                }
+                if got == 0 { break }
+                m.out.push(block[..got])?
+            }
+            let _ = kit.Sys.close(fd)
+        }
+    }
+    m.later.cut(0)
+    m.bag.clear()
+}
+
+fn no_regex() -> Trouble { Trouble { message: kit.phrase_plain("-e expression #1, char 0: no previous regular expression", b""), status: BAD_USAGE } }
+
+/// Whether the regular expression `re` matches the pattern space.
+@inline
+fn Machine.matches(mut m: Machine, s: Script, given: u64) -> bool fails { Trouble } {
+    let re = given
+    if re == LATEST {
+        re = m.latest
+        if re == LATEST { fail no_regex() }
+    }
+    m.latest = re
+    m.hunters.matches(s, re, m.pattern.text(m.input))
+}
+
+@inline
+fn Machine.at(mut m: Machine, s: Script, a: Address) -> bool fails { Trouble } {
+    match a {
+        .None => true,
+        .Line { n } => m.line == n,
+        .Step { first, step } => m.line >= first && (m.line - first) % step == 0,
+        .Last => {
+            // To find out, the original goes on to the next file, whose name `F` prints from then on.
+            m.input.here = m.input.name
+            m.input.last
+        }
+        .Match { re } => m.matches(s, re)?,
+        .More { .. } | .Multiple { .. } => false,
+    }
+}
+
+/// Whether the range of command `k` holds the current line.
+@inline(never)
+fn Machine.within(mut m: Machine, s: Script, k: u64, c: Command) -> bool fails { Trouble } {
+    let state = m.ranges.at(k)
+    let numbered = c.first is .Line { .. }
+    let closed = if numbered { OVER } else { IDLE }
+    if state == OPEN {
+        if m.at(s, c.second)? { m.ranges.put(k, closed) }
+        return true
+    }
+    if state != IDLE && state != OVER {
+        if m.line >= state { m.ranges.put(k, closed) }
+        // A line number that was passed over ends the range before this line, a count ends it here.
+        return m.line <= state || !(c.second is .Line { .. })
+    }
+    if c.first is .Line { n } {
+        if c.second is .Line { n: to } {
+            m.ranges.put(k, if m.line >= n && m.line < to { to } else { IDLE })
+            return m.line == n || (m.line > n && m.line <= to)
+        }
+        if state == OVER || m.line < n { return false }
+    } else if !m.at(s, c.first)? {
+        return false
+    }
+    let to = match c.second {
+        .Line { n } => n,
+        .More { n } => m.line + n,
+        .Multiple { n } => if n == 0 { m.line } else { (m.line / n + 1) * n },
+        .Step { .. } => if m.at(s, c.second)? { m.line } else { OPEN },
+        .Last => if m.at(s, .Last)? { m.line } else { OPEN },
+        _ => OPEN,
+    }
+    m.ranges.put(k, if to <= m.line { closed } else { to })
+    true
+}
+
+/// Runs the script once on the pattern space.
+fn Machine.cycle(mut m: Machine, s: Script, args: [u8], mut edit: Edit) -> Then needs { kit.Sys, std.os.Libc } fails { Trouble } {
+    let count = s.commands.len()
+    let k: u64 = 0
+    while k < count {
+        let c = s.commands.at(k)
+        k += 1
+        let chosen = if c.second is .None { m.at(s, c.first)? } else { m.within(s, k - 1, c)? }
+        if chosen == c.not {
+            if c.code == '{' { k = c.to }
+            continue
+        }
+        match c.code {
+            '{' | '}' | ':' => {}
+            's' => {
+                if m.change(s, s.changes.at(c.n))? { m.changed = true }
+            }
+            'p' => m.show(s)?,
+            'd' => { return .Skip }
+            'y' => {
+                m.pattern.keep(m.input)
+                if m.pattern.own == 1 { m.pattern.a.map(s.tables[c.n]) } else { m.pattern.b.map(s.tables[c.n]) }
+            }
+            'b' => { k = c.to }
+            't' => {
+                if m.changed {
+                    m.changed = false
+                    k = c.to
+                }
+            }
+            'T' => { if m.changed { m.changed = false } else { k = c.to } }
+            'n' => {
+                if !s.quiet { m.show(s)? }
+                if m.later.len() > 0 { m.catch_up(s)? }
+                if m.flushes { m.out.flush()? }
+                if m.input.separate && m.input.last || !m.read(s, args, mut edit)? { return .Skip }
+                m.pattern.own = 0
+                m.whole = m.input.whole
+            }
+            'N' => {
+                m.pattern.keep(m.input)
+                if m.input.separate && m.input.last || !m.read(s, args, mut edit)? { return if s.posix { .Skip } else { .Print } }
+                m.pattern.push_byte(s.end)
+                m.pattern.push(m.input.current())
+                m.whole = m.input.whole
+            }
+            'D' | 'P' => {
+                let text = m.pattern.text(m.input)
+                let to = std.bytes.find_byte(text, 0, text.len(), s.end)
+                if c.code == 'P' {
+                    if to < text.len() {
+                        m.out.settle(s.end)?
+                        m.out.push(text[..to + 1])?
+                    } else { m.out.line(text, m.whole, s.end)? }
+                } else {
+                    if to == text.len() { return .Skip }
+                    if m.pattern.own == 1 { m.pattern.a.drop(to + 1) } else { m.pattern.b.drop(to + 1) }
+                    return .Again
+                }
+            }
+            'g' => {
+                m.pattern.set(m.hold.text())
+                m.whole = m.hold_whole
+            }
+            'G' => {
+                m.pattern.keep(m.input)
+                m.pattern.push_byte(s.end)
+                m.pattern.push(m.hold.text())
+                m.whole = m.hold_whole
+            }
+            'h' | 'H' => {
+                if c.code == 'h' { m.hold.clear() } else { m.hold.push_byte(s.end) }
+                m.hold.push(m.pattern.text(m.input))
+                m.hold_whole = m.whole
+            }
+            'x' => {
+                m.pattern.keep(m.input)
+                if m.pattern.own == 1 { exchange(mut m.pattern.a, mut m.hold) } else { exchange(mut m.pattern.b, mut m.hold) }
+                std.mem.swap(mut m.whole, mut m.hold_whole)
+            }
+            'z' => m.pattern.set(b""),
+            '=' => {
+                m.out.settle(s.end)?
+                m.out.push(std.bytes.of_str("${m.line}"))?
+                m.out.push([s.end])?
+            }
+            'F' => {
+                m.out.settle(s.end)?
+                m.out.push(if m.input.here.to == 0 { b"-"[..] } else { m.input.here.of(args) })?
+                m.out.push([s.end])?
+            }
+            'l' => {
+                spell(m.pattern.text(m.input), if c.n == NOWHERE { m.wrap } else { c.n }, s.end, mut m.work)
+                m.out.settle(s.end)?
+                m.out.push(m.work.text())?
+                m.out.push([s.end])?
+            }
+            'i' => {
+                if c.n > 0 {
+                    m.out.settle(s.end)?
+                    m.out.push(s.words.of(c.text))?
+                    m.out.push([s.end])?
+                }
+            }
+            'c' => {
+                // In a range, the text comes at the end of it.
+                let going = !(c.second is .None) && m.ranges.at(k - 1) != IDLE && m.ranges.at(k - 1) != OVER
+                if !going && c.n > 0 {
+                    m.out.settle(s.end)?
+                    m.out.push(s.words.of(c.text))?
+                    m.out.push([s.end])?
+                }
+                return .Skip
+            }
+            'a' => m.later.push(Later { code: 'a', at: c.text, some: c.n > 0 }),
+            'r' => m.later.push(Later { code: 'r', at: c.text, some: true }),
+            'R' => m.line_of(s, c.text)?,
+            'w' | 'W' => {
+                let text = m.pattern.text(m.input)
+                let to = if c.code == 'w' { text.len() } else { std.bytes.find_byte(text, 0, text.len(), s.end) }
+                m.save(s, c.n, to)?
+            }
+            'e' => {
+                if c.text.from == c.text.to {
+                    m.obey(s)?
+                } else {
+                    m.out.settle(s.end)?
+                    m.out.flush()?
+                    m.work.clear()
+                    shell(s.words.of(c.text), mut m.work)?
+                    m.out.push(m.work.text())?
+                }
+            }
+            'q' => { return .Quit { status: c.n.to_i32(), print: true } }
+            _ => { return .Quit { status: c.n.to_i32(), print: false } }
+        }
+    }
+    .Print
+}
+
+/// Writes the first `to` bytes of the pattern space to a file.
+@inline(never)
+fn Machine.save(mut m: Machine, s: Script, file: u64, to: u64) needs { kit.Sys, std.os.Libc } fails { Trouble } {
+    let text = m.pattern.text(m.input)
+    let whole = to < text.len() || m.whole
+    if file >= 2 {
+        m.files[file - 2].line(text[..to], whole, s.end)?
+        if m.flushes { m.files[file - 2].flush()? }
+        return
+    }
+    m.work.clear()
+    if m.owed[file] { m.work.push([s.end]) }
+    m.work.push(text[..to])
+    if whole { m.work.push([s.end]) }
+    m.owed[file] = !whole
+    if file == 1 { write(2, b"stderr", m.work.text())? } else if m.apart { m.real.push(m.work.text())? } else { m.out.push(m.work.text())? }
+}
+
+/// Prepares the files that `w` writes to.
+fn Machine.prepare(mut m: Machine, s: Script) {
+    let exact = false
+    for c in s.commands.all() { if c.code == 'r' || c.code == 'R' || c.code == 'e' { exact = true } }
+    for x in s.changes.all() { if x.run { exact = true } }
+    for t in s.targets {
+        let o = Sink.new(t.fd, s.words.of(t.name))
+        o.exact = exact
+        m.files.push(o)
+    }
+}
+
+/// Writes what is left for the files of `w`.
+fn Machine.close_files(mut m: Machine) needs { std.os.Libc } fails { Trouble } {
+    for k in 0..m.files.len() {
+        // By then the original has forgotten what they were called.
+        m.files[k].name.clear()
+        m.files[k].name.push_str("<unknown>")
+        m.files[k].flush()?
+        m.files[k].text.clear()
+    }
+}
+
+/// `R`: keeps the next line of the file for the end of the cycle.
+@inline(never)
+fn Machine.line_of(mut m: Machine, s: Script, at: kit.Span) needs { kit.Sys, std.os.Libc } fails { Trouble } {
+    let name = s.words.of(at)
+    let k: u64 = 0
+    while k < m.readers.len() && s.words.of(m.readers[k].name) != name { k += 1 }
+    if k == m.readers.len() {
+        let fd: i32 = -1
+        try { fd = kit.open(name, 0o2000000)? } catch { std.os.Errno { .. } => {} }
+        m.readers.push(Reader { name: at, fd, text: std.bytes.Bytes.zeroed(8192), at: 0, have: 0, ended: false })
+    }
+    if m.readers[k].fd < 0 { return }
+    let from = m.readers[k].at
+    let to = from
+    loop {
+        to = std.bytes.find_byte(m.readers[k].text, to, m.readers[k].have, s.end)
+        if to < m.readers[k].have {
+            to += 1
+            break
+        }
+        let have = m.readers[k].have
+        if from > 0 {
+            m.readers[k].text.copy_within(0, from, have - from)
+            have -= from
+            from = 0
+            to = have
+        }
+        if have == m.readers[k].text.len() { m.readers[k].text.resize(have * 2, 0) }
+        let got: u64 = 0
+        try {
+            if !m.readers[k].ended { got = kit.read(m.readers[k].fd, mut m.readers[k].text.slice_mut(have, m.readers[k].text.len()))? }
+        } catch {
+            std.os.Errno { code } => { fail trouble("read error on ", name, code) },
+        }
+        m.readers[k].have = have + got
+        m.readers[k].at = 0
+        if got == 0 {
+            m.readers[k].ended = true
+            break
+        }
+    }
+    m.readers[k].at = to
+    if from == to { return }
+    let start = m.bag.used
+    m.bag.push(m.readers[k].text.view_range(from, to))
+    m.later.push(Later { code: 'R', at: kit.Span { from: start, to: m.bag.used }, some: true })
+}
+
+/// Runs `command` in a shell and adds what it prints to `into`.
+fn shell(command: [u8], mut into: Store) needs { kit.Sys, std.os.Libc } fails { Trouble } {
+    let z = std.bytes.Bytes.new()
+    z.push_bytes(command)
+    z.push_byte(0)
+    let .Some(stream) = kit.Sys.popen(z, b"r\0") else { fail Trouble { message: kit.phrase_plain("error subprocess", b""), status: TROUBLE } }
+    let fd = kit.Sys.fileno(stream)
+    let block: [u8; 8192] = [0; 8192]
+    loop {
+        let got: u64 = 0
+        try { got = kit.read(fd, mut block)? } catch { std.os.Errno { .. } => {} }
+        if got == 0 { break }
+        into.push(block[..got])
+    }
+    let _ = kit.Sys.pclose(stream)
+}
+
+/// Runs the pattern space in a shell and puts the output in its place.
+@inline(never)
+fn Machine.obey(mut m: Machine, s: Script) needs { kit.Sys, std.os.Libc } fails { Trouble } {
+    m.out.flush()?
+    m.work.clear()
+    shell(m.pattern.text(m.input), mut m.work)?
+    let size = m.work.used
+    if size > 0 && m.work.text()[size - 1] == s.end { size -= 1 }
+    m.pattern.set(m.work.text()[..size])
+}
+
+/// The way `l` shows a text, in lines of `width` characters including the backslash at their end.
+fn spell(text: [u8], width: u64, end: u8, mut into: Store) {
+    into.clear()
+    let column: u64 = 0
+    for c in text {
+        let part: [u8; 4] = ['\\', 0, 0, 0]
+        let size: u64 = 2
+        match c {
+            '\\' => { part[1] = '\\' }
+            7 => { part[1] = 'a' }
+            8 => { part[1] = 'b' }
+            12 => { part[1] = 'f' }
+            10 => { part[1] = 'n' }
+            13 => { part[1] = 'r' }
+            9 => { part[1] = 't' }
+            11 => { part[1] = 'v' }
+            _ => {
+                if c >= 32 && c < 127 {
+                    part[0] = c
+                    size = 1
+                } else {
+                    part[1] = '0' + (c >> 6)
+                    part[2] = '0' + ((c >> 3) & 7)
+                    part[3] = '0' + (c & 7)
+                    size = 4
+                }
+            }
+        }
+        if width > 0 && column + size > width - 1 {
+            into.push(['\\', end])
+            column = 0
+        }
+        into.push(part[..size])
+        column += size
+    }
+    into.push_byte('$')
+}
