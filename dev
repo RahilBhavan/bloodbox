@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Build and check tools with the pinned Blood compiler, in a container with no network.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+image=bloodbox:0.0.21
+cmd=${1:-help}; name=${2:-}
+need() { [[ $name =~ ^[a-z][a-z0-9_]*$ ]] || { echo "usage: ./dev $cmd NAME"; exit 64; }; }
+blood() {
+  podman run --rm --network none --cap-drop=all --security-opt no-new-privileges --memory 4g --cpus 6 \
+    -e BLOOD_OFFLINE=1 -v "$PWD/tools/$name:/work" -v "$PWD/bin:/out" "$image" blood "$@"
+}
+mkdir -p bin
+case $cmd in
+  setup) mkdir -p .toolchain; archive=blood-0.0.21-linux-x86_64.tar.gz
+         [ -f ".toolchain/$archive" ] || curl -fsSL --proto '=https' --retry 3 -o ".toolchain/$archive" \
+           "https://github.com/anomalyco/blood/releases/download/v0.0.21/$archive"
+         podman build -t "$image" -f toolchain/Containerfile .toolchain ;;  # the build verifies the SHA-256
+  bench) need; python3 -I bench/bench.py "$name" ;;
+  table) python3 -I bench/table.py ;;
+  all) for d in tools/*/; do n=$(basename "$d"); ./dev build "$n"; ./dev check "$n"; done ;;
+  new) need; [ ! -e "tools/$name" ] || { echo "tools/$name exists"; exit 1; }
+       mkdir -p "tools/$name"
+       printf 'Package {\n    name: "%s"\n    toolchain: "0.0.21"\n    caps: [.Env, .Fs, .Stdio]\n}\n' "$name" > "tools/$name/package.blood"
+       printf '/// TODO: say what this tool does.\nnamespace %s\n\npub fn main() -> u8 needs { std.sys.Stdio } {\n    std.sys.Stdio.eprintln("%s: not written yet")\n    1\n}\n' "$name" "$name" > "tools/$name/main.blood" ;;
+  build) need; blood build "$name.main" -o "/out/$name" ;;
+  test) need; blood test ;;
+  lint) need; blood lint ;;
+  check) need; python3 -I check.py "$name" "bin/$name" ;;
+  guide) name=wc; blood guide "${2:-list}" ;;
+  *) echo "usage: ./dev setup | new|build|test|lint|check|bench NAME | all | table | guide TOPIC" ;;
+esac

@@ -1,0 +1,90 @@
+"""Benchmark a tool against the original: bench.py NAME. Inputs are synthetic, from a fixed seed."""
+import datetime, json, os, platform, random, statistics, subprocess, sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WORK = f'{ROOT}/.bench'
+GOALS = {'speed': 10.0, 'startup': 2.0, 'memory': 2.0}   # times better than the original
+ROUNDS = {'big': 15, 'small': 200}
+# Each tool lists the argument sets to time; the slowest ratio counts, so one easy flag can't win the goal.
+CASES = {
+    'wc': [['-l', '{text}'], ['-w', '{text}'], ['-c', '{text}']],
+    'head': [['-n', '1000000', '{text}']], 'tail': [['-n', '1000000', '{text}']],
+    'cut': [['-d ', '-f2', '{text}']], 'uniq': [['-c', '{text}']], 'nl': [['{text}']], 'cat': [['{text}']],
+    'sort': [['{text}']], 'grep': [['-F', 'needle', '{text}'], ['-c', '-F', 'needle', '{text}']], 'logs': [['{logs}']],
+}
+
+
+def inputs():
+    os.makedirs(WORK, exist_ok=True)
+    rng = random.Random(20261223)
+    words = [''.join(rng.choices('abcdefghijklmnopqrstuvwxyz', k=rng.randint(2, 10))) for _ in range(5000)] + ['needle']
+    made = {}
+    for size, megabytes in (('big', 64), ('small', 0)):
+        text, logs = f'{WORK}/{size}.txt', f'{WORK}/{size}.jsonl'
+        if not os.path.exists(text):
+            block = ''.join(' '.join(rng.choices(words, k=rng.randint(1, 16))) + '\n' for _ in range(20000 if megabytes else 1))
+            with open(text, 'w') as out:
+                out.write(block * max(1, megabytes * 1_000_000 // len(block)))
+        if not os.path.exists(logs):
+            block = ''.join(json.dumps({'message': {'content': [{'type': 'tool_use', 'name': rng.choice(words[:60]),
+                            'input': {'command': ' '.join(rng.choices(words, k=30))}}]}}) + '\n' for _ in range(5000 if megabytes else 1))
+            with open(logs, 'w') as out:
+                out.write(block * max(1, megabytes * 1_000_000 // len(block)))
+        made[size] = {'text': text, 'logs': logs}
+    return made
+
+
+def measure(rounds, commands):
+    flat = [part for command in commands for part in ['--', *command]]
+    done = subprocess.run([f'{WORK}/measure', str(rounds), f'{WORK}/out', *flat], capture_output=True, text=True,
+                          check=True, env={**os.environ, 'LC_ALL': 'C'})
+    runs = [[int(x) for x in line.split()] for line in done.stdout.splitlines()]
+    if any(run[4] for run in runs):
+        sys.exit('A command failed during the benchmark; no result was written.')
+    result = []
+    for index in range(len(commands)):
+        mine = [run for run in runs if run[0] == index]
+        wall = [run[1] / 1e6 for run in mine]
+        result.append({'wall_ms': round(statistics.median(wall), 3), 'wall_min_ms': round(min(wall), 3),
+                       'cpu_ms': round(statistics.median(run[2] / 1e3 for run in mine), 3),
+                       'peak_mb': round(max(run[3] for run in mine) / 1024, 2)})
+    return result
+
+
+def main():
+    name = sys.argv[1]
+    if name not in CASES:
+        sys.exit(f'No benchmark for {name} yet. Add it to CASES in bench/bench.py.')
+    binary = f'{ROOT}/bin/{name}'
+    if subprocess.run([sys.executable, '-I', f'{ROOT}/check.py', name, binary]).returncode:
+        sys.exit('Output differs from the original, so speed does not count yet.')
+    original = [sys.executable, '-I', f'{ROOT}/oracles/logs.py'] if name == 'logs' else [f'/usr/bin/{name}']
+    files = inputs()
+    subprocess.run(['cc', '-O2', '-o', f'{WORK}/measure', f'{ROOT}/bench/measure.c'], check=True)
+    cases = []
+    for args in CASES[name]:
+        entry = {'args': ' '.join(args)}
+        for size in ('big', 'small'):
+            filled = [part.format(**files[size]) for part in args]
+            commands = [[binary, *filled], [*original, *filled]]
+            measure(1, commands)                                   # warm the page cache
+            entry[size] = dict(zip(('ours', 'original'), measure(ROUNDS[size], commands)))
+        ratio = lambda size, key: round(entry[size]['original'][key] / max(entry[size]['ours'][key], 1e-3), 2)
+        entry['times_better'] = {'speed': ratio('big', 'wall_ms'), 'cpu': ratio('big', 'cpu_ms'),
+                                 'startup': ratio('small', 'wall_ms'), 'memory': ratio('big', 'peak_mb')}
+        cases.append(entry)
+    worst = {goal: min(case['times_better'][goal] for case in cases) for goal in GOALS}
+    version = subprocess.run([*original, '--version'], capture_output=True, text=True).stdout.splitlines() if name != 'logs' else ['oracles/logs.py']
+    cpu = next((line.split(':')[1].strip() for line in open('/proc/cpuinfo') if line.startswith('model name')), 'unknown')
+    result = {'tool': name, 'date': datetime.date.today().isoformat(), 'original': version[0] if version else 'unknown',
+              'blood': '0.0.21', 'cpu': cpu, 'kernel': platform.release(), 'load_before': round(os.getloadavg()[0], 1),
+              'input': 'synthetic, seed 20261223, 64 MB, warm cache', 'rounds': ROUNDS, 'binary_kb': os.path.getsize(binary) // 1024,
+              'goals': GOALS, 'worst_case': worst, 'reached': {goal: worst[goal] >= GOALS[goal] for goal in GOALS}, 'cases': cases}
+    with open(f'{ROOT}/bench/results/{name}.json', 'w') as out:
+        json.dump(result, out, indent=2)
+        out.write('\n')
+    for goal in GOALS:
+        print(f'{goal}: {worst[goal]}x of {GOALS[goal]}x', 'REACHED' if result['reached'][goal] else 'open')
+
+
+main()

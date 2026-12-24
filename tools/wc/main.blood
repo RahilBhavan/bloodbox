@@ -1,0 +1,42 @@
+/// `wc -l|-w|-c FILE`: counts newlines, words or bytes in one file, in the C locale.
+namespace wc
+
+fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+fn count_lines(data: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in data { if b == '\n' { n += 1 } }
+    n
+}
+
+fn count_words(data: [u8]) -> u64 {
+    let n: u64 = 0
+    let inside = false
+    for b in data {
+        let space = is_space(b)
+        if !space && !inside { n += 1 }
+        inside = !space
+    }
+    n
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let a = std.os.args()
+    if a.len() != 2 {
+        std.sys.Stdio.eprintln("usage: wc -l|-w|-c FILE")
+        return 1
+    }
+    try {
+        let data = std.sys.Fs.read(a[1])?
+        let n = if a[0] == "-l" { count_lines(data) } else if a[0] == "-w" { count_words(data) } else { data.len() }
+        std.sys.Stdio.write_out("$n ${a[1]}\n")?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+test "counts words across every kind of space" {
+    assert count_words(std.bytes.of_str(" one\ttwo\n\nthree ")) == 3
+    assert count_lines(std.bytes.of_str("a\nb")) == 1
+}

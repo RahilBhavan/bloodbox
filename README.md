@@ -1,0 +1,67 @@
+# bloodbox: everyday command line tools, rebuilt in Blood
+
+[![CI](https://github.com/RahilBhavan/bloodbox/actions/workflows/ci.yml/badge.svg)](https://github.com/RahilBhavan/bloodbox/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+bloodbox rebuilds the command line tools its author uses most, one at a time, in [Blood](https://github.com/anomalyco/blood). Each tool must first give the same output as the original. Then it chases goals chosen to be unreasonable: ten times the speed, half the startup time and half the memory. Most goals are still open, and the table shows the misses.
+
+## Results
+
+Each figure is how many times better bloodbox is than the original. **Below 1x means bloodbox is worse.** The figure is always the tool's worst benchmark, so one easy option can't hide a slow one.
+
+<!-- results -->
+| Tool | Speed (goal 10x) | Startup (goal 2x) | Memory (goal 2x) | CPU time | Goals reached |
+|---|---|---|---|---|---|
+| [`wc`](bench/results/wc.json) | 0.02x | 0.95x | 0.03x | 0.02x | 0 of 3 |
+<!-- /results -->
+
+Inputs are synthetic: 64 MB of text from a fixed seed, read from a warm cache. Each linked file has the machine, versions, options and raw medians. Speed is wall time. CPU time is listed next to it so that extra threads can't pass as efficiency.
+
+## What it does
+
+- Lists 149 target tools in [`tools.csv`](tools.csv). A folder in `tools/` means work has started.
+- Compares each tool's output and exit code with the original.
+- Benchmarks only tools that pass that comparison.
+- Keeps a tool open until it reaches all three goals.
+
+## How it works
+
+Every tool is its own small Blood package in `tools/NAME`. `./dev` compiles it with a pinned compiler in a container that has no network. `check.py` runs the tool and the original on the same files. `bench/bench.py` alternates the two and records time, CPU and peak memory through a small C program.
+
+## Run it
+
+You need Linux on x86-64-v3, Podman, Python 3.10 or later, a C compiler and `curl`. Bubblewrap is needed to check tools that delete files or signal processes.
+
+```sh
+git clone https://github.com/RahilBhavan/bloodbox && cd bloodbox
+./dev setup        # download Blood 0.0.21, verify its checksum, build the image
+./dev build wc     # compile to bin/wc
+./dev check wc     # compare with /usr/bin/wc
+./dev bench wc     # check, then benchmark
+```
+
+## Repository layout
+
+- `tools/`: one folder per tool
+- `bench/`: the benchmark, its C timer and saved results
+- `oracles/`: reference programs for tools that have no standard original
+- `docs/`: goals and benchmark rules
+- `toolchain/`: the compiler container
+
+## Documentation
+
+- [Goals and benchmark rules](docs/GOALS.md): what counts as reached, and what counts as cheating
+- [Contributing](CONTRIBUTING.md)
+- [Security](SECURITY.md)
+
+## Scope and limits
+
+- This is a learning and performance project. Blood is pre-alpha. Don't replace your system tools with these.
+- Tools support the options listed at the top of their source, not every option of the original.
+- Results come from one machine and will differ on yours.
+- Independent work, not affiliated with Anomaly or the GNU project.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+Part of [Rahil Bhavan's projects](https://github.com/RahilBhavan).

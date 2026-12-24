@@ -1,0 +1,31 @@
+# Goals and benchmark rules
+
+## The goals
+
+| Goal | Target | Measured on |
+|---|---|---|
+| Correct | Same output and exit code in every check | `check.py` |
+| Speed | 10x faster (wall time) | 64 MB input, median of 15 runs |
+| Startup | 2x faster | One-line input, median of 200 runs |
+| Memory | Half the peak | 64 MB input, highest of 15 runs |
+
+These are chosen to be out of reach for many tools. Some may be impossible: a tool that already does almost nothing can't do it ten times faster. A goal is never lowered because it is hard. It stays open.
+
+## When a tool is finished
+
+A tool is finished only when it is correct and reaches all three goals in its worst case.
+
+Work on an open tool goes in rounds. One round is: profile, name the biggest cost, change one thing, check, benchmark, then keep or revert. After three rounds in a row with less than a 5% gain, write down the measured floor in the tool's `NOTES.md` (what the remaining time is spent on and how that was measured), then move to the next tool. The tool stays open, and work returns to it once every other tool has had a turn or a new idea appears.
+
+## What counts as cheating
+
+- Spotting the benchmark's input, size, seed or path
+- Saving results between runs, or leaving a process running in the background
+- Skipping work that the original's output requires
+- Changing inputs, options, rounds or goals to improve a figure
+- Calling the original tool, or a C library that does the job
+- Quoting wall time without CPU time when using more than one thread
+
+## Reading a result
+
+Gains under 5% are treated as noise. Run benchmarks with the machine otherwise quiet; the load at the start is saved in each result. Change the harness only to fix it, in its own commit, then rerun every published result.

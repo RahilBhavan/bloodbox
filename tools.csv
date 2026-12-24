@@ -1,0 +1,150 @@
+name,scope
+wc,full
+head,full
+tail,full
+cut,full
+uniq,full
+nl,full
+tr,full
+cat,full
+sort,full
+grep,full
+sed,full
+git,subset: local read-only commands; no network or writes in the package
+rg,full
+ls,full
+echo,full
+mkdir,full
+curl,subset: simple HTTPS GET and POST
+date,full
+cp,full
+jq,full
+timeout,full
+printf,full
+rm,full
+test,full
+find,full
+sha256sum,full
+ps,full
+sleep,full
+awk,full
+pwd,full
+du,full
+true,full
+cmp,full
+which,full
+diff,full
+ss,full
+install,full
+mktemp,full
+df,full
+base64,full
+kill,full
+pdfinfo,subset: pdf package exists
+tee,full
+chmod,full
+stat,full
+pgrep,full
+mv,full
+env,full
+ln,full
+tar,full
+seq,full
+free,full
+sqlite3,full
+xargs,full
+nice,full
+readlink,full
+basename,full
+make,subset: small rule subset
+rmdir,full
+flock,full
+nohup,full
+unzip,full
+id,full
+psql,subset: pg package exists
+file,subset: common types only
+rsync,subset: local folder copy only
+dirname,full
+uptime,full
+realpath,full
+identify,subset: image package exists
+pkill,full
+paste,full
+setsid,full
+nproc,full
+touch,full
+uname,full
+convert,subset: image resize and format only
+findmnt,full
+zip,full
+strings,full
+md5sum,full
+unlink,full
+ldd,full
+printenv,full
+comm,full
+lscpu,full
+truncate,full
+not,full
+hostname,full
+pidwait,full
+fold,full
+patch,full
+gzip,full
+zcat,full
+od,full
+tmux,subset: terminal and pty packages exist
+dd,full
+column,full
+xxd,full
+yes,full
+zstd,full
+pstree,full
+vmstat,full
+col,full
+nm,full
+readelf,full
+split,full
+fd,full
+mountpoint,full
+script,full
+shuf,full
+sync,full
+gawk,full
+join,full
+lsmod,full
+pidof,full
+rev,full
+shasum,full
+whoami,full
+xzcat,full
+brotli,full
+cpio,full
+namei,full
+pdfunite,subset: pdf merge exists
+size,full
+whereis,full
+xmllint,subset: xml package exists
+cjpeg,subset: image package exists
+less,subset: terminal package exists
+mkfifo,full
+qrencode,full
+top,full
+zipinfo,full
+count,full
+djpeg,subset: image package exists
+egrep,full
+expand,full
+gunzip,full
+inotifywait,full
+pdfseparate,subset: pdf split exists
+sha1sum,full
+sha512sum,full
+sum,full
+uuidgen,full
+watch,full
+xz,full
+logs,count agent tool calls in JSONL logs; compared with oracles/logs.py
+guard,one rule engine for shell command hooks
+gate,"run commands under a shared lock, in a fair queue"

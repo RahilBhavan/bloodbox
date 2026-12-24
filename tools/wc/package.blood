@@ -1,0 +1,5 @@
+Package {
+    name: "wc"
+    toolchain: "0.0.21"
+    caps: [.Env, .Fs, .Stdio]
+}
