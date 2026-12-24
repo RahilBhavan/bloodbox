@@ -11,6 +11,7 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 | `uniq` | correct, open | memory | `-D` on several threads |
 | `nl` | correct, not measured yet | | output is near the write floor; see its notes |
 | `tr` | correct, not measured yet | | one combined pass for `-cs` |
+| `cat` | correct, not measured yet | | see whether plain copying can beat the kernel's one call |
 
 ## What every tool can reuse
 

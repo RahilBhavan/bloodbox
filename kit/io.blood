@@ -13,6 +13,7 @@ pub shareable extern service Sys {
     fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill";
     fn sched_yield() -> i32 = "sched_yield";
     fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+    fn fcntl(fd: i32, command: i32, ...value: i32) -> i32 fails { std.os.Errno } = "fcntl";
     fn raise(signal: i32) -> i32 = "raise";
     /// Each entry is a `struct pollfd`: the descriptor, then what to wait for from bit 32, then what happened from bit 48.
     fn poll(mut entries: [u64], milliseconds: i32) -> i32 = "poll";
