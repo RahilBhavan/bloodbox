@@ -1,0 +1,92 @@
+/// Line-by-line work on a large file, shared by several threads, with the output in order.
+namespace kit
+
+const LANES: u64 = 4
+const STEP: u64 = 65536
+
+/// Files smaller than this are not worth starting threads for.
+pub const LARGE: u64 = 4194304
+
+/// What to do with whole lines: put the result in `out`, which may be resized, and return its size.
+pub trait Work { fn apart(w: Self, lines: [u8], mut out: std.bytes.Bytes) -> u64 }
+
+/// Runs `work` on pieces of `fd` from `from` to `to` and prints the results in the order of the
+/// file. Each piece holds whole lines; the last one gets a line end if the file has none.
+/// Returns the error that stopped it, or 0. A failed write ends the program.
+pub fn lanes<W: Work + std.Shareable>(fd: i32, from: u64, to: u64, end: u8, work: W) -> i32 needs { Io, std.tasks.Tasks } {
+    let claimed = std.sync.Atomic.new(0u64)
+    let turn = std.sync.CachePadded { value: std.sync.Atomic.new(0u64) }
+    let stop = std.sync.Atomic.new(0i32)
+    let steps = (to - from + STEP - 1) / STEP
+    let parts = std.tasks.run_workers(LANES) { _ =>
+        let text = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        loop {
+            let k = claimed.fetch_add(1, .Relaxed)
+            if k >= steps || stop.load(.Relaxed) != 0 { break }
+            let used: u64 = 0
+            try {
+                let lines = piece(fd, from, to, k, end, mut text)?
+                if lines.from < lines.to { used = work.apart(text.view_range(lines.from, lines.to), mut out) }
+            } catch {
+                std.os.Errno { code } => stop.store(code, .Relaxed)
+            }
+            let tries: u64 = 0
+            while turn.value.load(.Acquire) != k {
+                tries += 1
+                if tries > 64 { let _ = Sys.sched_yield() }
+            }
+            if used > 0 && stop.load(.Relaxed) == 0 {
+                try {
+                    write_all(1, out.view_range(0, used))?
+                } catch {
+                    std.os.Errno { code } => stop.store(0 - code, .Relaxed)
+                }
+            }
+            turn.value.store(k + 1, .Release)
+        }
+        0u8
+    }
+    let _ = parts.len()
+    let code = stop.load(.Relaxed)
+    if code < 0 {
+        complain(phrase_plain("write error: ", reason(0 - code)))
+        Sys.exit(1)
+    }
+    code
+}
+
+/// Reads the lines that start in step `k` into `text`, and returns where they are in it.
+priv fn piece(fd: i32, from: u64, to: u64, k: u64, end: u8, mut text: std.bytes.Bytes) -> Span needs { std.os.Libc } fails { std.os.Errno } {
+    let first = from + k * STEP
+    let last = std.num.min(first + STEP, to)
+    // One byte earlier, to see whether a line starts right at the beginning.
+    let base = if k == 0 { first } else { first - 1 }
+    let have: u64 = 0
+    let want = std.num.min(last + 256, to) - base
+    if text.len() < STEP + 512 { text.resize(STEP + 512, 0) }
+    let start: u64 = 0
+    loop {
+        while have < want {
+            let got = read_at(fd, mut text.slice_mut(have, want), base + have)?
+            if got == 0 { break }
+            have += got
+        }
+        if have == 0 { return Span { from: 0, to: 0 } }
+        if k > 0 && start == 0 {
+            start = std.bytes.find_byte(text, 0, have, end) + 1
+            // A line that starts right at the end belongs to the next step.
+            if start >= last - base { return Span { from: 0, to: 0 } }
+        }
+        let from_here = std.num.min(last - base, have) - 1
+        let close = std.bytes.find_byte(text, from_here, have, end)
+        if close < have { return Span { from: start, to: close + 1 } }
+        if have < want || base + have >= to {
+            if text.len() == have { text.resize(have + 1, 0) }
+            text.set(have, end)
+            return Span { from: start, to: have + 1 }
+        }
+        want = std.num.min(want * 2, to - base)
+        if text.len() < want + 1 { text.resize(want + 1, 0) }
+    }
+}

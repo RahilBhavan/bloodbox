@@ -1,0 +1,260 @@
+{
+  "tool": "cut",
+  "date": "2026-12-23",
+  "original": "cut (GNU coreutils) 9.12",
+  "blood": "0.0.21",
+  "cpu": "AMD Ryzen 9 8940HX with Radeon Graphics",
+  "kernel": "7.2.15-4-omarchy",
+  "load_before": 10.5,
+  "input": "synthetic, seed 20261223, 64 MB, warm cache; output to a file in memory",
+  "rounds": {
+    "big": 15,
+    "small": 200
+  },
+  "launch_only": {
+    "wall_ms": 0.23,
+    "wall_min_ms": 0.19,
+    "cpu_ms": 0.207,
+    "peak_mb": 0.88
+  },
+  "binary_kb": 503,
+  "goals": {
+    "speed": 10.0,
+    "startup": 2.0,
+    "memory": 2.0
+  },
+  "worst_case": {
+    "speed": 2.47,
+    "startup": 1.83,
+    "memory": 2.61
+  },
+  "reached": {
+    "speed": false,
+    "startup": false,
+    "memory": true
+  },
+  "cases": [
+    {
+      "args": "-d  -f2 {text}",
+      "big": {
+        "ours": {
+          "wall_ms": 26.548,
+          "wall_min_ms": 13.494,
+          "cpu_ms": 90.702,
+          "peak_mb": 0.82
+        },
+        "original": {
+          "wall_ms": 84.623,
+          "wall_min_ms": 63.742,
+          "cpu_ms": 83.425,
+          "peak_mb": 2.15
+        }
+      },
+      "small": {
+        "ours": {
+          "wall_ms": 0.36,
+          "wall_min_ms": 0.192,
+          "cpu_ms": 0.295,
+          "peak_mb": 0.3
+        },
+        "original": {
+          "wall_ms": 0.804,
+          "wall_min_ms": 0.384,
+          "cpu_ms": 0.734,
+          "peak_mb": 1.9
+        }
+      },
+      "times_better": {
+        "speed": 3.19,
+        "cpu": 0.92,
+        "startup": 2.23,
+        "memory": 2.62
+      }
+    },
+    {
+      "args": "-b 1-10 {text}",
+      "big": {
+        "ours": {
+          "wall_ms": 15.305,
+          "wall_min_ms": 9.986,
+          "cpu_ms": 49.698,
+          "peak_mb": 0.82
+        },
+        "original": {
+          "wall_ms": 66.83,
+          "wall_min_ms": 36.457,
+          "cpu_ms": 65.742,
+          "peak_mb": 2.14
+        }
+      },
+      "small": {
+        "ours": {
+          "wall_ms": 0.218,
+          "wall_min_ms": 0.171,
+          "cpu_ms": 0.19,
+          "peak_mb": 0.3
+        },
+        "original": {
+          "wall_ms": 0.421,
+          "wall_min_ms": 0.343,
+          "cpu_ms": 0.392,
+          "peak_mb": 1.89
+        }
+      },
+      "times_better": {
+        "speed": 4.37,
+        "cpu": 1.32,
+        "startup": 1.93,
+        "memory": 2.61
+      }
+    },
+    {
+      "args": "-d  -f3-5,8 {text}",
+      "big": {
+        "ours": {
+          "wall_ms": 15.047,
+          "wall_min_ms": 13.526,
+          "cpu_ms": 55.001,
+          "peak_mb": 0.82
+        },
+        "original": {
+          "wall_ms": 125.84,
+          "wall_min_ms": 121.186,
+          "cpu_ms": 125.076,
+          "peak_mb": 2.15
+        }
+      },
+      "small": {
+        "ours": {
+          "wall_ms": 0.195,
+          "wall_min_ms": 0.161,
+          "cpu_ms": 0.172,
+          "peak_mb": 0.3
+        },
+        "original": {
+          "wall_ms": 0.374,
+          "wall_min_ms": 0.328,
+          "cpu_ms": 0.351,
+          "peak_mb": 1.9
+        }
+      },
+      "times_better": {
+        "speed": 8.36,
+        "cpu": 2.27,
+        "startup": 1.92,
+        "memory": 2.62
+      }
+    },
+    {
+      "args": "-d  -f1,3 -O , {text}",
+      "big": {
+        "ours": {
+          "wall_ms": 16.695,
+          "wall_min_ms": 14.855,
+          "cpu_ms": 60.03,
+          "peak_mb": 0.82
+        },
+        "original": {
+          "wall_ms": 73.75,
+          "wall_min_ms": 69.006,
+          "cpu_ms": 73.34,
+          "peak_mb": 2.15
+        }
+      },
+      "small": {
+        "ours": {
+          "wall_ms": 0.208,
+          "wall_min_ms": 0.166,
+          "cpu_ms": 0.18,
+          "peak_mb": 0.3
+        },
+        "original": {
+          "wall_ms": 0.395,
+          "wall_min_ms": 0.338,
+          "cpu_ms": 0.37,
+          "peak_mb": 1.9
+        }
+      },
+      "times_better": {
+        "speed": 4.42,
+        "cpu": 1.22,
+        "startup": 1.9,
+        "memory": 2.62
+      }
+    },
+    {
+      "args": "-c 5- {text}",
+      "big": {
+        "ours": {
+          "wall_ms": 24.356,
+          "wall_min_ms": 21.259,
+          "cpu_ms": 89.881,
+          "peak_mb": 0.82
+        },
+        "original": {
+          "wall_ms": 60.234,
+          "wall_min_ms": 57.531,
+          "cpu_ms": 59.49,
+          "peak_mb": 2.15
+        }
+      },
+      "small": {
+        "ours": {
+          "wall_ms": 0.222,
+          "wall_min_ms": 0.166,
+          "cpu_ms": 0.189,
+          "peak_mb": 0.3
+        },
+        "original": {
+          "wall_ms": 0.406,
+          "wall_min_ms": 0.334,
+          "cpu_ms": 0.381,
+          "peak_mb": 1.89
+        }
+      },
+      "times_better": {
+        "speed": 2.47,
+        "cpu": 0.66,
+        "startup": 1.83,
+        "memory": 2.62
+      }
+    },
+    {
+      "args": "-w -f2 {text}",
+      "big": {
+        "ours": {
+          "wall_ms": 13.125,
+          "wall_min_ms": 10.233,
+          "cpu_ms": 45.302,
+          "peak_mb": 0.82
+        },
+        "original": {
+          "wall_ms": 71.807,
+          "wall_min_ms": 69.937,
+          "cpu_ms": 71.271,
+          "peak_mb": 2.15
+        }
+      },
+      "small": {
+        "ours": {
+          "wall_ms": 0.201,
+          "wall_min_ms": 0.173,
+          "cpu_ms": 0.182,
+          "peak_mb": 0.3
+        },
+        "original": {
+          "wall_ms": 0.388,
+          "wall_min_ms": 0.355,
+          "cpu_ms": 0.368,
+          "peak_mb": 1.9
+        }
+      },
+      "times_better": {
+        "speed": 5.47,
+        "cpu": 1.57,
+        "startup": 1.93,
+        "memory": 2.62
+      }
+    }
+  ]
+}

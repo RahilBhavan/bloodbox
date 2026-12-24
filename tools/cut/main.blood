@@ -1,0 +1,628 @@
+/// `cut OPTION... [FILE]...`: selected bytes or fields of each line.
+///
+/// Supports every option of the original except `--help` and `--version`: `-b -c -d -f -F -n -O -s
+/// -w -z`, `--complement` and their long names. Text is read in the C locale: one byte is one
+/// character, so `-c` equals `-b` and `-n` changes nothing.
+namespace cut
+
+const TO_END: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// How lines are taken apart.
+@derive(Copy)
+struct Job {
+    fields: bool = false
+    blanks: bool = false
+    trimmed: bool = false
+    delim: u8 = '\t'
+    end: u8 = '\n'
+    only: bool = false
+    /// Whether every selected piece is printed separately, because something else goes between them.
+    split: bool = false
+}
+
+/// Place in `data`: the delimiters and line ends not passed yet in the 64 bytes from `at`.
+@derive(Copy)
+struct Cursor { at: u64, delims: u64, ends: u64 }
+
+/// Marks the first blank of each run.
+@inline @overflow(wrap)
+fn blank_runs(data: [u8], at: u64) -> u64 {
+    let blanks = kit.mask(data, at, ' ') | kit.mask(data, at, '\t')
+    let before: u64 = if at > 0 && is_blank(data[at - 1]) { 1 } else { 0 }
+    blanks & ~((blanks << 1) | before)
+}
+
+@inline
+fn load(mut c: Cursor, data: [u8], at: u64, job: Job) {
+    c.at = at
+    if at + 64 <= data.len() {
+        c.ends = kit.mask(data, at, job.end)
+        c.delims = if job.blanks { blank_runs(data, at) } else if job.fields { kit.mask(data, at, job.delim) } else { 0 }
+        return
+    }
+    c.ends = 0
+    c.delims = 0
+    for k in at..data.len() {
+        if data[k] == job.end {
+            c.ends |= 1u64 << (k - at)
+        } else if if job.blanks { is_blank(data[k]) && (k == 0 || !is_blank(data[k - 1])) } else { job.fields && data[k] == job.delim } {
+            c.delims |= 1u64 << (k - at)
+        }
+    }
+}
+
+/// Where `pass` stopped: at the last delimiter asked for or at the line's end, after `seen` delimiters.
+@derive(Copy)
+struct Stop { at: u64, ended: bool, seen: u64 }
+
+/// Passes `count` delimiters, or fewer if the line ends first. `data` must end with a line end.
+@inline @overflow(wrap)
+fn pass(mut c: Cursor, data: [u8], job: Job, count: u64) -> Stop {
+    let seen: u64 = 0
+    loop {
+        // The delimiters before the next line end, or all of them if there is none here.
+        let before = c.delims & ((c.ends & (0 - c.ends)) - 1)
+        let n = std.u64.popcount(before)
+        if n >= count - seen {
+            for _ in 1..count - seen { before &= before - 1 }
+            let place = std.u64.trailing_zeros(before)
+            c.delims ^= c.delims & (before ^ (before - 1))
+            return Stop { at: c.at + place, ended: false, seen: count }
+        }
+        seen += n
+        if c.ends != 0 {
+            let place = std.u64.trailing_zeros(c.ends)
+            c.delims &= 0 - (c.ends & (0 - c.ends))
+            c.ends &= c.ends - 1
+            return Stop { at: c.at + place, ended: true, seen }
+        }
+        load(mut c, data, c.at + 64, job)
+    }
+}
+
+/// Appends `data[from..to]` to `out`. Short pieces are copied as 32 bytes, whatever their length.
+@inline
+fn put(mut out: [u8], mut used: u64, data: [u8], from: u64, to: u64) {
+    let size = to - from
+    if size <= 32 && from + 32 <= data.len() && used + 32 <= out.len() {
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(data, from), mut out, used)
+    } else {
+        let _ = std.slice.copy_bytes(mut out[used..used + size], data[from..to])
+    }
+    used += size
+}
+
+/// Everything the command line asked for. What goes between pieces is `one` byte, or `long` if that isn't empty.
+struct Plan { job: Job, ranges: Ranges, one: [u8; 1], long: std.bytes.Bytes }
+
+fn Plan.joint(p: Plan) -> [u8] { if p.long.is_empty() { p.one } else { p.long.view_of() } }
+
+impl kit.Work for Plan {
+    fn apart(w: Plan, lines: [u8], mut out: std.bytes.Bytes) -> u64 {
+        let need = room(lines.len(), w)
+        if out.len() < need { out.resize(need, 0) }
+        apart(lines, w, mut out.slice_mut(0, need))
+    }
+}
+
+/// How much room `apart` needs for its output.
+fn room(size: u64, plan: Plan) -> u64 { if plan.job.split { size * (1 + plan.joint().len()) + 64 } else { size + 64 } }
+
+/// Cuts every line of `data`, which ends with a line end, into `out`. Returns the size of the result.
+fn apart(data: [u8], plan: Plan, mut out: [u8]) -> u64 {
+    let job = plan.job
+    let ranges = plan.ranges.all()
+    let between = plan.joint()
+    if job.trimmed { return apart_trimmed(data, plan, mut out) }
+    if job.fields { return apart_fields(data, plan, mut out) }
+    let used: u64 = 0
+    let c = Cursor { at: 0, delims: 0, ends: 0 }
+    load(mut c, data, 0, job)
+    let line: u64 = 0
+    while line < data.len() {
+        let end = pass(mut c, data, job, TO_END).at
+        let r: u64 = 0
+        while r < ranges.len() && ranges[r] <= end - line {
+            if r > 0 && job.split { put(mut out, mut used, between, 0, between.len()) }
+            put(mut out, mut used, data, line + ranges[r] - 1, line + std.num.min(ranges[r + 1], end - line))
+            r += 2
+        }
+        out[used] = job.end
+        used += 1
+        line = end + 1
+    }
+    used
+}
+
+/// Where the field after the delimiter at `at` starts.
+@inline
+fn after(data: [u8], at: u64, job: Job) -> u64 {
+    let from = at + 1
+    if job.blanks { while is_blank(data[from]) { from += 1 } }
+    from
+}
+
+@overflow(wrap)
+fn apart_fields(data: [u8], plan: Plan, mut out: [u8]) -> u64 {
+    let job = plan.job
+    let ranges = plan.ranges.all()
+    let between = plan.joint()
+    let used: u64 = 0
+    let c = Cursor { at: 0, delims: 0, ends: 0 }
+    load(mut c, data, 0, job)
+    let line: u64 = 0
+    while line < data.len() {
+        let field: u64 = 1
+        let from = line
+        let stop = Stop { at: line, ended: false, seen: 0 }
+        let wrote = false
+        let r: u64 = 0
+        while r < ranges.len() {
+            if ranges[r] > field {
+                stop = pass(mut c, data, job, ranges[r] - field)
+                field += stop.seen
+                if stop.ended { break }
+                from = after(data, stop.at, job)
+            }
+            let last = ranges[r + 1]
+            loop {
+                stop = pass(mut c, data, job, if job.split { 1 } else if last == TO_END { TO_END } else { last - field + 1 })
+                field += stop.seen
+                // A line without any delimiter is printed whole or not at all.
+                if stop.ended && field == 1 { break }
+                if wrote { put(mut out, mut used, between, 0, between.len()) }
+                put(mut out, mut used, data, from, stop.at)
+                wrote = true
+                if stop.ended { break }
+                from = after(data, stop.at, job)
+                if field > last { break }
+            }
+            if stop.ended { break }
+            r += 2
+        }
+        if !stop.ended {
+            stop = pass(mut c, data, job, TO_END)
+            field += stop.seen
+        }
+        if field > 1 {
+            out[used] = job.end
+            used += 1
+        } else if !job.only {
+            put(mut out, mut used, data, line, stop.at + 1)
+        }
+        line = stop.at + 1
+    }
+    used
+}
+
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// Fields separated by runs of blanks, without those around the line.
+fn apart_trimmed(data: [u8], plan: Plan, mut out: [u8]) -> u64 {
+    let job = plan.job
+    let ranges = plan.ranges.all()
+    let between = plan.joint()
+    let used: u64 = 0
+    let line: u64 = 0
+    while line < data.len() {
+        let end = std.bytes.find_byte(data, line, data.len(), job.end)
+        let from = line
+        let to = end
+        while from < to && is_blank(data[from]) { from += 1 }
+        while to > from && is_blank(data[to - 1]) { to -= 1 }
+        let start = from
+        let field: u64 = 1
+        let wrote = false
+        let r: u64 = 0
+        loop {
+            let stop = from
+            while stop < to && !is_blank(data[stop]) { stop += 1 }
+            if stop == to && field == 1 { break }
+            while r < ranges.len() && ranges[r + 1] < field { r += 2 }
+            if r < ranges.len() && ranges[r] <= field {
+                if wrote { put(mut out, mut used, between, 0, between.len()) }
+                put(mut out, mut used, data, from, stop)
+                wrote = true
+            }
+            if stop == to { break }
+            field += 1
+            from = stop
+            while from < to && is_blank(data[from]) { from += 1 }
+        }
+        if field > 1 {
+            out[used] = job.end
+            used += 1
+        } else if !job.only {
+            put(mut out, mut used, data, start, to)
+            out[used] = job.end
+            used += 1
+        }
+        line = end + 1
+    }
+    used
+}
+
+/// When the delimiter is the line end itself, the lines of the whole input are the fields.
+@inline(never)
+fn cut_whole(fd: i32, plan: Plan) needs { kit.Io } fails { std.os.Errno } {
+    let job = plan.job
+    let ranges = plan.ranges.all()
+    let between = plan.joint()
+    let data = std.bytes.Bytes.new()
+    read_all(fd, if ranges.is_empty() { TO_END } else { ranges[ranges.len() - 1] }, mut data, job.end)?
+    if data.is_empty() || (job.only && ranges.is_empty()) { return }
+    let to = data.len()
+    if data.byte(to - 1) == job.end { to -= 1 }
+    let out = std.bytes.Bytes.new()
+    let field: u64 = 1
+    let from: u64 = 0
+    let wrote = false
+    let r: u64 = 0
+    loop {
+        let stop = std.bytes.find_byte(data, from, to, job.end)
+        if stop == to && field == 1 {
+            // The line end counts as a delimiter with nothing after it, if there is one.
+            let closed = to < data.len()
+            let chosen = !ranges.is_empty() && (!closed || ranges[0] == 1)
+            if job.only && !(closed && chosen) { return }
+            if chosen { out.push_bytes(data.view_range(0, to)) }
+            break
+        }
+        while r < ranges.len() && ranges[r + 1] < field { r += 2 }
+        if r < ranges.len() && ranges[r] <= field {
+            if wrote { out.push_bytes(between) }
+            out.push_bytes(data.view_range(from, stop))
+            wrote = true
+        }
+        if stop == to { break }
+        field += 1
+        from = stop + 1
+    }
+    out.push_byte(job.end)
+    kit.emit(out)
+}
+
+/// When no field is selected, the original looks at the input as a whole: one delimiter anywhere
+/// leaves only the line ends, even of lines without a delimiter.
+@inline(never)
+fn cut_nothing(fd: i32, job: Job) needs { kit.Io } fails { std.os.Errno } {
+    let data = std.bytes.Bytes.new()
+    read_all(fd, TO_END, mut data, job.end)?
+    if job.only { return }
+    let lines = kit.count(data, job.end)
+    if !job.blanks && kit.count(data, job.delim) == 0 {
+        // It also loses a last line without an end that is longer than 3 bytes or the only one.
+        let last = data.len()
+        while last > 0 && data.byte(last - 1) != job.end { last -= 1 }
+        if last < data.len() {
+            if last > 0 && data.len() - last <= 3 { data.push_byte(job.end) } else { data.truncate(last) }
+        }
+        kit.emit(data)
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    for _ in 0..lines { out.push_byte(job.end) }
+    kit.emit(out)
+}
+
+/// Reads to the end, or until `ends` line ends were seen.
+fn read_all(fd: i32, ends: u64, mut data: std.bytes.Bytes, end: u8) needs { kit.Io } fails { std.os.Errno } {
+    let used: u64 = 0
+    let left = ends
+    while left > 0 {
+        data.resize(used + 262144, 0)
+        let got = kit.read(fd, mut data.slice_mut(used, used + 262144))?
+        if got == 0 { break }
+        left -= std.num.min(left, kit.count(data.view_range(used, used + got), end))
+        used += got
+    }
+    data.truncate(used)
+}
+
+fn cut_file(fd: i32, plan: Plan) needs { kit.Io, std.tasks.Tasks } fails { std.os.Errno } {
+    let job = plan.job
+    if job.fields && !job.blanks && job.delim == job.end { return cut_whole(fd, plan)? }
+    if job.fields && !job.trimmed && plan.ranges.all().is_empty() { return cut_nothing(fd, job)? }
+    // Small input stays on the stack, because the first heap use costs as much as the rest.
+    let page: [u8; 4097] = [0; 4097]
+    let have: u64 = 0
+    while have < 4096 {
+        let got = kit.read(fd, mut page[have..4096])?
+        if got == 0 { break }
+        have += got
+    }
+    if have == 0 { return }
+    if have == 4096 || room(have + 1, plan) > 8320 { return cut_large(fd, page[..have], plan)? }
+    if page[have - 1] != job.end {
+        page[have] = job.end
+        have += 1
+    }
+    let out: [u8; 8320] = [0; 8320]
+    let used = apart(page[..have], plan, mut out)
+    kit.emit(out[..used])
+}
+
+@inline(never)
+fn cut_large(fd: i32, start: [u8], plan: Plan) needs { kit.Io, std.tasks.Tasks } fails { std.os.Errno } {
+    let job = plan.job
+    let st = std.sys.stat_of(0, 0)
+    let _ = std.os.Libc.fstat(fd, mut st)?
+    let size = std.sys.stat_size(st).to_u64()
+    if kit.is_regular(st) && size > kit.LARGE {
+        let from = std.os.FdAtSys.lseek(fd, 0, 1)?.to_u64() - start.len()
+        if from + kit.LARGE < size {
+            let code = kit.lanes(fd, from, size, job.end, plan)
+            if code != 0 { fail std.os.Errno { code } }
+            let _ = std.os.FdAtSys.lseek(fd, size.to_i64(), 0)?
+            return
+        }
+    }
+    let data = std.bytes.Bytes.zeroed(65536)
+    let out = std.bytes.Bytes.new()
+    data.copy_from_slice(0, start, 0, start.len())
+    let have = start.len()
+    let checked: u64 = 0
+    let more = true
+    while more {
+        // Room for one more line end.
+        if have + 1 >= data.len() { data.resize(data.len() * 2, 0) }
+        let top = data.len() - 1
+        let got = kit.read(fd, mut data.slice_mut(have, top))?
+        have += got
+        more = got > 0
+        let whole: u64 = 0
+        if more {
+            if std.bytes.rfind_byte(data.view_range(checked, have), job.end) is .Some(at) { whole = checked + at + 1 }
+        } else if have > 0 {
+            if data.byte(have - 1) != job.end {
+                data.set(have, job.end)
+                have += 1
+            }
+            whole = have
+        }
+        checked = have
+        if whole > 0 {
+            let used = plan.apart(data.view_range(0, whole), mut out)
+            kit.emit(out.view_range(0, used))
+            data.copy_within(0, whole, have - whole)
+            have -= whole
+            checked = have
+        }
+    }
+}
+
+/// The selected positions as pairs of first and last, in order and without overlaps.
+struct Ranges { small: [u64; 32], used: u64, large: Vec<u64> }
+
+fn Ranges.new() -> Ranges { Ranges { small: [0; 32], used: 0, large: Vec.new<u64>() } }
+
+fn Ranges.all(r: Ranges) -> [u64] { if r.large.is_empty() { r.small[..r.used] } else { r.large.view_of() } }
+
+fn Ranges.push(mut r: Ranges, from: u64, to: u64) {
+    if r.large.is_empty() && r.used < 32 {
+        r.small[r.used] = from
+        r.small[r.used + 1] = to
+        r.used += 2
+        return
+    }
+    if r.large.is_empty() { for x in r.small { r.large.push(x) } }
+    r.large.push(from)
+    r.large.push(to)
+}
+
+/// Sorts and joins `r`, and turns it inside out for `--complement`.
+fn tidy(r: Ranges, complement: bool) -> Ranges {
+    let all = r.all()
+    let ordered = true
+    for k in 1..all.len() / 2 { if all[2 * k] < all[2 * k - 2] { ordered = false } }
+    let sorted = Ranges.new()
+    if ordered {
+        for k in 0..all.len() / 2 { sorted.push(all[2 * k], all[2 * k + 1]) }
+    } else {
+        let order = Vec.new<Pair>()
+        for k in 0..all.len() / 2 { order.push(Pair { from: all[2 * k], to: all[2 * k + 1] }) }
+        order.sort()
+        for p in order { sorted.push(p.from, p.to) }
+    }
+    let done = Ranges.new()
+    let list = sorted.all()
+    let from = list[0]
+    let to = list[1]
+    let next: u64 = 1
+    for k in 1..=list.len() / 2 {
+        if k < list.len() / 2 && list[2 * k] <= to {
+            to = std.num.max(to, list[2 * k + 1])
+            continue
+        }
+        if complement {
+            if from > next { done.push(next, from - 1) }
+            next = if to == TO_END { TO_END } else { to + 1 }
+        } else {
+            done.push(from, to)
+        }
+        if k < list.len() / 2 {
+            from = list[2 * k]
+            to = list[2 * k + 1]
+        }
+    }
+    if complement && next != TO_END { done.push(next, TO_END) }
+    done
+}
+
+@derive(Eq, Ord, Copy)
+struct Pair { from: u64, to: u64 }
+
+fn misuse(message: str) needs { kit.Io } { kit.usage(std.bytes.of_str(message), 1) }
+
+/// Reads a list such as `1,3-5,7-`.
+fn parse(list: [u8], fields: bool) -> Ranges needs { kit.Io } {
+    let r = Ranges.new()
+    let at: u64 = 0
+    loop {
+        let from: u64 = 1
+        let to: u64 = 0
+        let left = false
+        let right = false
+        let dash = false
+        while at < list.len() && list[at] != ',' && !is_blank(list[at]) {
+            let c = list[at]
+            if c == '-' {
+                if dash { misuse(if fields { "invalid field range" } else { "invalid byte or character range" }) }
+                dash = true
+                at += 1
+                if left {
+                    if to == 0 { zero(fields) }
+                    from = to
+                }
+                to = 0
+            } else if c >= '0' && c <= '9' {
+                let digits = at
+                while digits < list.len() && list[digits] >= '0' && list[digits] <= '9' { digits += 1 }
+                let n = kit.parse_count(list[at..digits]) ?? TO_END
+                if n == TO_END {
+                    kit.usage(kit.phrase(if fields { "field number " } else { "byte/character offset " }, list[at..digits], " is too large", ""), 1)
+                }
+                to = n
+                if dash { right = true } else { left = true }
+                at = digits
+            } else {
+                kit.usage(kit.phrase(if fields { "invalid field value " } else { "invalid byte/character position " }, list[at..], "", ""), 1)
+            }
+        }
+        if dash {
+            if !left && !right { misuse("invalid range with no endpoint: -") }
+            if !right { to = TO_END }
+            if to < from { misuse("invalid decreasing range") }
+        } else {
+            if to == 0 { zero(fields) }
+            from = to
+        }
+        r.push(from, to)
+        if at >= list.len() { return r }
+        at += 1
+    }
+}
+
+fn zero(fields: bool) needs { kit.Io } {
+    misuse(if fields { "fields are numbered from 1" } else { "byte/character positions are numbered from 1" })
+}
+
+fn next_item(mut walk: kit.Walk, text: [u8]) -> kit.Item needs { kit.Io } {
+    walk.next(text, b"b:c:d:f:F:nO:swz", [
+        kit.Long { name: "bytes", takes: .Value, code: 'b' },
+        kit.Long { name: "characters", takes: .Value, code: 'c' },
+        kit.Long { name: "fields", takes: .Value, code: 'f' },
+        kit.Long { name: "delimiter", takes: .Value, code: 'd' },
+        kit.Long { name: "no-partial", takes: .Nothing, code: 'n' },
+        kit.Long { name: "whitespace-delimited", takes: .Maybe, code: 'w' },
+        kit.Long { name: "only-delimited", takes: .Nothing, code: 's' },
+        kit.Long { name: "output-delimiter", takes: .Value, code: 'O' },
+        kit.Long { name: "complement", takes: .Nothing, code: 'C' },
+        kit.Long { name: "zero-terminated", takes: .Nothing, code: 'z' },
+        kit.Long { name: "help", takes: .Nothing, code: 'H' },
+        kit.Long { name: "version", takes: .Nothing, code: 'V' },
+    ], 1)
+}
+
+fn run() -> u8 needs { kit.Io, std.tasks.Tasks } {
+    let args = kit.Args.load()
+    let text = args.text()
+    let job = Job {}
+    let list: Option<kit.Span> = .None
+    let between: Option<kit.Span> = .None
+    let single = false
+    let given = false
+    let complement = false
+    let files: u64 = 0
+    let start = kit.Walk.start(text)
+    let walk = start
+    loop {
+        match next_item(mut walk, text) {
+            .Operand { .. } => { files += 1 }
+            .End => break,
+            .Opt { code, value } => match code {
+                'b' | 'c' | 'f' | 'F' => {
+                    if list.is_some() { misuse("only one list may be specified") }
+                    list = value
+                    job.fields = code == 'f' || code == 'F'
+                    if code == 'F' { single = true }
+                }
+                'd' => {
+                    if value is .Some(v) {
+                        let d = v.of(text)
+                        if d.len() > 1 { misuse("the delimiter must be a single character") }
+                        job.delim = if d.is_empty() { 0 } else { d[0] }
+                        given = true
+                    }
+                }
+                'w' => {
+                    job.blanks = true
+                    if value is .Some(v) {
+                        if kit.choose(v.of(text), ["trimmed"]).is_none() {
+                            kit.complain(kit.phrase("invalid argument ", v.of(text), " for ", kit.quote("--whitespace-delimited", true)))
+                            kit.bad_choice(["trimmed"], 1)
+                        }
+                        job.trimmed = true
+                    }
+                }
+                's' => { job.only = true }
+                'O' => { between = value }
+                'C' => { complement = true }
+                'z' => { job.end = 0 }
+                _ => (),
+            }
+        }
+    }
+    let .Some(chosen) = list else {
+        misuse("you must specify a list of bytes, characters, or fields")
+        return 1
+    }
+    if !job.fields {
+        if given || job.blanks { misuse("an input delimiter makes sense\n\tonly when operating on fields") }
+        if job.only { misuse("suppressing non-delimited lines makes sense\n\tonly when operating on fields") }
+    }
+    if given && job.blanks { misuse("-d and -w are mutually exclusive") }
+    if single && !given { job.blanks = true }
+    let ranges = tidy(parse(chosen.of(text), job.fields), complement)
+    // An empty string between fields means a NUL.
+    // An empty string between pieces means a NUL.
+    let usual = if single { ' ' } else if job.blanks { '\t' } else { job.delim }
+    let plan = Plan { job, ranges, one: [usual], long: std.bytes.Bytes.new() }
+    if between is .Some(b) {
+        if b.to - b.from > 1 { plan.long.push_bytes(b.of(text)) } else { plan.one = [if b.from == b.to { 0 } else { b.of(text)[0] }] }
+    }
+    let same = plan.long.is_empty() && plan.one[0] == job.delim
+    plan.job.split = if job.fields { job.blanks || !same } else { between.is_some() }
+    let status: u8 = 0
+    if files == 0 { one_file(b"-", plan, mut status) }
+    walk = start
+    loop {
+        match next_item(mut walk, text) {
+            .Operand { at } => one_file(at.of(text), plan, mut status),
+            .End => break,
+            .Opt { .. } => (),
+        }
+    }
+    status
+}
+
+fn one_file(name: [u8], plan: Plan, mut status: u8) needs { kit.Io, std.tasks.Tasks } {
+    let stdin = name.len() == 1 && name[0] == '-'
+    try {
+        let fd = if stdin { 0 } else { kit.open(name, 0)? }
+        cut_file(fd, plan)?
+        if !stdin { let _ = kit.Sys.close(fd) }
+    } catch {
+        std.os.Errno { code } => {
+            kit.complain_file(name, code)
+            status = 1
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys, std.tasks.PoolTasks } {
+        kit.finish(run())
+        0
+    }
+}
