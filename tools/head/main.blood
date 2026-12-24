@@ -1,0 +1,329 @@
+/// `head [OPTION]... [FILE]...`: the first lines or bytes of each file.
+///
+/// Supports every option of the original except `--help` and `--version`: `-c -n -q -v -z`, their
+/// long names, counts with a leading `-` or a size suffix, and the old `-NUM[bkmclqvz]` form.
+namespace head
+
+/// How much to print. With `all_but`, `count` is what to leave off the end.
+@derive(Copy)
+struct Job { lines: bool = true, count: u64 = 10, all_but: bool = false, end: u8 = '\n', headers: Option<bool> = .None, printed: bool = false, status: u8 = 0 }
+
+fn emit(data: [u8]) needs { kit.Io } {
+    try {
+        kit.write_all(1, data)?
+    } catch {
+        // The original notices a failed small write only when it closes its output, and says so differently.
+        std.os.Errno { code } => {
+            kit.complain(if data.len() < 4096 {
+                kit.phrase_plain("write error: ", kit.reason(code))
+            } else {
+                kit.phrase("error writing ", "standard output", ": ", kit.reason(code))
+            })
+            kit.Sys.exit(1)
+        }
+    }
+}
+
+/// Moves back over input that was read but not printed, for whatever reads the file next.
+/// A pipe can't do this, and that is fine.
+fn give_back(fd: i32, unused: u64) needs { kit.Io } {
+    if unused > 0 { let _ = try std.os.FdAtSys.lseek(fd, 0 - unused.to_i64(), 1) }
+}
+
+/// Prints the first `count` bytes of what `fd` still holds. Only input that fills a page gets the big buffer.
+fn copy_bytes(fd: i32, count: u64) needs { kit.Io } fails { std.os.Errno } {
+    let left = count
+    let page: [u8; 4096] = [0; 4096]
+    while left > 0 {
+        let got = kit.read(fd, mut page[0..std.num.min(left, 4096)])?
+        if got == 0 { return }
+        emit(page[..got])
+        left -= got
+        if got == 4096 { return copy_rest(fd, left)? }
+    }
+}
+
+@inline(never)
+fn copy_rest(fd: i32, count: u64) needs { kit.Io } fails { std.os.Errno } {
+    let left = count - kit.pass(fd, count)
+    let buffer: [u8; 131072] = [0; 131072]
+    while left > 0 {
+        let got = kit.read(fd, mut buffer[0..std.num.min(left, 131072)])?
+        if got == 0 { return }
+        emit(buffer[..got])
+        left -= got
+    }
+}
+
+/// Prints lines out of `buffer`-sized reads until `left` is 0. True if the file ended or that was all.
+fn copy_lines(fd: i32, mut buffer: [u8], end: u8, mut left: u64, once: bool) -> bool needs { kit.Io } fails { std.os.Errno } {
+    loop {
+        let got = kit.read(fd, mut buffer)?
+        if got == 0 { return true }
+        let to = kit.skip(buffer[..got], end, mut left)
+        emit(buffer[..to])
+        if left == 0 {
+            give_back(fd, got - to)
+            return true
+        }
+        if once && got == buffer.len() { return false }
+    }
+}
+
+@inline(never)
+fn copy_many_lines(fd: i32, end: u8, mut left: u64) needs { kit.Io } fails { std.os.Errno } {
+    let buffer: [u8; 131072] = [0; 131072]
+    let _ = copy_lines(fd, mut buffer, end, mut left, false)?
+}
+
+/// Everything but the end, for input whose size isn't known: holds back what might be the end.
+/// Small input stays in one page on the stack, because the first heap use costs as much as the rest.
+fn hold_back(fd: i32, job: Job) needs { kit.Io } fails { std.os.Errno } {
+    let page: [u8; 4096] = [0; 4096]
+    let used: u64 = 0
+    loop {
+        let got = kit.read(fd, mut page[used..4096])?
+        used += got
+        if got == 0 {
+            let to = cut(page[..used], job)
+            emit(page[..to])
+            give_back(fd, used - to)
+            return
+        }
+        if used == 4096 { return hold_back_large(fd, page, job)? }
+    }
+}
+
+/// How much of `data` to print when it holds the whole input.
+fn cut(data: [u8], job: Job) -> u64 {
+    if job.lines { line_cut(data, job) } else { data.len() - std.num.min(data.len(), job.count) }
+}
+
+@inline(never)
+fn hold_back_large(fd: i32, start: [u8], job: Job) needs { kit.Io } fails { std.os.Errno } {
+    let held = std.bytes.Bytes.new()
+    held.push_bytes(start)
+    let lines = if job.lines { kit.count(start, job.end) } else { 0 }
+    let block: [u8; 65536] = [0; 65536]
+    loop {
+        let got = kit.read(fd, mut block)?
+        if got == 0 { break }
+        held.push_bytes(block[..got])
+        let ready = if job.lines {
+            lines += kit.count(block[..got], job.end)
+            // One more line end than the lines held back, in case the last line has none.
+            let extra = if lines > job.count { lines - job.count - 1 } else { 0 }
+            lines -= extra
+            kit.skip(held, job.end, mut extra)
+        } else {
+            held.len() - std.num.min(held.len(), job.count)
+        }
+        // Moving the rest to the front costs as much as it saves until a good part can go.
+        if ready > held.len() / 2 || ready >= 1048576 {
+            emit(held.view_range(0, ready))
+            held.consume(ready)
+        } else if job.lines {
+            lines += kit.count(held.view_range(0, ready), job.end)
+        }
+    }
+    let to = cut(held, job)
+    emit(held.view_range(0, to))
+    give_back(fd, held.len() - to)
+}
+
+/// Where the last `count` lines of `data` start. A last line without an end is a line too.
+fn line_cut(data: [u8], job: Job) -> u64 {
+    if job.count == 0 || data.is_empty() { return data.len() }
+    let left = if data[data.len() - 1] == job.end && job.count < std.u64.MAX { job.count + 1 } else { job.count }
+    kit.skip_back(data, job.end, mut left)
+}
+
+/// Everything but the end of a regular file that is `size` bytes long and read up to `here`.
+fn copy_sized(fd: i32, here: u64, size: u64, job: Job) needs { kit.Io } fails { std.os.Errno } {
+    if !job.lines {
+        if size - here > job.count { copy_bytes(fd, size - here - job.count)? }
+        return
+    }
+    let buffer: [u8; 65536] = [0; 65536]
+    let to = size
+    let left = job.count
+    let first = true
+    while to > here && left > 0 {
+        // Reads end on a multiple of the buffer size, so each one is a whole number of pages.
+        let from = std.num.max(here, (to - 1) / 65536 * 65536)
+        let got = kit.read_at(fd, mut buffer[0..to - from], from)?
+        if got < to - from { return hold_back(fd, job)? }
+        if first && buffer[got - 1] == job.end && left < std.u64.MAX { left += 1 }
+        first = false
+        to = from + kit.skip_back(buffer[..got], job.end, mut left)
+    }
+    if to > here { return copy_bytes(fd, to - here)? }
+    // The original has read its first 8 KB by the time it knows there is nothing to print.
+    if size - here > 8192 { let _ = std.os.FdAtSys.lseek(fd, (here + 8192).to_i64(), 0)? }
+}
+
+/// Everything but the end. Leaves the file just past what was printed, for whatever reads it next.
+fn copy_all_but(fd: i32, job: Job) needs { kit.Io } fails { std.os.Errno } {
+    if job.count == std.u64.MAX { return }
+    let st = std.sys.stat_of(0, 0)
+    let _ = std.os.Libc.fstat(fd, mut st)?
+    let size = std.sys.stat_size(st).to_u64()
+    if !kit.is_regular(st) { return hold_back(fd, job)? }
+    let here = std.os.FdAtSys.lseek(fd, 0, 1)?.to_u64()
+    // Files in /proc and /sys claim no size or a full page.
+    if size > 4096 && here < size { return copy_sized(fd, here, size, job)? }
+    hold_back(fd, job)?
+}
+
+fn copy(fd: i32, job: Job) needs { kit.Io } fails { std.os.Errno } {
+    if job.all_but { return copy_all_but(fd, job)? }
+    if !job.lines { return copy_bytes(fd, job.count)? }
+    let left = job.count
+    if left == 0 { return }
+    let page: [u8; 4096] = [0; 4096]
+    if !copy_lines(fd, mut page, job.end, mut left, true)? { copy_many_lines(fd, job.end, mut left)? }
+}
+
+fn one_file(mut job: Job, name: [u8], header: bool) needs { kit.Io } {
+    let stdin = name.len() == 1 && name[0] == '-'
+    let fd = 0i32
+    if !stdin {
+        try {
+            fd = kit.open(name, 0)?
+        } catch {
+            std.os.Errno { code } => {
+                job.status = 1
+                kit.complain(kit.phrase("cannot open ", name, " for reading: ", kit.reason(code)))
+                return
+            }
+        }
+    }
+    if header {
+        let out = kit.Out.new()
+        out.push(if job.printed { "\n==> " } else { "==> " })
+        out.push(if stdin { kit.quote("standard input", false) } else { kit.quote(name, false) })
+        out.push(" <==\n")
+        out.flush()
+        job.printed = true
+    }
+    try {
+        copy(fd, job)?
+    } catch {
+        std.os.Errno { code } => {
+            job.status = 1
+            kit.complain(kit.phrase("error reading ", if stdin { "standard input" } else { name }, ": ", kit.reason(code)))
+        }
+    }
+    if !stdin { let _ = kit.Sys.close(fd) }
+}
+
+fn next_item(mut walk: kit.Walk, text: [u8]) -> kit.Item needs { kit.Io } {
+    let item = walk.next(text, b"c:n:qvz0123456789", [
+        kit.Long { name: "bytes", takes: .Value, code: 'c' },
+        kit.Long { name: "lines", takes: .Value, code: 'n' },
+        kit.Long { name: "quiet", takes: .Nothing, code: 'q' },
+        kit.Long { name: "silent", takes: .Nothing, code: 'q' },
+        kit.Long { name: "verbose", takes: .Nothing, code: 'v' },
+        kit.Long { name: "zero-terminated", takes: .Nothing, code: 'z' },
+        kit.Long { name: "help", takes: .Nothing, code: 'H' },
+        kit.Long { name: "version", takes: .Nothing, code: 'V' },
+    ], 1)
+    if item is .Opt { code, .. } {
+        if code >= '0' && code <= '9' { bad_trailing(code) }
+    }
+    item
+}
+
+fn bad_trailing(c: u8) needs { kit.Io } {
+    let m = std.bytes.Bytes.new()
+    m.push_str("invalid trailing option -- ")
+    m.push_byte(c)
+    kit.usage(m, 1)
+}
+
+/// Sets the count from the value of `-n` or `-c`.
+fn set_count(mut job: Job, value: [u8], lines: bool) needs { kit.Io } {
+    job.lines = lines
+    job.all_but = !value.is_empty() && value[0] == '-'
+    let number = if job.all_but { value[1..] } else { value }
+    if kit.parse_count(number) is .Some(n) {
+        job.count = n
+    } else {
+        kit.complain(kit.phrase(if lines { "invalid number of lines: " } else { "invalid number of bytes: " }, number, "", ""))
+        kit.Sys.exit(1)
+    }
+}
+
+/// Reads the old form, `-NUM` and letters, which only the first argument may have.
+fn old_form(mut job: Job, arg: [u8]) needs { kit.Io } {
+    let at: u64 = 1
+    while at < arg.len() && arg[at] >= '0' && arg[at] <= '9' { at += 1 }
+    let digits = at
+    let unit: u8 = 0
+    while at < arg.len() {
+        match arg[at] {
+            'c' => {
+                job.lines = false
+                unit = 0
+            }
+            'b' | 'k' | 'm' => {
+                job.lines = false
+                unit = arg[at]
+            }
+            'l' => { job.lines = true }
+            'q' => { job.headers = .Some(false) }
+            'v' => { job.headers = .Some(true) }
+            'z' => { job.end = 0 }
+            _ => bad_trailing(arg[at]),
+        }
+        at += 1
+    }
+    let number = std.bytes.Bytes.new()
+    number.push_bytes(arg[1..digits])
+    if unit != 0 { number.push_byte(unit) }
+    set_count(mut job, number, job.lines)
+}
+
+fn run() -> u8 needs { kit.Io } {
+    let args = kit.Args.load()
+    let text = args.text()
+    let job = Job {}
+    let start = kit.Walk.start(text)
+    if start.at + 1 < text.len() && text[start.at] == '-' && text[start.at + 1] >= '0' && text[start.at + 1] <= '9' {
+        let end = std.bytes.find_byte(text, start.at, text.len(), 0)
+        old_form(mut job, text[start.at..end])
+        start.at = end + 1
+    }
+    let files: u64 = 0
+    let walk = start
+    loop {
+        match next_item(mut walk, text) {
+            .Operand { .. } => { files += 1 }
+            .End => break,
+            .Opt { code, value } => match code {
+                'q' => { job.headers = .Some(false) }
+                'v' => { job.headers = .Some(true) }
+                'z' => { job.end = 0 }
+                _ => { if value is .Some(v) { set_count(mut job, v.of(text), code == 'n') } }
+            }
+        }
+    }
+    let header = job.headers ?? (files > 1)
+    if files == 0 { one_file(mut job, b"-", header) }
+    walk = start
+    loop {
+        match next_item(mut walk, text) {
+            .Operand { at } => one_file(mut job, at.of(text), header),
+            .End => break,
+            .Opt { .. } => (),
+        }
+    }
+    job.status
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys } {
+        kit.finish(run())
+        0
+    }
+}

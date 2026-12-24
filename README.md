@@ -11,7 +11,8 @@ Each figure is how many times better bloodbox is than the original. **Below 1x m
 <!-- results -->
 | Tool | Speed (goal 10x) | Startup (goal 2x) | Memory (goal 2x) | CPU time | Goals reached |
 |---|---|---|---|---|---|
-| [`wc`](bench/results/wc.json) | 2.33x | 2.28x | 2.32x | 0.57x | 2 of 3 |
+| [`head`](bench/results/head.json) | 1.46x | 1.7x | 4.53x | 1.46x | 1 of 3 |
+| [`wc`](bench/results/wc.json) | 2.43x | 2.26x | 2.34x | 0.51x | 2 of 3 |
 <!-- /results -->
 
 Inputs are synthetic: 64 MB of text from a fixed seed, read from a warm cache. Each linked file has the machine, versions, options and raw medians. Speed is wall time. CPU time is listed next to it so that extra threads can't pass as efficiency.

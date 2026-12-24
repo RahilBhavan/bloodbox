@@ -1,0 +1,64 @@
+/// Counts with the usual size suffixes.
+namespace kit
+
+/// Reads `512`, `10k`, `3MB` or `2GiB`. A count too large for 64 bits becomes the largest one.
+/// Leading spaces and one `+` are allowed. `None` if anything else is there.
+pub fn parse_count(text: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while at < text.len() && (text[at] == ' ' || (text[at] >= 9 && text[at] <= 13)) { at += 1 }
+    if at < text.len() && text[at] == '+' { at += 1 }
+    let from = at
+    let n: u64 = 0
+    let huge = false
+    while at < text.len() && text[at] >= '0' && text[at] <= '9' {
+        let digit = (text[at] - '0').to_u64()
+        if n > (std.u64.MAX - digit) / 10 { huge = true } else { n = n * 10 + digit }
+        at += 1
+    }
+    if at == from {
+        if at == text.len() { return .None }
+        n = 1
+    }
+    if at < text.len() {
+        let power: u64 = match text[at] {
+            'b' => 0,
+            'k' | 'K' => 1,
+            'm' | 'M' => 2,
+            'G' => 3,
+            'T' => 4,
+            'P' => 5,
+            'E' => 6,
+            'Z' => 7,
+            'Y' => 8,
+            'R' => 9,
+            'Q' => 10,
+            _ => return .None,
+        }
+        let rest = text[at + 1..]
+        let base: u64 = 1024
+        if power > 0 && rest.len() == 1 && rest[0] == 'B' {
+            base = 1000
+        } else if !rest.is_empty() && !(power > 0 && rest.len() == 2 && rest[0] == 'i' && rest[1] == 'B') {
+            return .None
+        }
+        if power == 0 { times(mut n, 512, mut huge) }
+        for _ in 0..power { times(mut n, base, mut huge) }
+    }
+    .Some(if huge { std.u64.MAX } else { n })
+}
+
+priv fn times(mut n: u64, by: u64, mut huge: bool) {
+    if n > std.u64.MAX / by { huge = true } else { n = n * by }
+}
+
+test "counts with suffixes" {
+    assert parse_count(b"12") == .Some(12)
+    assert parse_count(b" +1b") == .Some(512)
+    assert parse_count(b"k") == .Some(1024)
+    assert parse_count(b"2MB") == .Some(2000000)
+    assert parse_count(b"1KiB") == .Some(1024)
+    assert parse_count(b"0Q") == .Some(0)
+    assert parse_count(b"5Q") == .Some(std.u64.MAX)
+    assert parse_count(b"99999999999999999999") == .Some(std.u64.MAX)
+    for bad in ["", "x", "5x", "1Ki", "1bb", "1 ", "0x1", "-1", "1KiBB"] { assert parse_count(bad).is_none() }
+}

@@ -31,3 +31,5 @@ Work on an open tool goes in rounds. One round is: profile, name the biggest cos
 Gains under 5% are treated as noise. Run benchmarks with the machine otherwise quiet; the load at the start is saved in each result. Change the harness only to fix it, in its own commit, then rerun every published result.
 
 Starting any process costs time and memory that no tool can avoid. Each result records it as `launch_only`: a static C program that does nothing, run the same way. Peak memory is read from `/proc` as the process exits, in runs of its own that aren't timed. Where the original takes less than ten times `launch_only`, as `wc -c` does, no program can reach the speed goal. The goal stays, and the result shows how close the tool came.
+
+Output has a cost of its own too. Writing 64 MB to the benchmark's file in memory took 18 ms on the first machine (measured December 23, 2026 with a C program that only writes). A tool that prints most of its input can't reach the speed goal if the original takes less than ten times that.

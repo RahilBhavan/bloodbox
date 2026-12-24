@@ -11,13 +11,13 @@ pub struct Span { from: u64, to: u64 }
 
 pub fn Span.of(s: Span, text: [u8]) -> [u8] from { text } { text[s.from..s.to] }
 
-const SMALL: u64 = 4096
+const SMALL: u64 = 1024
 
 /// The arguments, joined as `NAME\0ARG\0ARG\0`. `large` is used only when they don't fit in `small`.
-pub struct Args { small: [u8; 4096], size: u64, large: std.bytes.Bytes }
+pub struct Args { small: [u8; 1024], size: u64, large: std.bytes.Bytes }
 
 pub fn Args.load() -> Args needs { Io } {
-    let a = Args { small: [0; 4096], size: 0, large: std.bytes.Bytes.new() }
+    let a = Args { small: [0; 1024], size: 0, large: std.bytes.Bytes.new() }
     try {
         let fd = open(b"/proc/self/cmdline", 0)?
         a.size = read(fd, mut a.small)?

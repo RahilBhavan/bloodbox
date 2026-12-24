@@ -1,4 +1,4 @@
 Package {
     name: "kit"
-    ffi: Ffi { symbols: ["open", "stat", "getenv", "close", "_exit"] }
+    ffi: Ffi { symbols: ["open", "stat", "getenv", "copy_file_range", "sendfile", "close", "_exit"] }
 }

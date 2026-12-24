@@ -5,6 +5,8 @@ namespace kit
 pub shareable extern service Sys {
     fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
     fn stat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat";
+    fn copy_file_range(from: i32, from_at: Option<std.ffi.MutPtr<i64>>, to: i32, to_at: Option<std.ffi.MutPtr<i64>>, count: u64, flags: u32) -> i64 fails { std.os.Errno } = "copy_file_range";
+    fn sendfile(to: i32, from: i32, from_at: Option<std.ffi.MutPtr<i64>>, count: u64) -> i64 fails { std.os.Errno } = "sendfile";
     fn getenv(@ptr name: [u8]) -> Option<std.ffi.Ptr<u8>> = "getenv";
     fn close(fd: i32) -> i32 = "close";
     fn exit(code: i32) = "_exit";
@@ -25,10 +27,21 @@ priv fn terminated(path: [u8], mut into: [u8]) -> bool {
 
 /// Opens `path`, which may hold any bytes except NUL, with the `O_*` bits in `flags`.
 pub fn open(path: [u8], flags: i32) -> i32 needs { Sys } fails { std.os.Errno } {
+    if path.len() >= 256 { return open_long(path, flags)? }
+    let z: [u8; 256] = [0; 256]
+    let _ = terminated(path, mut z)
+    Sys.open(z, flags, 438)?
+}
+
+@inline(never)
+priv fn open_long(path: [u8], flags: i32) -> i32 needs { Sys } fails { std.os.Errno } {
     let z: [u8; 4096] = [0; 4096]
     if !terminated(path, mut z) { fail std.os.Errno { code: 36 } }
     Sys.open(z, flags, 438)?
 }
+
+/// Ends the program at once. There is nothing to tidy up, and an ordinary return sets up the heap to do it.
+pub fn finish(status: u8) needs { Sys } { Sys.exit(status.to_i32()) }
 
 /// Reads once into `buf`, retrying an interrupted call. 0 means end of file.
 pub fn read(fd: i32, mut buf: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
@@ -39,6 +52,37 @@ pub fn read(fd: i32, mut buf: [u8]) -> u64 needs { std.os.Libc } fails { std.os.
             std.os.Errno { code } => { if code != INTERRUPTED { fail std.os.Errno { code } } }
         }
     }
+}
+
+/// Reads at a position, leaving the descriptor's own offset alone.
+pub fn read_at(fd: i32, mut buf: [u8], at: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.Libc.pread(fd, mut buf, at.to_i64())?.to_u64()
+}
+
+/// Hands up to `count` bytes from `fd` to standard output inside the kernel. Returns how many it
+/// moved, which is less than `count` at the end of the file or where the kernel can't do this.
+pub fn pass(fd: i32, count: u64) -> u64 needs { Io } {
+    let left = count
+    let shared = true
+    while left > 0 {
+        let step = std.num.min(left, 0x40000000)
+        try {
+            let got = if shared {
+                Sys.copy_file_range(fd, .None, 1, .None, step, 0)?
+            } else {
+                Sys.sendfile(1, fd, .None, step)?
+            }
+            if got == 0 && !shared { break }
+            if got == 0 { shared = false }
+            left -= got.to_u64()
+        } catch {
+            std.os.Errno { .. } => {
+                if !shared { break }
+                shared = false
+            }
+        }
+    }
+    count - left
 }
 
 pub fn write_all(fd: i32, data: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
@@ -78,6 +122,23 @@ pub fn complain_file(file: [u8], code: i32) needs { Io } {
     complain(m)
 }
 
+pub fn phrase_plain(before: str, after: [u8]) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    m.push_str(before)
+    m.push_bytes(after)
+    m
+}
+
+/// `before`, `name` in quotes, `after` and `reason`, joined.
+pub fn phrase(before: str, name: [u8], after: str, reason: [u8]) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    m.push_str(before)
+    m.push_bytes(quote(name, true))
+    m.push_str(after)
+    m.push_bytes(reason)
+    m
+}
+
 /// Complains, points at `--help`, and ends the program with `status`.
 pub fn usage(message: [u8], status: i32) needs { Io } {
     complain(message)
@@ -105,10 +166,7 @@ pub fn emit(data: [u8]) needs { Io } {
         write_all(1, data)?
     } catch {
         std.os.Errno { code } => {
-            let m = std.bytes.Bytes.new()
-            m.push_str("write error: ")
-            m.push_str(reason(code))
-            complain(m)
+            complain(phrase_plain("write error: ", reason(code)))
             Sys.exit(1)
         }
     }

@@ -1,0 +1,186 @@
+{
+  "tool": "head",
+  "date": "2026-12-23",
+  "original": "head (GNU coreutils) 9.12",
+  "blood": "0.0.21",
+  "cpu": "AMD Ryzen 9 8940HX with Radeon Graphics",
+  "kernel": "7.2.15-4-omarchy",
+  "load_before": 6.3,
+  "input": "synthetic, seed 20261223, 64 MB, warm cache; output to a file in memory",
+  "rounds": {
+    "big": 15,
+    "small": 200
+  },
+  "launch_only": {
+    "wall_ms": 0.191,
+    "wall_min_ms": 0.17,
+    "cpu_ms": 0.173,
+    "peak_mb": 0.88
+  },
+  "binary_kb": 188,
+  "goals": {
+    "speed": 10.0,
+    "startup": 2.0,
+    "memory": 2.0
+  },
+  "worst_case": {
+    "speed": 1.46,
+    "startup": 1.7,
+    "memory": 4.53
+  },
+  "reached": {
+    "speed": false,
+    "startup": false,
+    "memory": true
+  },
+  "cases": [
+    {
+      "args": "-n 1000000 {text}",
+      "big": {
+        "ours": {
+          "wall_ms": 25.475,
+          "wall_min_ms": 24.373,
+          "cpu_ms": 25.252,
+          "peak_mb": 0.42
+        },
+        "original": {
+          "wall_ms": 51.448,
+          "wall_min_ms": 49.822,
+          "cpu_ms": 50.819,
+          "peak_mb": 1.95
+        }
+      },
+      "small": {
+        "ours": {
+          "wall_ms": 0.192,
+          "wall_min_ms": 0.165,
+          "cpu_ms": 0.174,
+          "peak_mb": 0.3
+        },
+        "original": {
+          "wall_ms": 0.344,
+          "wall_min_ms": 0.316,
+          "cpu_ms": 0.327,
+          "peak_mb": 1.95
+        }
+      },
+      "times_better": {
+        "speed": 2.02,
+        "cpu": 2.01,
+        "startup": 1.79,
+        "memory": 4.64
+      }
+    },
+    {
+      "args": "-n -1000 {text}",
+      "big": {
+        "ours": {
+          "wall_ms": 25.137,
+          "wall_min_ms": 23.972,
+          "cpu_ms": 24.958,
+          "peak_mb": 0.43
+        },
+        "original": {
+          "wall_ms": 36.807,
+          "wall_min_ms": 35.02,
+          "cpu_ms": 36.438,
+          "peak_mb": 1.96
+        }
+      },
+      "small": {
+        "ours": {
+          "wall_ms": 0.195,
+          "wall_min_ms": 0.167,
+          "cpu_ms": 0.175,
+          "peak_mb": 0.3
+        },
+        "original": {
+          "wall_ms": 0.341,
+          "wall_min_ms": 0.31,
+          "cpu_ms": 0.324,
+          "peak_mb": 1.95
+        }
+      },
+      "times_better": {
+        "speed": 1.46,
+        "cpu": 1.46,
+        "startup": 1.75,
+        "memory": 4.56
+      }
+    },
+    {
+      "args": "-c 50000000 {text}",
+      "big": {
+        "ours": {
+          "wall_ms": 19.139,
+          "wall_min_ms": 18.532,
+          "cpu_ms": 19.018,
+          "peak_mb": 0.43
+        },
+        "original": {
+          "wall_ms": 28.47,
+          "wall_min_ms": 27.601,
+          "cpu_ms": 28.304,
+          "peak_mb": 1.95
+        }
+      },
+      "small": {
+        "ours": {
+          "wall_ms": 0.188,
+          "wall_min_ms": 0.176,
+          "cpu_ms": 0.17,
+          "peak_mb": 0.3
+        },
+        "original": {
+          "wall_ms": 0.329,
+          "wall_min_ms": 0.312,
+          "cpu_ms": 0.31,
+          "peak_mb": 1.95
+        }
+      },
+      "times_better": {
+        "speed": 1.49,
+        "cpu": 1.49,
+        "startup": 1.75,
+        "memory": 4.53
+      }
+    },
+    {
+      "args": "{text}",
+      "big": {
+        "ours": {
+          "wall_ms": 0.189,
+          "wall_min_ms": 0.18,
+          "cpu_ms": 0.171,
+          "peak_mb": 0.3
+        },
+        "original": {
+          "wall_ms": 0.326,
+          "wall_min_ms": 0.31,
+          "cpu_ms": 0.306,
+          "peak_mb": 1.82
+        }
+      },
+      "small": {
+        "ours": {
+          "wall_ms": 0.186,
+          "wall_min_ms": 0.174,
+          "cpu_ms": 0.166,
+          "peak_mb": 0.3
+        },
+        "original": {
+          "wall_ms": 0.317,
+          "wall_min_ms": 0.305,
+          "cpu_ms": 0.301,
+          "peak_mb": 1.82
+        }
+      },
+      "times_better": {
+        "speed": 1.72,
+        "cpu": 1.79,
+        "startup": 1.7,
+        "memory": 6.07
+      }
+    }
+  ]
+}

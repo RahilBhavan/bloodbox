@@ -1,0 +1,103 @@
+/// Finding and counting one byte, 64 bytes at a time.
+namespace kit
+
+@inline(always)
+pub fn mask(data: [u8], at: u64, c: u8) -> u64 {
+    let x = std.simd.u8x32.splat(c)
+    let a = std.simd.u8x32.load_slice(data, at)
+    let b = std.simd.u8x32.load_slice(data, at + 32)
+    std.simd.boolx32.bitmask(a == x).to_u64() | (std.simd.boolx32.bitmask(b == x).to_u64() << 32)
+}
+
+/// How often `c` appears in `data`.
+@overflow(wrap)
+pub fn count(data: [u8], c: u8) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at + 64 <= data.len() {
+        n += std.u64.popcount(mask(data, at, c))
+        at += 64
+    }
+    while at < data.len() {
+        if data[at] == c { n += 1 }
+        at += 1
+    }
+    n
+}
+
+/// Goes forward to just past the `left`th `c`, and lowers `left` by the number passed.
+/// Returns the length of `data` if there are fewer.
+@overflow(wrap)
+pub fn skip(data: [u8], c: u8, mut left: u64) -> u64 {
+    if left == 0 { return 0 }
+    let at: u64 = 0
+    while at + 64 <= data.len() {
+        let m = mask(data, at, c)
+        let here = std.u64.popcount(m)
+        if here >= left {
+            for _ in 1..left { m &= m - 1 }
+            left = 0
+            return at + std.u64.trailing_zeros(m) + 1
+        }
+        left -= here
+        at += 64
+    }
+    while at < data.len() {
+        if data[at] == c {
+            left -= 1
+            if left == 0 { return at + 1 }
+        }
+        at += 1
+    }
+    data.len()
+}
+
+/// Goes back from the end to just past the `left`th `c` from the end, and lowers `left` by the
+/// number passed. Returns 0 if there are fewer.
+@overflow(wrap)
+pub fn skip_back(data: [u8], c: u8, mut left: u64) -> u64 {
+    if left == 0 { return data.len() }
+    let at = data.len()
+    while at >= 64 {
+        let m = mask(data, at - 64, c)
+        let here = std.u64.popcount(m)
+        if here >= left {
+            for _ in 0..here - left { m &= m - 1 }
+            left = 0
+            return at - 64 + std.u64.trailing_zeros(m) + 1
+        }
+        left -= here
+        at -= 64
+    }
+    while at > 0 {
+        at -= 1
+        if data[at] == c {
+            left -= 1
+            if left == 0 { return at + 1 }
+        }
+    }
+    0
+}
+
+test "skips forward and back like a byte loop" {
+    let text = std.bytes.of_str("a\nbb\n\n0123456789012345678901234567890123456789012345678901234567890123456789\nccc\n\nd")
+    assert count(text, '\n') == 6
+    for want in 1..=6u64 {
+        let seen: u64 = 0
+        let place: u64 = 0
+        for i in 0..text.len() {
+            if text[i] == '\n' {
+                seen += 1
+                if seen == want { place = i + 1 }
+            }
+        }
+        let left = want
+        assert skip(text, '\n', mut left) == place && left == 0
+        left = 7 - want
+        assert skip_back(text, '\n', mut left) == place && left == 0
+    }
+    let left: u64 = 9
+    assert skip(text, '\n', mut left) == text.len() && left == 3
+    left = 9
+    assert skip_back(text, '\n', mut left) == 0 && left == 3
+}

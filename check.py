@@ -53,9 +53,10 @@ def sandbox(folder):
     return box if works else []
 
 
-def run(command, case, folder):
+def run(command, case, folder, position=False):
     """Runs one case. `<name` in the arguments is standard input from a file, `|name` from a pipe,
-    `>full` writes to a full device, and `NAME=value` before the first other argument sets a variable."""
+    `>full` writes to a full device, and `NAME=value` before the first other argument sets a variable.
+    With `position`, where the program left standard input counts as part of its output."""
     args, env = [], {**os.environ, 'LC_ALL': 'C'}
     source, piped, out = subprocess.DEVNULL, None, subprocess.PIPE
     for part in case:
@@ -72,13 +73,14 @@ def run(command, case, folder):
     try:
         done = subprocess.run(command + args, cwd=folder, stdout=out, stderr=subprocess.PIPE, timeout=20, env=env,
                               **({'input': piped} if piped is not None else {'stdin': source}))
+        at = os.lseek(source.fileno(), 0, 1) if position and hasattr(source, 'fileno') else 0
     except subprocess.TimeoutExpired:
         return 'timeout', b'', b''
     finally:
         for handle in (source, out):
             if hasattr(handle, 'close'):
                 handle.close()
-    return done.returncode, done.stdout or b'', done.stderr
+    return done.returncode, (done.stdout or b'') + (b'[stdin left at %d]' % at if at else b''), done.stderr
 
 
 def main():
@@ -108,7 +110,7 @@ def main():
             with open(os.path.join(folder, file), 'wb') as handle:
                 handle.write(data)
         for case in cases:
-            want, got = run(box + original, case, folder), run(box + [mine], case, folder)
+            want, got = (run(box + command, case, folder, spec.get('POSITION')) for command in (original, [mine]))
             want = (*want[:2], want[2].replace(theirs, name.encode()))
             got = (*got[:2], got[2].replace(own, name.encode()))
             if want != got:
