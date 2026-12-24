@@ -34,20 +34,23 @@ def inputs():
     return made
 
 
-def measure(rounds, commands):
+def launch(kind, rounds, commands):
     flat = [part for command in commands for part in ['--', *command]]
-    done = subprocess.run([f'{WORK}/measure', str(rounds), f'{WORK}/out', *flat], capture_output=True, text=True,
+    done = subprocess.run([f'{WORK}/measure', kind, str(rounds), f'{WORK}/out', *flat], capture_output=True, text=True,
                           check=True, env={**os.environ, 'LC_ALL': 'C'})
     runs = [[int(x) for x in line.split()] for line in done.stdout.splitlines()]
     if any(run[4] for run in runs):
         sys.exit('A command failed during the benchmark; no result was written.')
+    return [[run for run in runs if run[0] == index] for index in range(len(commands))]
+
+
+def measure(rounds, commands):
     result = []
-    for index in range(len(commands)):
-        mine = [run for run in runs if run[0] == index]
-        wall = [run[1] / 1e6 for run in mine]
+    for timed, peaks in zip(launch('time', rounds, commands), launch('peak', min(rounds, ROUNDS['big']), commands)):
+        wall = [run[1] / 1e6 for run in timed]
         result.append({'wall_ms': round(statistics.median(wall), 3), 'wall_min_ms': round(min(wall), 3),
-                       'cpu_ms': round(statistics.median(run[2] / 1e3 for run in mine), 3),
-                       'peak_mb': round(max(run[3] for run in mine) / 1024, 2)})
+                       'cpu_ms': round(statistics.median(run[2] / 1e3 for run in timed), 3),
+                       'peak_mb': round(max(run[3] for run in peaks) / 1024, 2)})
     return result
 
 
@@ -60,7 +63,8 @@ def main():
         sys.exit('Output differs from the original, so speed does not count yet.')
     original = [sys.executable, '-I', f'{ROOT}/oracles/logs.py'] if name == 'logs' else [f'/usr/bin/{name}']
     files = inputs()
-    subprocess.run(['cc', '-O2', '-o', f'{WORK}/measure', f'{ROOT}/bench/measure.c'], check=True)
+    subprocess.run(['cc', '-O2', '-static', '-o', f'{WORK}/measure', f'{ROOT}/bench/measure.c'], check=True)
+    empty = measure(ROUNDS['small'], [[f'{WORK}/measure', 'nothing']])[0]
     cases = []
     for args in CASES[name]:
         entry = {'args': ' '.join(args)}
@@ -78,7 +82,7 @@ def main():
     cpu = next((line.split(':')[1].strip() for line in open('/proc/cpuinfo') if line.startswith('model name')), 'unknown')
     result = {'tool': name, 'date': datetime.date.today().isoformat(), 'original': version[0] if version else 'unknown',
               'blood': '0.0.21', 'cpu': cpu, 'kernel': platform.release(), 'load_before': round(os.getloadavg()[0], 1),
-              'input': 'synthetic, seed 20261223, 64 MB, warm cache', 'rounds': ROUNDS, 'binary_kb': os.path.getsize(binary) // 1024,
+              'input': 'synthetic, seed 20261223, 64 MB, warm cache', 'rounds': ROUNDS, 'launch_only': empty, 'binary_kb': os.path.getsize(binary) // 1024,
               'goals': GOALS, 'worst_case': worst, 'reached': {goal: worst[goal] >= GOALS[goal] for goal in GOALS}, 'cases': cases}
     with open(f'{ROOT}/bench/results/{name}.json', 'w') as out:
         json.dump(result, out, indent=2)

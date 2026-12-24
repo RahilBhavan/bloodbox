@@ -11,7 +11,7 @@ Each figure is how many times better bloodbox is than the original. **Below 1x m
 <!-- results -->
 | Tool | Speed (goal 10x) | Startup (goal 2x) | Memory (goal 2x) | CPU time | Goals reached |
 |---|---|---|---|---|---|
-| [`wc`](bench/results/wc.json) | 0.02x | 0.95x | 0.03x | 0.02x | 0 of 3 |
+| [`wc`](bench/results/wc.json) | 0.02x | 0.94x | 0.04x | 0.02x | 0 of 3 |
 <!-- /results -->
 
 Inputs are synthetic: 64 MB of text from a fixed seed, read from a warm cache. Each linked file has the machine, versions, options and raw medians. Speed is wall time. CPU time is listed next to it so that extra threads can't pass as efficiency.
@@ -29,7 +29,7 @@ Every tool is its own small Blood package in `tools/NAME`. `./dev` compiles it w
 
 ## Run it
 
-You need Linux on x86-64-v3, Podman, Python 3.10 or later, a C compiler and `curl`. Bubblewrap is needed to check tools that delete files or signal processes.
+You need Linux on x86-64-v3, Podman, Python 3.10 or later, a C compiler with a static C library, and `curl`. Bubblewrap is needed to check tools that delete files or signal processes.
 
 ```sh
 git clone https://github.com/RahilBhavan/bloodbox && cd bloodbox
