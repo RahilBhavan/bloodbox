@@ -10,6 +10,7 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 | `cut` | correct, open | memory | let threads go on while their output waits its turn |
 | `uniq` | correct, open | memory | `-D` on several threads |
 | `nl` | correct, not measured yet | | output is near the write floor; see its notes |
+| `tr` | correct, not measured yet | | one combined pass for `-cs` |
 
 ## What every tool can reuse
 

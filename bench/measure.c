@@ -3,7 +3,8 @@
  * `time` leaves the peak at 0. `peak` stops each command as it exits and reads its exact peak from
  * /proc, because the kernel's quick figure (ru_maxrss) can miss a few hundred KB per CPU and counts
  * this program's memory too. Stopping costs time, so the two are never measured together.
- * Output goes to OUTFILE, which is emptied before the clock starts.
+ * Output goes to OUTFILE, which is emptied before the clock starts. A last argument `</PATH` is the file
+ * that the command reads as its standard input.
  * With one argument it does nothing, which gives the cost of launching any program. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -18,10 +19,15 @@
 #include <time.h>
 #include <unistd.h>
 
-static void start(char **cmd, char *file, int traced) {
+static void start(char **cmd, char *input, char *file, int traced) {
     int out = open(file, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (out < 0) _exit(126);
     dup2(out, 1);
+    if (input) {
+        int in = open(input, O_RDONLY);
+        if (in < 0) _exit(126);
+        dup2(in, 0);
+    }
     if (traced) { ptrace(PTRACE_TRACEME, 0, 0, 0); raise(SIGSTOP); }
     execv(cmd[0], cmd);
     _exit(127);
@@ -57,9 +63,10 @@ int main(int argc, char **argv) {
     if (argc == 2) return 0;
     if (argc < 6) return 64;
     int traced = !strcmp(argv[1], "peak"), rounds = atoi(argv[2]), n = 0;
-    char **cmds[16];
+    char **cmds[16], *inputs[16] = {0};
     for (int i = 4; i < argc; i++)
         if (!strcmp(argv[i], "--")) { argv[i] = NULL; if (n == 16) return 64; cmds[n++] = &argv[i + 1]; }
+        else if (n && !strncmp(argv[i], "</", 2) && (i + 1 == argc || !strcmp(argv[i + 1], "--"))) { inputs[n - 1] = argv[i] + 1; argv[i] = NULL; }
     for (int r = 0; r < rounds; r++)
         for (int k = 0; k < n; k++) {
             int c = (k + r) % n, status;          /* rotate the order each round */
@@ -71,7 +78,7 @@ int main(int argc, char **argv) {
             clock_gettime(CLOCK_MONOTONIC, &a);
             pid_t pid = traced ? fork() : vfork();
             if (pid < 0) return 71;
-            if (!pid) start(cmds[c], argv[3], traced);
+            if (!pid) start(cmds[c], inputs[c], argv[3], traced);
             if (traced) peak = peak_of(pid, &status);
             else wait4(pid, &status, 0, &u);
             clock_gettime(CLOCK_MONOTONIC, &b);
