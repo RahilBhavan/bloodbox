@@ -9,6 +9,7 @@ pub shareable extern service Sys {
     fn sendfile(to: i32, from: i32, from_at: Option<std.ffi.MutPtr<i64>>, count: u64) -> i64 fails { std.os.Errno } = "sendfile";
     fn getenv(@ptr name: [u8]) -> Option<std.ffi.Ptr<u8>> = "getenv";
     fn close(fd: i32) -> i32 = "close";
+    fn isatty(fd: i32) -> i32 = "isatty";
     fn exit(code: i32) = "_exit";
     fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill";
     fn sched_yield() -> i32 = "sched_yield";
@@ -18,6 +19,9 @@ pub shareable extern service Sys {
     /// Fills in the limit that applies now and the highest one allowed.
     fn getrlimit(resource: i32, mut limits: [u64]) -> i32 fails { std.os.Errno } = "getrlimit";
     fn raise(signal: i32) -> i32 = "raise";
+    /// Fills `into` with `struct linux_dirent64` entries and returns their size.
+    fn getdents64(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "getdents";
+    fn lstat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat";
     /// Each entry is a `struct pollfd`: the descriptor, then what to wait for from bit 32, then what happened from bit 48.
     fn poll(mut entries: [u64], milliseconds: i32) -> i32 = "poll";
     fn inotify_init1(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1";

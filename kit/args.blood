@@ -48,20 +48,37 @@ pub struct Long { name: str, takes: Takes, code: u8 }
 @derive(Copy)
 pub enum Item { Opt { code: u8, value: Option<Span> }, Operand { at: Span }, End }
 
+/// What some originals say about their usage after a complaint, before they point at `--help`.
+@derive(Eq, Copy)
+pub enum About { Nothing, Patterns }
+
 /// A position in the arguments. `ended` says that a `--` was passed. Walking twice gives the same items twice.
 @derive(Copy)
-pub struct Walk { at: u64, letter: u64 = 0, operands_only: bool = false, ended: bool = false }
+pub struct Walk { at: u64, letter: u64 = 0, operands_only: bool = false, ended: bool = false, about: About = .Nothing }
 
 pub fn Walk.start(text: [u8]) -> Walk { Walk { at: std.bytes.find_byte(text, 0, text.len(), 0) + 1 } }
 
 pub fn has_env(name: [u8]) -> bool needs { Sys } { Sys.getenv(name).is_some() }
 
-priv fn reject(before: str, name: [u8], after: str, status: i32) needs { Io } {
+priv fn Walk.reject(w: Walk, before: str, name: [u8], after: str, status: i32) needs { Io } {
     let m = std.bytes.Bytes.new()
     m.push_str(before)
     m.push_bytes(name)
     m.push_str(after)
-    usage(m, status)
+    complain(m)
+    w.advise(status)
+}
+
+/// Says how to get help and ends the program with `status`.
+pub fn Walk.advise(w: Walk, status: i32) needs { Io } {
+    if w.about == .Patterns {
+        let line = std.bytes.Bytes.new()
+        line.push_str("Usage: ")
+        line.push_bytes(program())
+        line.push_str(" [OPTION]... PATTERNS [FILE]...\n")
+        let _ = try write_all(2, line)
+    }
+    advise(status)
 }
 
 /// The next option or operand, with the usual rules: grouped letters, `--name=value`, unique
@@ -93,10 +110,10 @@ pub fn Walk.next(mut w: Walk, text: [u8], short: [u8], long: [Long], status: i32
     let next = w.letter + 1
     let last = text[next] == 0
     let where = std.bytes.find_byte(short, 0, short.len(), c)
-    if where == short.len() || c == ':' { reject("invalid option -- '", text[w.letter..next], "'", status) }
+    if where == short.len() || c == ':' { w.reject("invalid option -- '", text[w.letter..next], "'", status) }
     if where + 1 < short.len() && short[where + 1] == ':' {
         let from = if last { next + 1 } else { next }
-        if from >= text.len() { reject("option requires an argument -- '", text[w.letter..next], "'", status) }
+        if from >= text.len() { w.reject("option requires an argument -- '", text[w.letter..next], "'", status) }
         let to = std.bytes.find_byte(text, from, text.len(), 0)
         w.at = to + 1
         w.letter = 0
@@ -130,30 +147,32 @@ priv fn long_option(mut w: Walk, text: [u8], arg: Span, long: [Long], status: i3
             }
         }
     }
-    if found == long.len() { reject("unrecognized option '", text[arg.from..arg.to], "'", status) }
+    if found == long.len() { w.reject("unrecognized option '", text[arg.from..arg.to], "'", status) }
     if clash && !exact {
         let m = std.bytes.Bytes.new()
         m.push_str("option '")
         m.push_bytes(text[arg.from..arg.to])
         m.push_str("' is ambiguous; possibilities:")
         for l in long {
-            if std.bytes.starts_with(l.name, name) {
+            // Names that mean the same as the first one aren't listed.
+            if std.bytes.starts_with(l.name, name) && (l.name == long[found].name || l.code != long[found].code || l.takes != long[found].takes) {
                 m.push_str(" '--")
                 m.push_str(l.name)
                 m.push_str("'")
             }
         }
-        usage(m, status)
+        complain(m)
+        w.advise(status)
     }
     let l = long[found]
     // Listed by the tools only so that short forms of other names stay ambiguous where the original's are.
-    if l.name == "help" || l.name == "version" { reject("this rebuild has no '--", l.name, "'", status) }
+    if l.name == "help" || l.name == "version" { w.reject("this rebuild has no '--", l.name, "'", status) }
     if eq < arg.to {
-        if l.takes == .Nothing { reject("option '--", l.name, "' doesn't allow an argument", status) }
+        if l.takes == .Nothing { w.reject("option '--", l.name, "' doesn't allow an argument", status) }
         return .Opt { code: l.code, value: .Some(Span { from: eq + 1, to: arg.to }) }
     }
     if l.takes != .Value { return .Opt { code: l.code, value: .None } }
-    if w.at >= text.len() { reject("option '--", l.name, "' requires an argument", status) }
+    if w.at >= text.len() { w.reject("option '--", l.name, "' requires an argument", status) }
     let to = std.bytes.find_byte(text, w.at, text.len(), 0)
     let value = Span { from: w.at, to }
     w.at = to + 1
@@ -177,6 +196,12 @@ pub fn choose(word: [u8], all: [str]) -> Option<u64> {
 /// Complains about `word`, which `choose` refused for `option`, lists the words that are accepted,
 /// and ends the program with `status`.
 pub fn bad_choice(word: [u8], option: str, all: [str], status: i32) needs { Io } {
+    list_choices(word, option, all)
+    advise(status)
+}
+
+/// The complaint of `bad_choice` alone.
+pub fn list_choices(word: [u8], option: str, all: [str]) needs { Io } {
     let fits: u64 = 0
     for w in all { if std.bytes.starts_with(w, word) { fits += 1 } }
     complain(phrase_value(if fits > 1 { "ambiguous argument " } else { "invalid argument " }, word, " for ", quote_value(option)))
@@ -188,5 +213,4 @@ pub fn bad_choice(word: [u8], option: str, all: [str], status: i32) needs { Io }
         m.push_str("'\n")
     }
     let _ = try write_all(2, m)
-    advise(status)
 }

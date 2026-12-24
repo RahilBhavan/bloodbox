@@ -1,0 +1,114 @@
+/// Finding a short text quickly, by its two rarest bytes.
+namespace kit
+
+/// `bytes` holds the text, in lower case where `folds` allows both cases.
+pub struct Needle { bytes: [u8; 64], folds: [u8; 64], used: u64, first: u64, second: u64 }
+
+pub fn Needle.new() -> Needle { Needle { bytes: [0; 64], folds: [0; 64], used: 0, first: 0, second: 0 } }
+
+pub fn Needle.size(n: Needle) -> u64 { n.used }
+
+pub fn Needle.clear(mut n: Needle) { n.used = 0 }
+
+pub fn Needle.holds(n: Needle, c: u8) -> bool { std.bytes.find_byte(n.bytes, 0, n.used, c) < n.used }
+
+/// Adds a byte, whose `fold` bit may be anything. False if there is no more room.
+pub fn Needle.push(mut n: Needle, c: u8, fold: u8) -> bool {
+    if n.used == 64 { return false }
+    n.bytes[n.used] = c
+    n.folds[n.used] = fold
+    n.used += 1
+    true
+}
+
+/// How common a byte is in texts and programs, roughly.
+fn common(c: u8) -> u64 {
+    match c {
+        ' ' => 100,
+        'e' | 't' | 'a' | 'o' | 'i' | 'n' | 's' | 'r' => 90,
+        'l' | 'd' | 'c' | 'u' | 'h' | 'm' | 'p' => 70,
+        'f' | 'g' | 'b' | 'y' | 'w' | 'v' => 45,
+        '0' | '1' | '2' => 50,
+        '3' | '4' | '5' | '6' | '7' | '8' | '9' => 40,
+        '.' | ',' | '-' | '_' | '/' | '"' | '=' | '(' | ')' | ':' | ';' | '\t' => 35,
+        'k' | 'x' => 30,
+        _ => if c >= 'A' && c <= 'Z' { 20 } else { 10 },
+    }
+}
+
+/// How much of a usual text is its first byte, in 1 / 65536.
+pub fn Needle.share(n: Needle) -> u64 { common(n.bytes[0]) * 16 }
+
+/// Chooses the bytes to look for. Has to be called after the last `push`.
+pub fn Needle.aim(mut n: Needle) {
+    n.first = 0
+    n.second = 0
+    if n.used < 2 { return }
+    n.second = 1
+    if common(n.bytes[1]) < common(n.bytes[0]) {
+        n.first = 1
+        n.second = 0
+    }
+    for k in 2..n.used {
+        let x = common(n.bytes[k])
+        if x < common(n.bytes[n.first]) {
+            n.second = n.first
+            n.first = k
+        } else if x < common(n.bytes[n.second]) {
+            n.second = k
+        }
+    }
+}
+
+@inline
+priv fn Needle.is_at(n: Needle, text: [u8], at: u64) -> bool {
+    for k in 0..n.used { if text[at + k] | n.folds[k] != n.bytes[k] { return false } }
+    true
+}
+
+/// Where the text starts for the first time from `from` on.
+@overflow(wrap)
+pub fn Needle.find(n: Needle, text: [u8], from: u64) -> Option<u64> {
+    let at = from
+    let a = std.simd.u8x32.splat(n.bytes[n.first])
+    let b = std.simd.u8x32.splat(n.bytes[n.second])
+    let fa = std.simd.u8x32.splat(n.folds[n.first])
+    let fb = std.simd.u8x32.splat(n.folds[n.second])
+    while at + n.used + 63 <= text.len() {
+        let x1 = std.simd.u8x32.load_slice(text, at + n.first)
+        let x2 = std.simd.u8x32.load_slice(text, at + n.first + 32)
+        let m = std.simd.boolx32.bitmask((x1 | fa) == a).to_u64() | (std.simd.boolx32.bitmask((x2 | fa) == a).to_u64() << 32)
+        if m != 0 {
+            let y1 = std.simd.u8x32.load_slice(text, at + n.second)
+            let y2 = std.simd.u8x32.load_slice(text, at + n.second + 32)
+            m &= std.simd.boolx32.bitmask((y1 | fb) == b).to_u64() | (std.simd.boolx32.bitmask((y2 | fb) == b).to_u64() << 32)
+            while m != 0 {
+                let place = at + std.u64.trailing_zeros(m)
+                if n.is_at(text, place) { return .Some(place) }
+                m &= m - 1
+            }
+        }
+        at += 64
+    }
+    while at + n.used <= text.len() {
+        if n.is_at(text, at) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+test "finds a text wherever it is" {
+    let n = Needle.new()
+    for c in std.bytes.of_str("wox") { assert n.push(c, if c == 'x' { 0 } else { 32 }) }
+    n.aim()
+    for size in [3u64, 60, 64, 65, 66, 67, 130, 200] {
+        for at in 0..size - 2 {
+            let text = std.bytes.Bytes.zeroed(size)
+            text.set(at, 'W')
+            text.set(at + 1, 'o')
+            text.set(at + 2, 'x')
+            assert n.find(text, 0) == .Some(at)
+            assert n.find(text, at + 1).is_none()
+        }
+    }
+}

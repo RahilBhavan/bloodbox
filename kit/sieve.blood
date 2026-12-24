@@ -1,0 +1,112 @@
+/// Finding places where a match may start, by the bytes that its first few places allow.
+namespace kit
+
+const DEPTH: u64 = 3
+
+/// Bit `h` of `low[k][l]` is set if place `k` allows a byte with the upper half `h` and the lower half `l`.
+/// Upper halves from 8 on share the bits of those from 0 on, so a few places too many are found.
+pub struct Sieve { low: [[u8; 32]; 3], depth: u64 }
+
+pub fn Sieve.new() -> Sieve { Sieve { low: [[0; 32]; 3], depth: 0 } }
+
+/// How many places it looks at. None means that it's of no use.
+pub fn Sieve.size(s: Sieve) -> u64 { s.depth }
+
+/// Adds a place. `share` counts how much of a usual text gets through so far, in 1 / 65536.
+pub fn Sieve.push(mut s: Sieve, set: [u64; 4], mut share: u64) {
+    let all: u64 = 0
+    let some: u64 = 0
+    for c in 0..256u64 {
+        let weight = if c >= 32 && c < 128 { common(c.to_u8()) } else { 1 }
+        all += weight
+        if (set[c / 64] >> (c % 64)) & 1 != 0 {
+            some += weight
+            let bit = 1u8 << ((c >> 4) & 7).to_u8()
+            s.low[s.depth][c & 15] |= bit
+            s.low[s.depth][(c & 15) + 16] |= bit
+        }
+    }
+    s.depth += 1
+    share = share * some / all
+}
+
+pub fn Sieve.full(s: Sieve) -> bool { s.depth == DEPTH }
+
+@inline
+priv fn Sieve.allows(s: Sieve, text: [u8], at: u64) -> bool {
+    for k in 0..s.depth {
+        let c = text[at + k]
+        if s.low[k][(c & 15).to_u64()] & (1u8 << ((c >> 4) & 7)) == 0 { return false }
+    }
+    true
+}
+
+/// The first place from `from` on where a match may start.
+@overflow(wrap)
+pub fn Sieve.find(s: Sieve, text: [u8], from: u64) -> Option<u64> {
+    let at = from
+    let half = std.simd.u8x32.splat(15)
+    let none = std.simd.u8x32.splat(0)
+    let high = std.simd.u8x32.from_array([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128])
+    let a = std.simd.u8x32.from_array(s.low[0])
+    let b = std.simd.u8x32.from_array(s.low[1])
+    let c = std.simd.u8x32.from_array(s.low[2])
+    if s.depth == DEPTH {
+        while at + 34 <= text.len() {
+            let x = std.simd.u8x32.load_slice(text, at)
+            let y = std.simd.u8x32.load_slice(text, at + 1)
+            let z = std.simd.u8x32.load_slice(text, at + 2)
+            let p = std.simd.u8x32.swizzle(a, x & half) & std.simd.u8x32.swizzle(high, (x >> 4) & half)
+            let q = std.simd.u8x32.swizzle(b, y & half) & std.simd.u8x32.swizzle(high, (y >> 4) & half)
+            let r = std.simd.u8x32.swizzle(c, z & half) & std.simd.u8x32.swizzle(high, (z >> 4) & half)
+            let m = ~(std.simd.boolx32.bitmask(p == none) | std.simd.boolx32.bitmask(q == none) | std.simd.boolx32.bitmask(r == none))
+            if m != 0 { return .Some(at + std.u32.trailing_zeros(m).to_u64()) }
+            at += 32
+        }
+    } else if s.depth == 2 {
+        while at + 33 <= text.len() {
+            let x = std.simd.u8x32.load_slice(text, at)
+            let y = std.simd.u8x32.load_slice(text, at + 1)
+            let p = std.simd.u8x32.swizzle(a, x & half) & std.simd.u8x32.swizzle(high, (x >> 4) & half)
+            let q = std.simd.u8x32.swizzle(b, y & half) & std.simd.u8x32.swizzle(high, (y >> 4) & half)
+            let m = ~(std.simd.boolx32.bitmask(p == none) | std.simd.boolx32.bitmask(q == none))
+            if m != 0 { return .Some(at + std.u32.trailing_zeros(m).to_u64()) }
+            at += 32
+        }
+    } else {
+        while at + 32 <= text.len() {
+            let x = std.simd.u8x32.load_slice(text, at)
+            let p = std.simd.u8x32.swizzle(a, x & half) & std.simd.u8x32.swizzle(high, (x >> 4) & half)
+            let m = ~std.simd.boolx32.bitmask(p == none)
+            if m != 0 { return .Some(at + std.u32.trailing_zeros(m).to_u64()) }
+            at += 32
+        }
+    }
+    while at + s.depth <= text.len() {
+        if s.allows(text, at) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+test "finds every place that fits" {
+    for depth in 1..4u64 {
+        let s = Sieve.new()
+        let share: u64 = 65536
+        for k in 0..depth {
+            let set: [u64; 4] = [0; 4]
+            set[1] = 1u64 << (1 + k)
+            set[3] = 1u64 << 40
+            s.push(set, mut share)
+        }
+        assert s.size() == depth && share < 6000
+        for size in [3u64, 33, 34, 35, 66, 100] {
+            for at in 0..size + 1 - depth {
+                let text = std.bytes.Bytes.zeroed(size)
+                for k in 0..depth { text.set(at + k, if k == 1 { 0xE8 } else { 'A' + k.to_u8() }) }
+                assert s.find(text, 0) == .Some(at)
+                assert s.find(text, at + 1).is_none()
+            }
+        }
+    }
+}

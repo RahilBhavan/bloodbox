@@ -1,0 +1,156 @@
+/// What comes out: lines, what goes before them, and colours.
+namespace grep
+
+/// Output that is collected so that small writes share one system call. With `keep`, nothing is
+/// written: a thread waits for its turn and then takes everything from `text`.
+struct Sheet { data: [u8; 4096], used: u64, more: std.bytes.Bytes, keep: bool, lost: i32 }
+
+fn Sheet.new(keep: bool) -> Sheet { Sheet { data: [0; 4096], used: 0, more: std.bytes.Bytes.new(), keep, lost: 0 } }
+
+fn Sheet.text(s: Sheet) -> [u8] { if s.keep { s.more.view_of() } else { s.data[..s.used] } }
+
+fn Sheet.flush(mut s: Sheet) needs { std.os.Libc } {
+    if s.used > 0 { s.make_room() }
+}
+
+/// Writes at once. After a failure, nothing more is written.
+fn Sheet.send(mut s: Sheet, d: [u8]) needs { std.os.Libc } {
+    if s.lost != 0 { return }
+    try { kit.write_all(1, d)? } catch { std.os.Errno { code } => { s.lost = code } }
+}
+
+@inline
+fn Sheet.put(mut s: Sheet, d: [u8]) needs { std.os.Libc } {
+    if s.keep {
+        s.more.push_bytes(d)
+        return
+    }
+    if d.len() > 4096 - s.used { s.make_room() }
+    if d.len() >= 4096 { return s.send(d) }
+    let end = s.used + d.len()
+    let _ = std.slice.copy_bytes(mut s.data[s.used..end], d)
+    s.used = end
+}
+
+fn Sheet.put_byte(mut s: Sheet, c: u8) needs { std.os.Libc } { s.put([c]) }
+
+fn Sheet.make_room(mut s: Sheet) needs { std.os.Libc } {
+    if s.lost == 0 { try { kit.write_all(1, s.data[..s.used])? } catch { std.os.Errno { code } => { s.lost = code } } }
+    s.used = 0
+}
+
+/// A short text of its own, off the heap unless it is long.
+struct Word { small: [u8; 128], size: u64, large: std.bytes.Bytes }
+
+fn Word.of(d: [u8]) -> Word {
+    let w = Word { small: [0; 128], size: d.len(), large: std.bytes.Bytes.new() }
+    if d.len() <= 128 { let _ = std.slice.copy_bytes(mut w.small[..d.len()], d) } else { w.large.push_bytes(d) }
+    w
+}
+
+fn Word.text(w: Word) -> [u8] { if w.size <= 128 { w.small[..w.size] } else { w.large.view_of() } }
+
+/// The parts that can have a colour, as they index `Paint.codes`.
+const CHOSEN: u64 = 0
+const CONTEXT: u64 = 1
+const LINE: u64 = 2
+const AROUND: u64 = 3
+const NAME: u64 = 4
+const NUMBER: u64 = 5
+const OFFSET: u64 = 6
+const MARK: u64 = 7
+
+/// The colours, as places in `text`. A short start is used when `brief`.
+struct Paint { on: bool, codes: [kit.Span; 8], text: std.bytes.Bytes, brief: bool, swap: bool }
+
+fn Paint.none() -> Paint { Paint { on: false, codes: [kit.Span { from: 0, to: 0 }; 8], text: std.bytes.Bytes.new(), brief: false, swap: false } }
+
+/// The usual colours, changed by what `GREP_COLOR` and `GREP_COLORS` say.
+@inline(never)
+fn Paint.read() -> Paint needs { kit.Io } {
+    let p = Paint.none()
+    p.on = true
+    let usual = ["01;31", "01;31", "", "", "35", "32", "32", "36"]
+    for k in 0..8 { p.codes[k] = p.keep(std.bytes.of_str(usual[k])) }
+    let all = std.os.env_bytes("GREP_COLORS") ?? std.bytes.Bytes.new()
+    if std.os.env_bytes("GREP_COLOR") is .Some(old) {
+        if all.is_empty() && !old.is_empty() && is_code(old) {
+            let m = kit.phrase_plain("warning: GREP_COLOR='", old)
+            m.push_str("' is deprecated; use GREP_COLORS='mt=")
+            m.push_bytes(old)
+            m.push_str("'")
+            kit.complain(m)
+            let place = p.keep(old)
+            p.codes[CHOSEN] = place
+            p.codes[CONTEXT] = place
+        }
+    }
+    if !all.is_empty() {
+        let names = ["ms", "mc", "sl", "cx", "fn", "ln", "bn", "se"]
+        let from: u64 = 0
+        while from < all.len() {
+            let to = std.bytes.find_byte(all, from, all.len(), ':')
+            let part = all.view_range(from, to)
+            from = to + 1
+            let eq = std.bytes.find_byte(part, 0, part.len(), '=')
+            let name = part[..eq]
+            let value = if eq < part.len() { part[eq + 1..] } else { part[eq..] }
+            if !is_code(value) { break }
+            if name == b"ne"[..] { p.brief = true }
+            if name == b"rv"[..] { p.swap = true }
+            if eq == part.len() { continue }
+            let place = p.keep(value)
+            for k in 0..8 { if std.bytes.of_str(names[k]).view_of() == name { p.codes[k] = place } }
+            if name == b"mt"[..] {
+                p.codes[CHOSEN] = place
+                p.codes[CONTEXT] = place
+            }
+        }
+    }
+    p
+}
+
+fn is_code(value: [u8]) -> bool {
+    for c in value { if c != ';' && (c < '0' || c > '9') { return false } }
+    true
+}
+
+fn Paint.keep(mut p: Paint, code: [u8]) -> kit.Span {
+    let from = p.text.len()
+    p.text.push_bytes(code)
+    kit.Span { from, to: from + code.len() }
+}
+
+/// `d` in the colour of `part`.
+fn Paint.put(p: Paint, mut out: Sheet, part: u64, d: [u8]) needs { std.os.Libc } {
+    p.start(mut out, part)
+    out.put(d)
+    p.stop(mut out, part)
+}
+
+/// Whether `part` has no colour.
+fn Paint.plain(p: Paint, part: u64) -> bool { !p.on || p.codes[part].from == p.codes[part].to }
+
+fn Paint.start(p: Paint, mut out: Sheet, part: u64) needs { std.os.Libc } {
+    if p.plain(part) { return }
+    out.put(b"\x1b[")
+    out.put(p.codes[part].of(p.text))
+    out.put(if p.brief { b"m"[..] } else { b"m\x1b[K"[..] })
+}
+
+fn Paint.stop(p: Paint, mut out: Sheet, part: u64) needs { std.os.Libc } {
+    if p.plain(part) { return }
+    out.put(if p.brief { b"\x1b[m"[..] } else { b"\x1b[m\x1b[K"[..] })
+}
+
+/// `x` as text at the end of `into`. Returns where it starts.
+fn digits(x: u64, mut into: [u8; 20]) -> u64 {
+    let from: u64 = 20
+    let rest = x
+    loop {
+        from -= 1
+        into[from] = '0' + (rest % 10).to_u8()
+        rest = rest / 10
+        if rest == 0 { return from }
+    }
+}

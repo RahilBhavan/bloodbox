@@ -1,0 +1,565 @@
+/// Going through one file: which lines match, and what is printed for them.
+namespace grep
+
+const NO_LIMIT: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// The original reads this much at a time. It shows: lines that end in an earlier block than the first
+/// NUL are printed before a file counts as binary.
+const BLOCK: u64 = 98304
+
+@derive(Eq, Copy)
+enum Binary { Notice, Text, Skip }
+
+@derive(Eq, Copy)
+enum Names { Auto, Always, Never }
+
+@derive(Eq, Copy)
+enum List { None, With, Without }
+
+/// Everything the command line asked for, apart from the patterns.
+struct Plan {
+    invert: bool = false
+    count: bool = false
+    only: bool = false
+    /// With `-w` and `-x` together the original takes the end of a line as part of the match.
+    ends: bool = false
+    quiet: bool = false
+    silent: bool = false
+    list: List = .None
+    names: Names = .Auto
+    numbers: bool = false
+    offsets: bool = false
+    /// A NUL goes after file names, and a tab before lines.
+    nulls: bool = false
+    tabs: bool = false
+    end: u8 = '\n'
+    binary: Binary = .Notice
+    before: u64 = 0
+    after: u64 = 0
+    /// Whether groups of lines are told apart by a line of their own.
+    grouped: bool = false
+    gap: Word
+    no_gap: bool = false
+    most: u64 = NO_LIMIT
+    label: Word
+    paint: Paint
+    /// How the C library reads the patterns, if it differs. It says where matches are.
+    other: Vec<kit.Regex>
+    /// Standard output goes nowhere, so one match is as good as many.
+    unseen: bool = false
+}
+
+/// Whether one match in a file settles everything.
+fn Plan.brief(p: Plan) -> bool { p.quiet || p.list != .None || (p.unseen && !p.count) }
+
+/// Whether lines are printed as they are.
+fn Plan.bare(p: Plan, named: bool) -> bool { !(named || p.numbers || p.offsets || p.grouped || p.only || p.paint.on || p.most != NO_LIMIT) }
+
+/// What one thread works with: memory for matching, and the name to put before lines.
+struct Tools { m: kit.Matcher, f: kit.Matcher, name: Word, others: Vec<kit.Matcher> }
+
+fn Tools.new(name: [u8]) -> Tools { Tools { m: kit.Matcher.new(), f: kit.Matcher.fixed(), name: Word.of(name), others: [] } }
+
+/// Where the first match in `line` from `at` on is.
+fn Tools.find(mut t: Tools, plan: Plan, r: kit.Regex, line: [u8], at: u64) -> Option<kit.Span> {
+    if plan.other.is_empty() { return t.m.find(mut t.f, r, line, at) }
+    if t.others.is_empty() {
+        t.others.push(kit.Matcher.new())
+        t.others.push(kit.Matcher.fixed())
+    }
+    let f = t.others.pop() ?? kit.Matcher.fixed()
+    let found = t.others[0].find(mut f, plan.other[0], line, at)
+    t.others.push(f)
+    found
+}
+
+/// Where the search of one file stands. Places are counted from where reading started.
+struct Hunt {
+    /// Whether the file's name goes before lines.
+    named: bool
+    /// Where the text at hand starts.
+    base: u64 = 0
+    /// How many lines there are before `counted`.
+    number: u64 = 0
+    counted: u64 = 0
+    hits: u64 = 0
+    left: u64
+    binary: bool = false
+    /// Lines still to print after the last chosen one, and where the last printed line ends.
+    trailing: u64 = 0
+    shown: u64 = 0
+    /// Whether any line was printed, in this file or an earlier one.
+    any: bool
+    done: bool = false
+    /// Where the last chosen line ends.
+    last: u64 = 0
+    /// Threads have been through everything before this place.
+    past: u64 = 0
+    /// How wide numbers are with `-T`.
+    width: u64 = 19
+}
+
+/// Goes through the lines in `text[from..]`, all of them whole. Lines before `from` may be needed as context.
+fn Hunt.scan(mut h: Hunt, plan: Plan, r: kit.Regex, mut t: Tools, text: [u8], from: u64, mut out: Sheet) needs { std.os.Libc } {
+    let bare = plan.bare(h.named)
+    let at = from
+    while at < text.len() && h.left > 0 && !h.done {
+        let found = t.m.line(r, text, at, plan.end)
+        if plan.invert {
+            let line = found ?? kit.Span { from: text.len(), to: text.len() }
+            if line.from > at { h.choose(plan, r, mut t, text, at, line.from, bare, mut out) }
+            at = line.to
+        } else if found is .Some(line) {
+            h.choose(plan, r, mut t, text, line.from, line.to, bare, mut out)
+            at = line.to
+        } else {
+            break
+        }
+    }
+    if h.trailing > 0 && !h.done { h.trail(plan, r, mut t, text, text.len(), mut out) }
+    if h.left == 0 && h.trailing == 0 { h.done = true }
+    if plan.numbers && !h.done {
+        h.number += kit.count(text[h.counted - h.base..], plan.end)
+        h.counted = h.base + text.len()
+    }
+}
+
+/// Handles the chosen lines in `text[from..to]`. Only an inverted search chooses several at once.
+@inline
+fn Hunt.choose(mut h: Hunt, plan: Plan, r: kit.Regex, mut t: Tools, text: [u8], from: u64, to: u64, bare: bool, mut out: Sheet) needs { std.os.Libc } {
+    // Counting towards a limit still says where reading ends.
+    let limited = !plan.quiet && plan.unseen && plan.most != NO_LIMIT
+    if !limited && (plan.brief() || (h.binary && !plan.count && plan.most == NO_LIMIT)) {
+        h.hits += 1
+        // With `-m`, a listed file is read on, in case it turns out to be binary.
+        h.done = plan.quiet || plan.list == .None || plan.most == NO_LIMIT || h.binary
+        return
+    }
+    if limited || plan.count || h.binary {
+        h.trailing = 0
+        let lines = if plan.invert { kit.count(text[from..to], plan.end) } else { 1 }
+        if lines >= h.left {
+            let left = h.left
+            h.last = h.base + from + kit.skip(text[from..to], plan.end, mut left)
+            h.hits += h.left
+            h.left = 0
+            return
+        }
+        h.hits += lines
+        h.left -= lines
+        return
+    }
+    if bare {
+        h.hits += 1
+        out.put(text[from..to])
+        return
+    }
+    h.show(plan, r, mut t, text, from, to, mut out)
+}
+
+fn Hunt.show(mut h: Hunt, plan: Plan, r: kit.Regex, mut t: Tools, text: [u8], from: u64, to: u64, mut out: Sheet) needs { std.os.Libc } {
+    if h.trailing > 0 { h.trail(plan, r, mut t, text, from, mut out) }
+    let at = from
+    while at < to && h.left > 0 {
+        let stop = std.bytes.find_byte(text, at, to, plan.end) + 1
+        h.hits += 1
+        h.left -= 1
+        h.last = h.base + stop
+        if plan.grouped { h.lead(plan, r, mut t, text, at, mut out) }
+        h.print(plan, r, mut t, text, at, stop, true, mut out)
+        h.shown = h.base + stop
+        h.any = true
+        h.trailing = plan.after
+        at = stop
+        if at < to && plan.after > 0 { h.trailing = plan.after }
+    }
+}
+
+/// Prints the lines that go before the chosen one at `at`, and what tells it from the group before.
+fn Hunt.lead(mut h: Hunt, plan: Plan, r: kit.Regex, mut t: Tools, text: [u8], at: u64, mut out: Sheet) needs { std.os.Libc } {
+    let low = if h.shown > h.base { h.shown - h.base } else { 0 }
+    let start = at
+    let left = plan.before
+    while left > 0 && start > low {
+        start = if std.bytes.rfind_byte(text[low..start - 1], plan.end) is .Some(k) { low + k + 1 } else { low }
+        left -= 1
+    }
+    if h.any && !plan.no_gap && (h.shown == 0 || h.base + start > h.shown) {
+        plan.paint.put(mut out, MARK, plan.gap.text())
+        out.put_byte('\n')
+    }
+    while start < at {
+        let stop = std.bytes.find_byte(text, start, at, plan.end) + 1
+        h.print(plan, r, mut t, text, start, stop, false, mut out)
+        start = stop
+    }
+}
+
+/// Prints lines after the last chosen one, as many as are due and end by `to`.
+fn Hunt.trail(mut h: Hunt, plan: Plan, r: kit.Regex, mut t: Tools, text: [u8], to: u64, mut out: Sheet) needs { std.os.Libc } {
+    let at = h.shown - h.base
+    while h.trailing > 0 && at < to {
+        let stop = std.bytes.find_byte(text, at, to, plan.end) + 1
+        h.print(plan, r, mut t, text, at, stop, false, mut out)
+        h.trailing -= 1
+        at = stop
+    }
+    h.shown = h.base + at
+}
+
+/// What goes before a line or a match at `at` in `text`.
+fn Hunt.prefix(mut h: Hunt, plan: Plan, name: Word, text: [u8], line: u64, at: u64, filled: bool, mark: u8, mut out: Sheet) needs { std.os.Libc } {
+    let p = plan.paint
+    if h.named {
+        p.put(mut out, NAME, name.text())
+        if plan.nulls { out.put_byte(0) } else { p.put(mut out, MARK, [mark]) }
+    }
+    let room: [u8; 20] = [' '; 20]
+    if plan.numbers {
+        if h.base + line > h.counted {
+            h.number += kit.count(text[h.counted - h.base..line], plan.end)
+            h.counted = h.base + line
+        } else if h.base + line < h.counted {
+            // Context from before the block.
+            h.number -= kit.count(text[line..h.counted - h.base], plan.end)
+            h.counted = h.base + line
+        }
+        let k = digits(h.number + 1, mut room)
+        p.put(mut out, NUMBER, room[if plan.tabs { std.num.min(k, 20 - h.width) } else { k }..])
+        p.put(mut out, MARK, [mark])
+    }
+    if plan.offsets {
+        room = [' '; 20]
+        let k = digits(h.base + at, mut room)
+        p.put(mut out, OFFSET, room[if plan.tabs { std.num.min(k, 20 - h.width) } else { k }..])
+        p.put(mut out, MARK, [mark])
+    }
+    if plan.tabs && filled && (h.named || plan.numbers || plan.offsets) { out.put_byte('\t') }
+}
+
+/// Prints the line `text[from..to]`, or the matches in it.
+fn Hunt.print(mut h: Hunt, plan: Plan, r: kit.Regex, mut t: Tools, text: [u8], from: u64, to: u64, chosen: bool, mut out: Sheet) needs { std.os.Libc } {
+    let mark = if chosen { ':' } else { '-' }
+    if !plan.only { h.prefix(plan, t.name, text, from, from, to > from + 1, mark, mut out) }
+    if !plan.only && !plan.paint.on {
+        out.put(text[from..to])
+        return
+    }
+    let inside = if chosen { CHOSEN } else { CONTEXT }
+    let matching = chosen != plan.invert && (plan.only || !plan.paint.plain(inside))
+    let line = text[from..to - 1]
+    let p = plan.paint
+    let around = if chosen != (plan.invert && p.swap) { LINE } else { AROUND }
+    let at: u64 = 0
+    // Where the part that wasn't printed yet starts.
+    let rest: u64 = 0
+    if matching && plan.ends && t.find(plan, r, line, 0) is .Some(_) {
+        if plan.only { h.prefix(plan, t.name, text, from, from, true, mark, mut out) } else { p.start(mut out, around) }
+        p.put(mut out, inside, text[from..to])
+        if plan.only { out.put_byte(plan.end) }
+        return
+    }
+    while matching && !plan.ends && at < line.len() {
+        if t.find(plan, r, line, at) is .Some(m) {
+            if m.from == m.to {
+                at = m.from + 1
+                continue
+            }
+            if plan.only {
+                h.prefix(plan, t.name, text, from, from + m.from, true, mark, mut out)
+            } else {
+                p.start(mut out, around)
+                out.put(line[rest..m.from])
+            }
+            p.put(mut out, inside, line[m.from..m.to])
+            if plan.only { out.put_byte(plan.end) }
+            at = m.to
+            rest = m.to
+        } else {
+            break
+        }
+    }
+    if plan.only { return }
+    // A carriage return at the end keeps its colour out of the way.
+    let tail = if line.len() > rest && line[line.len() - 1] == '\r' { line.len() - 1 } else { line.len() }
+    if rest < tail { p.put(mut out, around, line[rest..tail]) }
+    out.put(text[from + tail..to])
+}
+
+/// Files with at least this much left are worth starting threads for.
+const LARGE: u64 = 1572864
+
+const LANES: u64 = 4
+
+/// What `fd` is, as far as reading it goes. `from` is where reading starts.
+@derive(Copy)
+struct Source { fd: i32, regular: bool, from: u64, size: u64 }
+
+/// Searches `source` to its end, or until nothing more can change the result.
+fn Hunt.run(mut h: Hunt, source: Source, plan: Plan, r: kit.Regex, mut t: Tools, mut out: Sheet) needs { kit.Io, std.tasks.Tasks } fails { std.os.Errno } {
+    let start: u64 = 0
+    let have: u64 = 0
+    // Small inputs stay off the heap.
+    if !source.regular || source.size - std.num.min(source.from, source.size) < SMALL {
+        let small: [u8; 32768] = [0; 32768]
+        if h.pump(source, plan, r, mut t, mut small, mut start, mut have, mut out)? { return }
+        let large = std.bytes.Bytes.zeroed(ROOM)
+        let _ = std.slice.copy_bytes(mut large.slice_mut(0, have), small[..have])
+        return h.go_on(source, plan, r, mut t, move large, start, have, mut out)?
+    }
+    if plan.binary != .Text && plan.end != 0 && source.size - source.from > BLOCK {
+        // A file with a hole holds NULs, wherever they are.
+        try {
+            let hole = std.os.FdAtSys.lseek(source.fd, source.from.to_i64(), 4)?
+            let _ = std.os.FdAtSys.lseek(source.fd, source.from.to_i64(), 0)?
+            if hole.to_u64() < source.size { h.binary = true }
+        } catch {
+            std.os.Errno { .. } => ()
+        }
+    }
+    h.go_on(source, plan, r, mut t, std.bytes.Bytes.zeroed(ROOM), 0, 0, mut out)?
+}
+
+const SMALL: u64 = 32000
+const ROOM: u64 = 106496
+
+fn Hunt.go_on(mut h: Hunt, source: Source, plan: Plan, r: kit.Regex, mut t: Tools, move buffer: std.bytes.Bytes, start: u64, have: u64, mut out: Sheet) needs { kit.Io, std.tasks.Tasks } fails { std.os.Errno } {
+    let data = buffer
+    let from = start
+    let to = have
+    loop {
+        let size = data.len()
+        if h.pump(source, plan, r, mut t, mut data.slice_mut(0, size), mut from, mut to, mut out)? { return }
+        data.resize(size * 2, 0)
+    }
+}
+
+/// Reads and searches until the end, or until `text` is too small for a line and its context. Then it
+/// returns false; `text[start..have]` is the beginning of a line that wasn't searched yet.
+fn Hunt.pump(mut h: Hunt, source: Source, plan: Plan, r: kit.Regex, mut t: Tools, mut text: [u8], mut start: u64, mut have: u64, mut out: Sheet) -> bool needs { kit.Io, std.tasks.Tasks } fails { std.os.Errno } {
+    let seeks = plan.binary != .Text && plan.end != 0
+    let wide = source.regular && !plan.grouped && plan.most == NO_LIMIT
+    loop {
+        let at = h.base + have
+        if wide && at > h.past && at % BLOCK == 0 && !h.binary && source.size - source.from > at + LARGE {
+            let first = at / BLOCK
+            let stop = h.spread(source, plan, r, t.name, first, (source.size - source.from) / BLOCK, mut out)?
+            if h.done || out.lost != 0 { return true }
+            h.past = stop * BLOCK
+            if stop > first { h.return_to(source, plan.end, stop * BLOCK, mut text, mut start, mut have)? }
+        }
+        // Lines that were searched make room, except those that may still be needed as context.
+        let want = if source.regular { BLOCK - (h.base + have) % BLOCK } else { BLOCK }
+        if have + want >= text.len() {
+            let keep = if plan.before > 0 { h.context(plan, text, start) } else { start }
+            if keep > 0 {
+                std.slice.copy_within(mut text, 0, keep, have - keep)
+                h.base += keep
+                start -= keep
+                have -= keep
+            }
+            if source.regular && have + want >= text.len() { return false }
+            if have + 1 >= text.len() { return false }
+            want = std.num.min(want, text.len() - 1 - have)
+        }
+        let got = kit.read(source.fd, mut text[have..have + want])?
+        if got == 0 {
+            if have > start {
+                text[have] = plan.end
+                h.scan(plan, r, mut t, text[..have + 1], start, mut out)
+                h.last = std.num.min(h.last, h.base + have)
+            }
+            return true
+        }
+        let to = have + got
+        if seeks {
+            let nul = std.bytes.find_byte(text, have, to, 0)
+            if nul < to {
+                h.binary = true
+                while nul < to {
+                    text[nul] = plan.end
+                    nul = std.bytes.find_byte(text, nul, to, 0)
+                }
+            }
+            if h.binary && plan.binary == .Skip {
+                h.done = true
+                return true
+            }
+        }
+        if std.bytes.rfind_byte(text[have..to], plan.end) is .Some(k) {
+            let whole = have + k + 1
+            h.scan(plan, r, mut t, text[..whole], start, mut out)
+            start = whole
+            if h.done || out.lost != 0 { return true }
+        }
+        have = to
+    }
+}
+
+/// Where the lines start that may go before a chosen line at `start`.
+fn Hunt.context(h: Hunt, plan: Plan, text: [u8], start: u64) -> u64 {
+    let low = if h.shown > h.base { h.shown - h.base } else { 0 }
+    let at = start
+    let left = plan.before
+    while left > 0 && at > low {
+        at = if std.bytes.rfind_byte(text[low..at - 1], plan.end) is .Some(k) { low + k + 1 } else { low }
+        left -= 1
+    }
+    at
+}
+
+/// Goes on reading at `place`, with the beginning of the line there in `text`, as far as it fits.
+fn Hunt.return_to(mut h: Hunt, source: Source, end: u8, place: u64, mut text: [u8], mut start: u64, mut have: u64) needs { kit.Io } fails { std.os.Errno } {
+    let back = std.num.min(place, 8192)
+    loop {
+        let size = std.num.min(back, text.len())
+        h.base = place - size
+        have = 0
+        while have < size {
+            let got = kit.read_at(source.fd, mut text[have..size], source.from + h.base + have)?
+            if got == 0 { break }
+            have += got
+        }
+        if std.bytes.rfind_byte(text[..have], end) is .Some(k) {
+            start = k + 1
+            break
+        }
+        start = 0
+        // A line too long for the buffer is read again from its start, wherever that is.
+        if h.base == 0 { break }
+        if size == text.len() {
+            h.base = line_start(source, end, h.base)?
+            have = 0
+            break
+        }
+        back = back * 4
+    }
+    h.counted = h.base + start
+    let _ = std.os.FdAtSys.lseek(source.fd, (source.from + h.base + have).to_i64(), 0)?
+}
+
+/// Where the line that goes on at `place` starts.
+@inline(never)
+fn line_start(source: Source, end: u8, place: u64) -> u64 needs { kit.Io } fails { std.os.Errno } {
+    let block: [u8; 16384] = [0; 16384]
+    let at = place
+    while at > 0 {
+        let size = std.num.min(at, 16384)
+        let got = kit.read_at(source.fd, mut block[..size], source.from + at - size)?
+        if std.bytes.rfind_byte(block[..got], end) is .Some(k) { return at - size + k + 1 }
+        at -= size
+    }
+    0
+}
+
+/// Searches the blocks from `first` to `last` with several threads and prints the results in order. Each
+/// block has the lines that end in it. Returns the block to go on with, which is `last` unless
+/// something in it needs a closer look.
+fn Hunt.spread(mut h: Hunt, source: Source, plan: Plan, r: kit.Regex, name: Word, first: u64, last: u64, mut out: Sheet) -> u64 needs { kit.Io, std.tasks.Tasks } fails { std.os.Errno } {
+    out.flush()
+    let claimed = std.sync.Atomic.new(first)
+    let passed = std.sync.Atomic.new(first)
+    let turn = std.sync.Atomic.new(first)
+    let limit = std.sync.Atomic.new(last)
+    let number = std.sync.Atomic.new(h.number)
+    let numbered = std.sync.Atomic.new(0u64)
+    let hits = std.sync.Atomic.new(0u64)
+    let settled = std.sync.Atomic.new(false)
+    let lost = std.sync.Atomic.new(out.lost)
+    let named = h.named
+    let width = h.width
+    let seeks = plan.binary != .Text && plan.end != 0
+    let parts = std.tasks.run_workers(LANES) { _ =>
+        let text = std.bytes.Bytes.new()
+        let t = Tools.new(name.text())
+        let sheet = Sheet.new(true)
+        loop {
+            // Asked before taking a block: others wait for the turn of every block that was taken.
+            if limit.load(.Relaxed) != last || lost.load(.Relaxed) != 0 { break }
+            let k = claimed.fetch_add(1, .Relaxed)
+            if k >= last { break }
+            let w = Hunt { named, width, left: NO_LIMIT, any: false }
+            let good = false
+            let lines = kit.Span { from: 0, to: 0 }
+            try {
+                let skip: u64 = 0
+                lines = load_block(source, plan.end, k, mut text, mut skip, mut w.base)?
+                good = !seeks || std.bytes.find_byte(text, skip, skip + BLOCK, 0) == skip + BLOCK
+            } catch {
+                std.os.Errno { .. } => ()
+            }
+            if plan.numbers {
+                let here = if good && lines.from < lines.to { kit.count(text.view_range(lines.from, lines.to), plan.end) } else { 0 }
+                kit.wait_for(passed, k)
+                w.number = number.load(.Relaxed)
+                number.store(w.number + here, .Relaxed)
+                passed.store(k + 1, .Release)
+            }
+            w.counted = w.base + lines.from
+            w.shown = w.counted
+            sheet.more.clear()
+            if good && lines.from < lines.to { w.scan(plan, r, mut t, text.view_range(0, lines.to), lines.from, mut sheet) }
+            kit.wait_for(turn, k)
+            if k < limit.load(.Relaxed) && lost.load(.Relaxed) == 0 {
+                if !good {
+                    limit.store(k, .Relaxed)
+                    numbered.store(w.number, .Relaxed)
+                } else {
+                    hits.store(hits.load(.Relaxed) + w.hits, .Relaxed)
+                    if w.done {
+                        limit.store(k, .Relaxed)
+                        settled.store(true, .Relaxed)
+                    }
+                    try { kit.write_all(1, sheet.more)? } catch { std.os.Errno { code } => lost.store(code, .Relaxed) }
+                }
+            }
+            turn.store(k + 1, .Release)
+        }
+        0u8
+    }
+    let _ = parts.len()
+    let stop = limit.load(.Relaxed)
+    h.number = if stop < last { numbered.load(.Relaxed) } else { number.load(.Relaxed) }
+    h.hits += hits.load(.Relaxed)
+    if settled.load(.Relaxed) {
+        h.done = true
+        let _ = std.os.FdAtSys.lseek(source.fd, (source.from + (stop + 1) * BLOCK).to_i64(), 0)?
+    }
+    out.lost = lost.load(.Relaxed)
+    stop
+}
+
+/// Reads block `k` into `text` after the beginning of its first line. `skip` says where the block starts
+/// in `text`, and `base` where `text` starts in the input. Returns the lines that end in the block.
+fn load_block(source: Source, end: u8, k: u64, mut text: std.bytes.Bytes, mut skip: u64, mut base: u64) -> kit.Span needs { std.os.Libc } fails { std.os.Errno } {
+    let first = k * BLOCK
+    let back: u64 = 512
+    skip = std.num.min(back, first)
+    base = first - skip
+    if text.len() < skip + BLOCK { text.resize(BLOCK + 4096, 0) }
+    fill(source, mut text, 0, skip + BLOCK, base)?
+    let to = if std.bytes.rfind_byte(text.view_range(skip, skip + BLOCK), end) is .Some(at) { skip + at + 1 } else { return kit.Span { from: 0, to: 0 } }
+    loop {
+        if std.bytes.rfind_byte(text.view_range(0, skip), end) is .Some(at) { return kit.Span { from: at + 1, to } }
+        if base == 0 { return kit.Span { from: 0, to } }
+        // The first line starts further back than expected.
+        back = back * 8
+        let more = std.num.min(back, first) - skip
+        if text.len() < skip + BLOCK + more { text.resize(skip + BLOCK + more, 0) }
+        text.copy_within(more, 0, skip + BLOCK)
+        base -= more
+        skip += more
+        to += more
+        fill(source, mut text, 0, more, base)?
+    }
+}
+
+/// Fills `text[from..to]` with what is at `base` plus `from`. A file that got shorter is an error.
+fn fill(source: Source, mut text: std.bytes.Bytes, from: u64, to: u64, base: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let at = from
+    while at < to {
+        let got = kit.read_at(source.fd, mut text.slice_mut(at, to), source.from + base + at)?
+        if got == 0 { fail std.os.Errno { code: 5 } }
+        at += got
+    }
+}

@@ -1,4 +1,4 @@
 Package {
     name: "kit"
-    ffi: Ffi { symbols: ["open", "stat", "getenv", "copy_file_range", "sendfile", "close", "_exit", "kill", "raise", "poll", "inotify_init1", "inotify_add_watch", "sched_yield", "dup2", "fcntl", "access", "getrlimit"] }
+    ffi: Ffi { symbols: ["open", "stat", "getenv", "copy_file_range", "sendfile", "close", "_exit", "kill", "raise", "poll", "inotify_init1", "inotify_add_watch", "sched_yield", "dup2", "fcntl", "access", "getrlimit", "getdents", "lstat", "isatty"] }
 }

@@ -1,6 +1,7 @@
-/// POSIX basic regular expressions with the GNU additions, in the C locale: one byte is one character.
+/// POSIX regular expressions, basic and extended, with the GNU additions, in the C locale: one byte
+/// is one character.
 ///
-/// A pattern becomes a small program. `Matcher` runs it as a state machine whose states are built
+/// Patterns become a small program. `Matcher` runs it as a state machine whose states are built
 /// when they are first reached. Only patterns with back references need backtracking.
 namespace kit
 
@@ -8,7 +9,7 @@ namespace kit
 pub struct BadPattern { why: str }
 
 @derive(Eq, Copy)
-enum Look { Start, End, WordStart, WordEnd, Edge, NoEdge }
+enum Look { Start, End, WordStart, WordEnd, Edge, NoEdge, NotAfterWord, NotBeforeWord }
 
 @derive(Copy)
 enum Node {
@@ -33,7 +34,9 @@ enum Op {
     Mark { r: u64 }
     /// After a round that matched nothing: goes on at `out`, or gives up if there is none.
     Moved { r: u64, out: Option<u64> }
-    Back { n: u64 }
+    /// The group's text again, and then on at `out`. A matcher that doesn't know the text goes through what is
+    /// in between, which matches everything the group can match, or takes anything if it is `loose`.
+    Back { n: u64, out: u64, loose: bool }
     At { look: Look }
     Match
 }
@@ -49,40 +52,150 @@ fn Bits.has(s: Bits, c: u8) -> bool { (s.w[(c / 64).to_u64()] >> (c % 64).to_u64
 fn Bits.add(mut s: Bits, c: u8) { s.w[(c / 64).to_u64()] |= 1u64 << (c % 64).to_u64() }
 fn Bits.turn(mut s: Bits) { for k in 0..4 { s.w[k] = ~s.w[k] } }
 
-pub struct Regex { ops: Few<Op>, sets: Few<Bits>, class: [u8; 256], classes: u64, groups: u64, back: bool, marks: u64 }
+/// How patterns are written and what they are for. The C library's own functions and `grep` differ in small ways.
+@derive(Copy)
+pub struct Style {
+    extended: bool = false
+    /// Whether upper and lower case are the same.
+    fold: bool = false
+    /// Reads patterns the way `grep` does: anchors can be repeated, a dot matches a NUL, and ranges can't be empty.
+    grep: bool = false
+    /// With `grep`: leaves repeat signs after an anchor out, as the C library does. `grep` asks it where a match is.
+    strict: bool = false
+    /// The byte that ends a line. No pattern sees it.
+    end: u8 = '\n'
+}
 
-/// `closed` has a bit for each of the first nine groups that is complete.
-struct Parser { nodes: Few<Node>, sets: Few<Bits>, at: u64 = 0, groups: u64 = 0, closed: u64 = 0, depth: u64 = 0, back: bool = false }
+pub enum Around { Anything, Words, Lines }
+
+pub struct Regex {
+    ops: Few<Op>
+    sets: Few<Bits>
+    class: [u8; 256]
+    classes: u64
+    groups: u64
+    back: bool
+    marks: u64
+    fold: bool
+    /// What each group holds, and whether such a body is being copied for a back reference.
+    bodies: Few<u64>
+    copying: bool
+    /// Whether it matters what comes before a place at all, and whether it matters if that is part of a word.
+    looks: bool
+    words: bool
+    /// Text that every match holds. `exact` says that holding it is all it takes to match.
+    needle: Needle
+    exact: bool
+    /// Without such a text, what matches start with, if that is worth knowing.
+    sieve: Sieve
+}
+
+/// Reads patterns one by one. Afterwards, `notes` holds warnings, one on each line, and `late` a mistake
+/// that `grep` only notices after all patterns were read.
+pub struct Patterns {
+    style: Style
+    nodes: Few<Node>
+    sets: Few<Bits>
+    roots: Few<u64>
+    /// What each group holds.
+    bodies: Few<u64>
+    at: u64 = 0
+    /// Groups in all patterns, and those before the current pattern.
+    groups: u64 = 0
+    base: u64 = 0
+    /// Has a bit for each of the first nine groups that is complete.
+    closed: u64 = 0
+    depth: u64 = 0
+    /// Closing parentheses that the C library would have taken for text.
+    taken: u64 = 0
+    back: bool = false
+    /// Whether a repeat sign follows an anchor somewhere, so that `strict` matters.
+    pub twisted: bool = false
+    /// Whether every pattern so far is just text, perhaps with needless backslashes.
+    plain: bool = true
+    notes: std.bytes.Bytes
+    late: str = ""
+}
+
+pub fn Patterns.new(style: Style) -> Patterns {
+    Patterns { style, nodes: Few.new(.Empty), sets: Few.new(Bits { w: [0; 4] }), roots: Few.new(0u64), bodies: Few.new(0u64), notes: std.bytes.Bytes.new() }
+}
 
 fn is_word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' }
 
-priv fn Parser.node(mut p: Parser, n: Node) -> u64 {
+priv fn Patterns.node(mut p: Patterns, n: Node) -> u64 {
     p.nodes.push(n)
     p.nodes.len() - 1
 }
 
-priv fn Parser.set(mut p: Parser, s: Bits) -> u64 {
+priv fn Patterns.set(mut p: Patterns, s: Bits) -> u64 {
     let k: u64 = 0
     while k < p.sets.len() && p.sets.at(k) != s { k += 1 }
     if k == p.sets.len() { p.sets.push(s) }
     p.node(.Set { set: k })
 }
 
-priv fn Parser.byte(mut p: Parser, c: u8) -> u64 {
+/// The same letter in the other case, or `c` itself.
+fn other_case(c: u8) -> u8 { if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { c ^ 32 } else { c } }
+
+fn upper(c: u8) -> u8 { if c >= 'a' && c <= 'z' { c - 32 } else { c } }
+
+priv fn Patterns.byte(mut p: Patterns, c: u8) -> u64 {
     let s = Bits { w: [0; 4] }
     s.add(c)
+    if p.style.fold { s.add(other_case(c)) }
     p.set(s)
+}
+
+/// A warning that comes too late to be seen if there was a mistake before it.
+priv fn Patterns.note(mut p: Patterns, a: str, b: [u8], c: str) {
+    if !p.style.grep || !p.late.is_empty() { return }
+    p.notes.push_str("warning: ")
+    p.notes.push_str(a)
+    p.notes.push_bytes(b)
+    p.notes.push_str(c)
+    p.notes.push_byte('\n')
+}
+
+/// Whether the operator `c`, which has a backslash in basic syntax, comes next.
+priv fn Patterns.op(p: Patterns, t: [u8], c: u8) -> bool {
+    if p.style.extended { p.at < t.len() && t[p.at] == c } else { ahead(t, p.at, c) }
+}
+
+priv fn Patterns.wide(p: Patterns) -> u64 { if p.style.extended { 1 } else { 2 } }
+
+/// Adds a pattern. Any of the patterns may match.
+pub fn Patterns.add(mut p: Patterns, t: [u8]) fails { BadPattern } {
+    p.at = 0
+    p.base = p.groups
+    p.closed = 0
+    p.depth = 0
+    p.taken = 0
+    let root = p.alternatives(t)?
+    if p.taken > 0 { fail BadPattern { why: "Unmatched ( or \\(" } }
+    p.roots.push(root)
+}
+
+/// Adds a text that stands for itself.
+pub fn Patterns.add_text(mut p: Patterns, t: [u8]) {
+    let whole = p.node(.Empty)
+    for k in 0..t.len() {
+        let c = p.byte(t[k])
+        whole = if k == 0 { c } else { p.node(.Cat { a: whole, b: c }) }
+    }
+    p.roots.push(whole)
 }
 
 /// Whether the pattern goes on with a backslash and `c`.
 priv fn ahead(t: [u8], at: u64, c: u8) -> bool { at + 1 < t.len() && t[at] == '\\' && t[at + 1] == c }
 
-priv fn Parser.alternatives(mut p: Parser, t: [u8]) -> u64 fails { BadPattern } {
+priv fn Patterns.alternatives(mut p: Patterns, t: [u8]) -> u64 fails { BadPattern } {
     // A branch can refer back to groups closed before the first branch, but not to those of its neighbours.
     let known = p.closed
     let left = p.sequence(t)?
-    while ahead(t, p.at, '|') {
-        p.at += 2
+    while p.op(t, '|') {
+        p.plain = false
+        p.at += p.wide()
         let all = p.closed
         p.closed = known
         let right = p.sequence(t)?
@@ -92,41 +205,130 @@ priv fn Parser.alternatives(mut p: Parser, t: [u8]) -> u64 fails { BadPattern } 
     left
 }
 
-priv fn Parser.sequence(mut p: Parser, t: [u8]) -> u64 fails { BadPattern } {
+priv fn Patterns.sequence(mut p: Patterns, t: [u8]) -> u64 fails { BadPattern } {
     let whole: Option<u64> = .None
     let start = p.at
-    while p.at < t.len() && !ahead(t, p.at, '|') {
-        if ahead(t, p.at, ')') {
-            if p.depth == 0 { fail BadPattern { why: "Unmatched ) or \\)" } }
-            break
-        }
+    // Whether nothing but anchors came yet. A repeat sign there has nothing to repeat.
+    let fresh = true
+    while p.at < t.len() && !p.op(t, '|') {
+        let close = p.op(t, ')')
+        if close && p.depth > 0 { break }
+        if close && !p.style.extended { fail BadPattern { why: "Unmatched ) or \\)" } }
         let atom: u64 = 0
-        if t[p.at] == '^' && p.at == start {
+        if close {
+            // Without a parenthesis to close, it stands for itself.
+            if p.taken > 0 { p.taken -= 1 }
+            p.at += 1
+            atom = p.byte(')')
+
+        } else if t[p.at] == '^' && (p.style.extended || p.at == start) {
+            p.plain = false
             p.at += 1
             atom = p.node(.At { look: .Start })
+        } else if fresh && p.style.extended && (p.sign(t) != 0 || (p.style.grep && t[p.at] == '{')) {
+            atom = p.node(.Empty)
         } else {
-            // A repeat sign with nothing before it, or after an anchor, stands for itself.
-            atom = p.atom(t)?
-            if !(p.nodes.at(atom) is .At { .. }) { atom = p.repeats(t, mut atom)? }
+            atom = p.atom(t, fresh)?
         }
+        let hollow = match p.nodes.at(atom) {
+            .At { .. } | .Empty => true,
+            _ => false,
+        }
+        if !hollow { fresh = false }
+        // In basic syntax, a repeat sign with nothing before it stands for itself.
+        if !hollow || p.style.extended || (p.style.grep && !p.style.strict && !fresh) { atom = p.repeats(t, mut atom, fresh, hollow)? }
         whole = .Some(if whole is .Some(before) { p.node(.Cat { a: before, b: atom }) } else { atom })
     }
     if whole is .Some(n) { n } else { p.node(.Empty) }
 }
 
-priv fn Parser.repeats(mut p: Parser, t: [u8], mut atom: u64) -> u64 fails { BadPattern } {
+/// The repeat sign that comes next, or 0. In extended syntax, a brace counts only if it starts a proper range.
+priv fn Patterns.sign(p: Patterns, t: [u8]) -> u8 {
+    if p.at < t.len() && t[p.at] == '*' { return '*' }
+    if p.op(t, '+') { return '+' }
+    if p.op(t, '?') { return '?' }
+    if !p.op(t, '{') { return 0 }
+    if p.style.extended {
+        let k = p.at + 1
+        while k < t.len() && is_digit(t[k]) { k += 1 }
+        if k < t.len() && t[k] == ',' {
+            k += 1
+            while k < t.len() && is_digit(t[k]) { k += 1 }
+        } else if k == p.at + 1 {
+            return 0
+        }
+        if k == t.len() || t[k] != '}' { return 0 }
+    }
+    '{'
+}
+
+/// Whether the pattern goes on with `{}`, or with a brace and two commas that have only digits between them.
+fn bad_braces(t: [u8], at: u64) -> bool {
+    if at + 1 >= t.len() || t[at] != '{' { return false }
+    if t[at + 1] == '}' { return true }
+    let commas: u64 = 0
+    let k = at + 1
+    while k < t.len() && commas < 2 && (is_digit(t[k]) || t[k] == ',') {
+        if t[k] == ',' { commas += 1 }
+        k += 1
+    }
+    commas == 2
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// A brace with nothing before it that isn't a repeat sign stands for itself.
+priv fn Patterns.leading(mut p: Patterns, t: [u8], atom: u64) -> u64 fails { BadPattern } {
+    // After an anchor, the brace is the next thing to read.
+    if !(p.nodes.at(atom) is .Empty) || !p.op(t, '{') { return atom }
+    p.at += 1
+    let brace = p.byte('{')
+    p.repeats(t, mut brace, false, false)?
+}
+
+/// Applies the repeat signs that come next. `fresh` says that there is nothing to repeat, and `hollow`
+/// that it matches no text by itself.
+priv fn Patterns.repeats(mut p: Patterns, t: [u8], mut atom: u64, fresh: bool, hollow: bool) -> u64 fails { BadPattern } {
+    let last: u8 = 0
     loop {
-        if p.at < t.len() && t[p.at] == '*' {
-            p.at += 1
+        let sign = p.sign(t)
+        if sign == 0 {
+            // The C library skips a repeat sign after nothing, and then takes this parenthesis for text.
+            if hollow && p.op(t, '{') {
+                // It also leaves out a brace after nothing that isn't a repeat sign.
+                p.twisted = true
+                p.plain = false
+                if p.style.strict {
+                    p.at += p.wide()
+                    if p.depth > 0 && p.op(t, ')') { p.taken += 1 }
+                    return atom
+                }
+                return p.leading(t, atom)?
+            }
+            if p.style.extended && p.style.grep && bad_braces(t, p.at) { fail BadPattern { why: "Invalid content of \\{\\}" } }
+            if hollow && last != 0 && last != '{' && p.depth > 0 && p.op(t, ')') { p.taken += 1 }
+            return atom
+        }
+        let anchor = hollow && p.nodes.at(atom) is .At { .. }
+        if anchor || (hollow && sign == '{') { p.twisted = true }
+        if p.style.strict && hollow && sign == '{' {
+            // Only the brace is left out, and what is in it becomes text.
+            p.at += p.wide()
+            return atom
+        }
+        let before = atom
+        p.plain = false
+        if sign == '{' && hollow && p.style.extended && p.style.grep && p.reversed(t) { return p.leading(t, atom)? }
+        if fresh && last != '{' { if sign == '{' { p.note("{...}", b"", " at start of expression") } else { p.note("", [sign], " at start of expression") } }
+        last = sign
+        p.at += if sign == '*' { 1 } else { p.wide() }
+        if sign == '*' {
             atom = p.node(.Repeat { a: atom, min: 0, max: FOREVER })
-        } else if ahead(t, p.at, '+') {
-            p.at += 2
+        } else if sign == '+' {
             atom = p.node(.Repeat { a: atom, min: 1, max: FOREVER })
-        } else if ahead(t, p.at, '?') {
-            p.at += 2
+        } else if sign == '?' {
             atom = p.node(.Repeat { a: atom, min: 0, max: 1 })
-        } else if ahead(t, p.at, '{') {
-            p.at += 2
+        } else {
             let min = p.number(t)
             let max = min
             if p.at < t.len() && t[p.at] == ',' {
@@ -135,24 +337,38 @@ priv fn Parser.repeats(mut p: Parser, t: [u8], mut atom: u64) -> u64 fails { Bad
                 if max.is_none() { max = .Some(FOREVER) }
                 if min.is_none() { min = .Some(0) }
             }
-            let closed = ahead(t, p.at, '}')
+            let closed = p.op(t, '}')
             let low = min ?? 0
             if !closed || min.is_none() {
-                while p.at < t.len() && !ahead(t, p.at, '}') { p.at += 1 }
+                while p.at < t.len() && !p.op(t, '}') { p.at += 1 }
                 fail BadPattern { why: if p.at < t.len() { "Invalid content of \\{\\}" } else { "Unmatched \\{" } }
             }
             let high = max ?? FOREVER
-            p.at += 2
+            p.at += p.wide()
             if high < low { fail BadPattern { why: "Invalid content of \\{\\}" } }
-            if low > 32767 || (high != FOREVER && high > 32767) { fail BadPattern { why: "Regular expression too big" } }
+            if low > 32767 || (high != FOREVER && high > 32767) {
+                if !fresh { fail BadPattern { why: "Regular expression too big" } }
+                if p.late.is_empty() { p.late = "regular expression too big" }
+                continue
+            }
             atom = p.node(.Repeat { a: atom, min: low, max: high })
-        } else {
-            return atom
         }
+        if anchor && p.style.strict { atom = before }
     }
 }
 
-priv fn Parser.number(mut p: Parser, t: [u8]) -> Option<u64> {
+/// Whether the braces that come next ask for more than they allow.
+priv fn Patterns.reversed(mut p: Patterns, t: [u8]) -> bool {
+    let start = p.at
+    p.at += 1
+    let low = p.number(t) ?? 0
+    p.at += 1
+    let high = p.number(t) ?? FOREVER
+    p.at = start
+    high < low
+}
+
+priv fn Patterns.number(mut p: Patterns, t: [u8]) -> Option<u64> {
     let from = p.at
     let n: u64 = 0
     while p.at < t.len() && t[p.at] >= '0' && t[p.at] <= '9' {
@@ -162,34 +378,72 @@ priv fn Parser.number(mut p: Parser, t: [u8]) -> Option<u64> {
     if p.at == from { .None } else { .Some(n) }
 }
 
-priv fn Parser.atom(mut p: Parser, t: [u8]) -> u64 fails { BadPattern } {
+priv fn Patterns.atom(mut p: Patterns, t: [u8], fresh: bool) -> u64 fails { BadPattern } {
     let c = t[p.at]
     p.at += 1
-    if c == '.' {
-        let s = Bits { w: [FOREVER; 4] }
-        // A NUL is the one byte that a dot doesn't match.
-        s.w[0] &= FOREVER - 1
-        return p.set(s)
+    if c == '\\' {
+        if p.at == t.len() { fail BadPattern { why: "Trailing backslash" } }
+        p.at += 1
+        return p.escaped(t, t[p.at - 1], fresh)?
     }
-    if c == '[' { return p.bracket(t)? }
-    if c == '$' && (p.at == t.len() || ahead(t, p.at, ')') || ahead(t, p.at, '|')) { return p.node(.At { look: .End }) }
-    if c != '\\' { return p.byte(c) }
-    if p.at == t.len() { fail BadPattern { why: "Trailing backslash" } }
-    let e = t[p.at]
-    p.at += 1
-    match e {
-        '(' => {
-            p.groups += 1
-            let n = p.groups
-            p.depth += 1
-            let inside = p.alternatives(t)?
-            if !ahead(t, p.at, ')') { fail BadPattern { why: "Unmatched ( or \\(" } }
-            p.at += 2
-            p.depth -= 1
-            if n <= 9 { p.closed |= 1u64 << n }
-            p.node(.Group { a: inside, n })
+    match c {
+        '.' => {
+            p.plain = false
+            let s = Bits { w: [FOREVER; 4] }
+            // The C library's own functions leave out the NUL.
+            if !p.style.grep { s.w[0] &= FOREVER - 1 }
+            p.set(s)
         }
+        '[' => {
+            p.plain = false
+            p.bracket(t)?
+        }
+        '$' => {
+            p.plain = false
+            if p.style.extended || p.at == t.len() || ahead(t, p.at, ')') || ahead(t, p.at, '|') { p.node(.At { look: .End }) } else { p.byte(c) }
+        }
+        _ => {
+            if c == '(' && p.style.extended { return p.group(t)? }
+            if c == '*' || c == '^' || (p.style.extended && c == '{') { p.plain = false }
+            p.byte(c)
+        }
+    }
+}
+
+priv fn Patterns.group(mut p: Patterns, t: [u8]) -> u64 fails { BadPattern } {
+    p.plain = false
+    p.groups += 1
+    let n = p.groups
+    p.depth += 1
+    p.bodies.push(0)
+    let inside = p.alternatives(t)?
+    p.bodies.put(n - 1, inside)
+    if !p.op(t, ')') { fail BadPattern { why: "Unmatched ( or \\(" } }
+    p.at += p.wide()
+    p.depth -= 1
+    if n - p.base <= 9 { p.closed |= 1u64 << (n - p.base) }
+    p.node(.Group { a: inside, n })
+}
+
+/// What a backslash and `e` stand for.
+priv fn Patterns.escaped(mut p: Patterns, t: [u8], e: u8, fresh: bool) -> u64 fails { BadPattern } {
+    if e == '(' && !p.style.extended { return p.group(t)? }
+    let look: Option<Look> = match e {
+        '`' => .Some(.Start),
+        '\'' => .Some(.End),
+        '<' => .Some(.WordStart),
+        '>' => .Some(.WordEnd),
+        'b' => .Some(.Edge),
+        'B' => .Some(.NoEdge),
+        _ => .None,
+    }
+    if look is .Some(l) {
+        p.plain = false
+        return p.node(.At { look: l })
+    }
+    match e {
         'w' | 'W' | 's' | 'S' => {
+            p.plain = false
             let s = Bits { w: [0; 4] }
             for k in 0..256u64 {
                 let b = k.to_u8()
@@ -198,62 +452,93 @@ priv fn Parser.atom(mut p: Parser, t: [u8]) -> u64 fails { BadPattern } {
             if e == 'W' || e == 'S' { s.turn() }
             p.set(s)
         }
-        '`' => p.node(.At { look: .Start }),
-        '\'' => p.node(.At { look: .End }),
-        '<' => p.node(.At { look: .WordStart }),
-        '>' => p.node(.At { look: .WordEnd }),
-        'b' => p.node(.At { look: .Edge }),
-        'B' => p.node(.At { look: .NoEdge }),
-        _ => {
-            if e < '1' || e > '9' { return p.byte(e) }
+        '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => {
             let n = (e - '0').to_u64()
             if (p.closed >> n) & 1 == 0 { fail BadPattern { why: "Invalid back reference" } }
+            p.plain = false
             p.back = true
-            p.node(.Back { n })
+            p.node(.Back { n: p.base + n })
+        }
+        _ => {
+            let known = match e {
+                '*' | '.' | '[' | ']' | '^' | '$' | '\\' | '}' => true,
+                '(' | ')' | '|' => true,
+                '+' | '?' | '{' => p.style.extended,
+                _ => false,
+            }
+            if !known {
+                if e == '+' || e == '?' || e == '{' { p.plain = false }
+                if e == ' ' || (e >= 9 && e <= 13) {
+                    p.note("stray \\ before white space", b"", "")
+                } else if e < 32 || e > 126 {
+                    p.note("stray \\ before unprintable character", b"", "")
+                } else {
+                    p.note("stray \\ before ", [e], "")
+                }
+            }
+            p.byte(e)
         }
     }
 }
 
 const OPEN_BRACKET: str = "Unmatched [, [^, [:, [., or [="
 
-priv fn Parser.bracket(mut p: Parser, t: [u8]) -> u64 fails { BadPattern } {
+priv fn Patterns.bracket(mut p: Patterns, t: [u8]) -> u64 fails { BadPattern } {
     let s = Bits { w: [0; 4] }
     let inverse = p.at < t.len() && t[p.at] == '^'
     if inverse { p.at += 1 }
     if p.at == t.len() { fail BadPattern { why: "Invalid regular expression" } }
     let first = true
+    let from = p.at
     loop {
         if p.at >= t.len() { fail BadPattern { why: OPEN_BRACKET } }
         if t[p.at] == ']' && !first { break }
         first = false
         let class = p.at + 1 < t.len() && t[p.at] == '[' && t[p.at + 1] == ':'
         if class {
-            let from = p.at + 2
-            let to = from
+            let name = p.at + 2
+            let to = name
             while to + 1 < t.len() && !(t[to] == ':' && t[to + 1] == ']') { to += 1 }
             if to + 1 >= t.len() { fail BadPattern { why: OPEN_BRACKET } }
             p.at = to + 2
-            add_class(mut s, t[from..to])?
+            add_class(mut s, t[name..to])?
             if p.at + 1 < t.len() && t[p.at] == '-' && t[p.at + 1] != ']' { fail BadPattern { why: "Invalid range end" } }
             continue
         }
+        let equals = p.at + 1 < t.len() && t[p.at] == '[' && t[p.at + 1] == '='
         let low = p.element(t)?
         let high = low
         if p.at + 1 < t.len() && t[p.at] == '-' && t[p.at + 1] != ']' {
             p.at += 1
-            if p.at + 1 < t.len() && t[p.at] == '[' && t[p.at + 1] == ':' { fail BadPattern { why: "Invalid range end" } }
+            if equals || (p.at + 1 < t.len() && t[p.at] == '[' && (t[p.at + 1] == ':' || t[p.at + 1] == '=')) { fail BadPattern { why: "Invalid range end" } }
             high = p.element(t)?
             if p.at + 1 < t.len() && t[p.at] == '-' && t[p.at + 1] != ']' { fail BadPattern { why: "Invalid range end" } }
         }
+        if p.style.grep && if p.style.fold { upper(low) > upper(high) } else { low > high } { fail BadPattern { why: "Invalid range end" } }
+        if p.style.fold && high >= 'a' {
+            // The C library compares everything in upper case.
+            p.twisted = p.twisted || upper(low) == low || upper(high) == high
+            if p.style.strict {
+                for c in upper(low).to_u64()..upper(high).to_u64() + 1 { if upper(c.to_u8()).to_u64() == c { s.add(c.to_u8()) } }
+                continue
+            }
+        }
         for c in low.to_u64()..high.to_u64() + 1 { s.add(c.to_u8()) }
     }
+    if p.style.grep && p.at >= from + 3 && t[from] == ':' && t[p.at - 1] == ':' && p.late.is_empty() { p.late = "character class syntax is [[:space:]], not [:space:]" }
     p.at += 1
+    if p.style.fold {
+        for k in 0..26u8 { if s.has('a' + k) || s.has('A' + k) {
+            s.add('a' + k)
+            s.add('A' + k)
+        } }
+    }
     if inverse { s.turn() }
     p.set(s)
 }
 
 /// One byte of a bracket, written plainly or as `[.x.]` or `[=x=]`.
-priv fn Parser.element(mut p: Parser, t: [u8]) -> u8 fails { BadPattern } {
+priv fn Patterns.element(mut p: Patterns, t: [u8]) -> u8 fails { BadPattern } {
     if p.at + 1 < t.len() && t[p.at] == '[' && (t[p.at + 1] == '.' || t[p.at + 1] == '=') {
         let kind = t[p.at + 1]
         let from = p.at + 2
@@ -297,23 +582,79 @@ priv fn add_class(mut s: Bits, name: [u8]) fails { BadPattern } {
     }
 }
 
-/// A place for a pattern that isn't there.
-pub fn Regex.none() -> Regex { Regex { ops: Few.new(.Match), sets: Few.new(Bits { w: [0; 4] }), class: [0; 256], classes: 0, groups: 0, back: false, marks: 0 } }
+/// Whether `c` is in the class `name`, such as `digit`. False if there is no such class.
+pub fn in_class(name: [u8], c: u8) -> bool {
+    let s = Bits { w: [0; 4] }
+    let known = try add_class(mut s, name)
+    known.is_ok() && s.has(c)
+}
 
-/// Compiles a basic regular expression.
+/// A place for a pattern that isn't there.
+pub fn Regex.none() -> Regex {
+    Regex {
+        ops: Few.new(.Match), sets: Few.new(Bits { w: [0; 4] }), class: [0; 256], classes: 0, groups: 0, back: false, marks: 0,
+        fold: false, bodies: Few.new(0u64), copying: false, looks: false, words: false, needle: Needle.new(), exact: false, sieve: Sieve.new(),
+    }
+}
+
+pub fn Regex.refers_back(r: Regex) -> bool { r.back }
+
+/// Compiles a basic regular expression the way the C library does.
 pub fn Regex.basic(pattern: [u8]) -> Regex fails { BadPattern } {
-    let p = Parser { nodes: Few.new(.Empty), sets: Few.new(Bits { w: [0; 4] }) }
-    let root = p.alternatives(pattern)?
+    let p = Patterns.new(Style {})
+    p.add(pattern)?
+    p.finish(.Anything)?
+}
+
+/// Compiles everything that was added. With `Words`, no word may go on at either end of a match; with
+/// `Lines`, a match has to be a whole line.
+pub fn Patterns.finish(mut p: Patterns, around: Around) -> Regex fails { BadPattern } {
+    // Without any pattern, nothing matches.
+    let root = if p.roots.len() == 0 { p.set(Bits { w: [0; 4] }) } else { p.any(0, p.roots.len()) }
     let r = Regex.none()
+    let run = Run { best: Needle.new(), now: Needle.new() }
+    run.walk(p, root)
+    run.pause()
+    r.needle = run.best
+    r.exact = run.whole && around is .Anything
+    if r.needle.holds(p.style.end) {
+        r.needle.clear()
+        r.exact = false
+    }
+    r.needle.aim()
+    let ends: Option<(Look, Look)> = match around {
+        .Anything => .None,
+        .Words => .Some((.NotAfterWord, .NotBeforeWord)),
+        .Lines => .Some((.Start, .End)),
+    }
+    if ends is .Some((before, after)) {
+        let a = p.node(.At { look: before })
+        let b = p.node(.At { look: after })
+        let c = p.node(.Cat { a, b: root })
+        root = p.node(.Cat { a: c, b })
+    }
     r.sets = p.sets.clone()
     r.groups = p.groups
     r.back = p.back
+    r.bodies = p.bodies.clone()
+    r.fold = p.style.fold
     r.emit(p.nodes, root)?
     r.ops.push(.Match)
-    // Bytes that no part of the pattern tells apart share a class. Word bytes matter to `\<` and the like.
+    for op in r.ops.all() {
+        if op is .At { look } {
+            r.looks = true
+            if look != .Start && look != .End { r.words = true }
+        }
+    }
+    if r.needle.size() < 2 && !r.exact {
+        r.sift(if r.needle.size() == 1 { r.needle.share() } else { 65536 / 6 })
+        if r.sieve.size() > 0 { r.needle.clear() }
+    }
+    // Bytes that no part of the pattern tells apart share a class. The end of a line has a column of its own.
     let shown: [u8; 256] = [0; 256]
     for c in 0..256u64 {
         let found = r.classes
+        if c.to_u8() == p.style.end { continue }
         for k in 0..r.classes {
             if found == r.classes && r.alike(c.to_u8(), shown[k]) { found = k }
         }
@@ -323,11 +664,126 @@ pub fn Regex.basic(pattern: [u8]) -> Regex fails { BadPattern } {
         }
         r.class[c] = found.to_u8()
     }
+    r.class[p.style.end.to_u64()] = r.classes.to_u8()
     r
 }
 
+/// Finds out which bytes a match can start with, for its first few places. The result is used if less
+/// than `limit` of 65536 places are likely to fit.
+priv fn Regex.sift(mut r: Regex, limit: u64) {
+    if r.ops.len() > 2000 { return }
+    let share: u64 = 65536
+    let seen: Few<u64> = Few.new(0u64)
+    for _ in 0..r.ops.len() { seen.push(0) }
+    let todo: Few<u64> = Few.new(0u64)
+    let next: Few<u64> = Few.new(0u64)
+    next.push(0)
+    let round: u64 = 1
+    let s = Sieve.new()
+    while !s.full() {
+        let set = Bits { w: [0; 4] }
+        todo.cut(0)
+        for at in next.all() { todo.push(at) }
+        next.cut(0)
+        let ends = false
+        while todo.len() > 0 && !ends {
+            let at = todo.pop()
+            if seen.at(at) == round { continue }
+            seen.put(at, round)
+            match r.ops.at(at) {
+                .Match => { ends = true }
+                .Set { set: k } => {
+                    for w in 0..4 { set.w[w] |= r.sets.at(k).w[w] }
+                    next.push(at + 1)
+                }
+                .Split { a, b } => {
+                    todo.push(b)
+                    todo.push(a)
+                }
+                .Jump { to } => todo.push(to),
+                .Back { loose, .. } => { if loose { ends = true } else { todo.push(at + 1) } }
+                _ => todo.push(at + 1),
+            }
+        }
+        if ends { break }
+        s.push(set.w, mut share)
+        round += 1
+    }
+    if share < limit { r.sieve = s }
+}
+
+/// Any of the patterns from `from` to `to`, halved again and again so that no part is nested deeply.
+priv fn Patterns.any(mut p: Patterns, from: u64, to: u64) -> u64 {
+    if to - from == 1 { return p.roots.at(from) }
+    let middle = (from + to) / 2
+    let a = p.any(from, middle)
+    let b = p.any(middle, to)
+    p.node(.Alt { a, b })
+}
+
+/// Collects the longest text that every match holds.
+struct Run { best: Needle, now: Needle, whole: bool = true }
+
+priv fn Run.pause(mut u: Run) {
+    if u.now.size() > u.best.size() { u.best = u.now.clone() }
+    u.now.clear()
+}
+
+priv fn Run.walk(mut u: Run, p: Patterns, at: u64) {
+    match p.nodes.at(at) {
+        .Empty => (),
+        .At { .. } => { u.whole = false }
+        .Cat { a, b } => {
+            u.walk(p, a)
+            u.walk(p, b)
+        }
+        .Group { a, .. } => u.walk(p, a),
+        .Set { set } => {
+            if p.sets.at(set).single() is .Some((c, mask)) {
+                if !u.now.push(c, mask) { u.whole = false }
+            } else {
+                u.whole = false
+                u.pause()
+            }
+        }
+        .Back { n } => {
+            u.whole = false
+            // If the group can only match one text, this is that text again.
+            if is_text(p, p.bodies.at(n - 1)) { u.walk(p, p.bodies.at(n - 1)) } else { u.pause() }
+        }
+        .Alt { .. } | .Repeat { .. } => {
+            u.whole = false
+            u.pause()
+        }
+    }
+}
+
+fn is_text(p: Patterns, at: u64) -> bool {
+    match p.nodes.at(at) {
+        .Cat { a, b } => is_text(p, a) && is_text(p, b),
+        .Group { a, .. } => is_text(p, a),
+        .Set { set } => p.sets.at(set).single().is_some(),
+        _ => false,
+    }
+}
+
+/// The byte this set stands for, and the bit that may differ between its two cases.
+priv fn Bits.single(s: Bits) -> Option<(u8, u8)> {
+    let many: u64 = 0
+    let first: u64 = 256
+    let last: u64 = 0
+    for k in 0..4 { many += std.u64.popcount(s.w[k]) }
+    if many == 0 || many > 2 { return .None }
+    for c in 0..256u64 { if s.has(c.to_u8()) {
+        if first == 256 { first = c }
+        last = c
+    } }
+    if many == 1 { return .Some((first.to_u8(), 0)) }
+    if last == first + 32 && other_case(last.to_u8()) == first.to_u8() { .Some((last.to_u8(), 32)) } else { .None }
+}
+
 priv fn Regex.alike(r: Regex, a: u8, b: u8) -> bool {
-    if is_word(a) != is_word(b) { return false }
+    if r.words && is_word(a) != is_word(b) { return false }
     for s in r.sets.all() { if s.has(a) != s.has(b) { return false } }
     true
 }
@@ -337,13 +793,33 @@ priv fn Regex.emit(mut r: Regex, nodes: Few<Node>, at: u64) fails { BadPattern }
     match nodes.at(at) {
         .Empty => (),
         .Set { set } => r.ops.push(.Set { set }),
-        .Back { n } => r.ops.push(.Back { n }),
-        .At { look } => r.ops.push(.At { look }),
+        .Back { n } => {
+            let here = r.ops.len()
+            let body = r.bodies.at(n - 1)
+            let loose = cost(nodes, body) > 64
+            r.ops.push(.Match)
+            if !loose {
+                r.copying = true
+                r.emit(nodes, body)?
+                r.copying = false
+            }
+            r.ops.put(here, .Back { n, out: r.ops.len(), loose })
+        }
+        .At { look } => { if !r.copying { r.ops.push(.At { look }) } }
         .Cat { a, b } => {
-            r.emit(nodes, a)?
-            r.emit(nodes, b)?
+            // Long texts lean to the left, one byte deeper each time, so this goes down without calling itself.
+            let rest: Few<u64> = Few.new(0u64)
+            rest.push(b)
+            let left = a
+            while nodes.at(left) is .Cat { a: deeper, b: after } {
+                rest.push(after)
+                left = deeper
+            }
+            r.emit(nodes, left)?
+            while rest.len() > 0 { r.emit(nodes, rest.pop())? }
         }
         .Group { a, n } => {
+            if r.copying { return r.emit(nodes, a)? }
             r.ops.push(.Open { n })
             r.emit(nodes, a)?
             r.ops.push(.Close { n })
@@ -361,7 +837,9 @@ priv fn Regex.emit(mut r: Regex, nodes: Few<Node>, at: u64) fails { BadPattern }
         .Repeat { a, min, max } => {
             // A round that matches nothing ends the loop. If more rounds are required, it is refused, unless
             // the loop holds no group, so that nobody can tell.
-            let guard = r.back && holds_group(nodes, a)
+            // A round that always matches something needs no care.
+            let careful = r.back && !r.copying && may_be_empty(nodes, r.bodies, a)
+            let guard = careful && holds_group(nodes, a)
             // The splits and the last rounds that go on at the end, which isn't known yet. The splits form a chain.
             let split = NOWHERE
             let first = NOWHERE
@@ -376,8 +854,8 @@ priv fn Regex.emit(mut r: Regex, nodes: Few<Node>, at: u64) fails { BadPattern }
                 }
                 split = r.option(split)
                 // Even without a group, a loop must not go round without moving.
-                r.round(nodes, a, r.back)?
-                if r.back { last = r.ops.len() - 1 }
+                r.round(nodes, a, careful)?
+                if careful { last = r.ops.len() - 1 }
                 r.ops.push(.Jump { to: split })
             } else {
                 for k in min..max {
@@ -407,6 +885,30 @@ priv fn Regex.option(mut r: Regex, before: u64) -> u64 {
     r.ops.len() - 1
 }
 
+/// About how many steps a copy of this takes, or a lot if it can't be copied.
+priv fn cost(nodes: Few<Node>, at: u64) -> u64 {
+    match nodes.at(at) {
+        .Empty | .At { .. } => 0,
+        .Set { .. } => 1,
+        .Group { a, .. } => cost(nodes, a),
+        .Cat { a, b } | .Alt { a, b } => 1 + cost(nodes, a) + cost(nodes, b),
+        .Repeat { a, min, max } => (1 + cost(nodes, a)) * (1 + std.num.max(min, if max == FOREVER { 0 } else { max })),
+        .Back { .. } => 100000,
+    }
+}
+
+priv fn may_be_empty(nodes: Few<Node>, bodies: Few<u64>, at: u64) -> bool {
+    match nodes.at(at) {
+        .Empty | .At { .. } => true,
+        .Set { .. } => false,
+        .Group { a, .. } => may_be_empty(nodes, bodies, a),
+        .Cat { a, b } => may_be_empty(nodes, bodies, b) && may_be_empty(nodes, bodies, a),
+        .Alt { a, b } => may_be_empty(nodes, bodies, a) || may_be_empty(nodes, bodies, b),
+        .Repeat { a, min, .. } => min == 0 || may_be_empty(nodes, bodies, a),
+        .Back { n } => may_be_empty(nodes, bodies, bodies.at(n - 1)),
+    }
+}
+
 priv fn holds_group(nodes: Few<Node>, at: u64) -> bool {
     match nodes.at(at) {
         .Group { .. } => true,
@@ -431,6 +933,8 @@ const YES: u32 = 1
 const NO: u32 = 2
 /// Where the row of the first state begins. Smaller numbers are answers.
 const FIRST: u32 = 4
+/// Added by a matcher that starts at a fixed place where a match can end before the byte.
+const ENDS: u32 = 0x80000000
 const MOST_STATES: u64 = 1000
 
 /// Working memory for one `Regex`. Each thread needs its own.
@@ -445,6 +949,10 @@ pub struct Matcher {
     /// The steps each state waits at, one state after the other, and where each state's steps begin.
     steps: Few<u32>
     starts: Few<u64>
+    /// Tells most states apart without comparing their steps.
+    marks: Few<u32>
+    /// Whether matches start only where the search does. Then it looks for the longest one.
+    fixed: bool
     /// Whether the byte before was a word byte, or there was none (2).
     before: Few<u8>
     /// The round in which each step was last reached.
@@ -452,10 +960,15 @@ pub struct Matcher {
     round: u32
     stack: Few<u32>
     held: Few<u32>
+    /// How far the sieve got in all, and what its stops for nothing cost.
+    skipped: u64
+    wasted: u64
 }
 
-pub fn Matcher.new() -> Matcher {
-    Matcher { next: [0; 512], more: [], width: 0, size: 0, steps: Few.new(0u32), starts: Few.new(0u64), before: Few.new(0u8), seen: Few.new(0u32), round: 0, stack: Few.new(0u32), held: Few.new(0u32) }
+pub fn Matcher.new() -> Matcher { Matcher.of(false) }
+
+priv fn Matcher.of(fixed: bool) -> Matcher {
+    Matcher { marks: Few.new(0u32), fixed, next: [0; 512], more: [], width: 0, size: 0, steps: Few.new(0u32), starts: Few.new(0u64), before: Few.new(0u8), seen: Few.new(0u32), round: 0, stack: Few.new(0u32), held: Few.new(0u32), skipped: 4096, wasted: 0 }
 }
 
 priv fn Matcher.reset(mut m: Matcher, r: Regex) {
@@ -464,6 +977,7 @@ priv fn Matcher.reset(mut m: Matcher, r: Regex) {
     m.more.clear()
     m.steps.cut(0)
     m.starts.cut(0)
+    m.marks.cut(0)
     m.before.cut(0)
     m.seen.cut(0)
     for _ in 0..r.ops.len() { m.seen.push(0) }
@@ -472,22 +986,33 @@ priv fn Matcher.reset(mut m: Matcher, r: Regex) {
 
 priv fn Matcher.start(mut m: Matcher, r: Regex) {
     m.reset(r)
+    let _ = m.begin(r, 2)
+}
+
+/// The state at the start of a search, after `before`.
+priv fn Matcher.begin(mut m: Matcher, r: Regex, before: u8) -> u32 {
     m.held.cut(0)
     m.held.push(0)
-    let _ = m.state(2)
+    m.state(r.matters(before))
 }
+
+/// What `before` comes down to for this pattern.
+priv fn Regex.matters(r: Regex, before: u8) -> u8 { if !r.looks { 0 } else if r.words || before == 2 { before } else { 0 } }
 
 priv fn Matcher.end_of(m: Matcher, s: u64) -> u64 { if s + 1 < m.starts.len() { m.starts.at(s + 1) } else { m.steps.len() } }
 
 /// The row of the state that waits at the steps in `held`, which is made if it is new.
 priv fn Matcher.state(mut m: Matcher, before: u8) -> u32 {
+    let mark = before.to_u32()
+    for x in m.held.all() { mark = (mark ^ x).wrapping_mul(0x9E3779B1) }
     for s in 0..m.before.len() {
-        if m.before.at(s) == before && m.steps.all()[m.starts.at(s)..m.end_of(s)] == m.held.all() { return FIRST + (s * m.width).to_u32() }
+        if m.marks.at(s) == mark && m.before.at(s) == before && m.steps.all()[m.starts.at(s)..m.end_of(s)] == m.held.all() { return FIRST + (s * m.width).to_u32() }
     }
     let row = m.size
     m.starts.push(m.steps.len())
     for x in m.held.all() { m.steps.push(x) }
     m.before.push(before)
+    m.marks.push(mark)
     m.size += m.width
     if m.size > m.next.len() {
         if m.more.is_empty() { for x in m.next[..row] { m.more.push(x) } }
@@ -533,6 +1058,8 @@ priv fn holds(look: Look, before: u8, after: u8) -> bool {
         .WordEnd => before == 1 && after != 1,
         .Edge => (before == 1) != (after == 1),
         .NoEdge => (before == 1) == (after == 1),
+        .NotAfterWord => before != 1,
+        .NotBeforeWord => after != 1,
     }
 }
 
@@ -555,7 +1082,7 @@ priv fn Matcher.build(mut m: Matcher, r: Regex, row: u32, c: Option<u8>) -> u32 
         match r.ops.at(i) {
             .Match => {
                 found = true
-                break
+                if !m.fixed { break }
             }
             .Set { set } => { if c is .Some(b) { if r.sets.at(set).has(b) { m.held.push(at + 1) } } }
             .Split { a, b } => {
@@ -565,57 +1092,140 @@ priv fn Matcher.build(mut m: Matcher, r: Regex, row: u32, c: Option<u8>) -> u32 
             .Jump { to } => m.stack.push(to.to_u32()),
             .At { look } => { if holds(look, before, after) { m.stack.push(at + 1) } }
             .Open { .. } | .Close { .. } | .Mark { .. } | .Moved { .. } => m.stack.push(at + 1),
-            // What the group matched isn't known here, so anything goes. `matches_back` decides.
-            .Back { .. } => {
-                if c.is_some() { m.held.push(at) }
+            // What the group matched isn't known here. `find_back` decides.
+            .Back { loose, .. } => {
+                if loose && c.is_some() { m.held.push(at) }
                 m.stack.push(at + 1)
             }
         }
     }
-    let answer = if found {
+    let ends = if found && m.fixed { ENDS } else { 0 }
+    let answer = if found && !m.fixed {
         YES
     } else if c.is_none() {
-        NO
+        // The next line starts in the first state.
+        if m.fixed { NO | ends } else { FIRST }
+    } else if m.fixed && m.held.len() == 0 {
+        NO | ends
     } else {
         // A match may also start at the next byte.
-        m.held.push(0)
+        if !m.fixed { m.held.push(0) }
         tidy(mut m.held)
         if m.before.len() >= MOST_STATES {
             // Too many states: start over with just this one. The old one's row is gone.
-            m.reset(r)
-            // Texts start in the first state, so it has to be there.
             let kept = m.held.clone()
-            m.held.cut(0)
-            m.held.push(0)
-            let _ = m.state(2)
+            m.reset(r)
+            // Lines start in the first state, so it has to be there.
+            let _ = m.begin(r, 2)
             m.held = kept
-            return m.state(after)
+            return m.state(r.matters(after)) | ends
         }
-        m.state(after)
+        m.state(r.matters(after)) | ends
     }
     let at = row.to_u64() + if c is .Some(b) { r.class[b.to_u64()].to_u64() } else { r.classes }
     if m.more.is_empty() { m.next[at] = answer } else { m.more[at] = answer }
     answer
 }
 
-/// Whether `r` matches anywhere in `text`.
-pub fn Matcher.matches(mut m: Matcher, r: Regex, text: [u8]) -> bool {
+/// Whether `r` matches anywhere in `text`, which is one line without its end.
+pub fn Matcher.matches(mut m: Matcher, r: Regex, text: [u8]) -> bool { m.reaches(r, text, 0).is_some() && (!r.back || find_back(r, text, 0, false).is_some()) }
+
+/// The first place from `from` on where a match in the line `text` ends. With back references, there may still be none.
+priv fn Matcher.reaches(mut m: Matcher, r: Regex, text: [u8], from: u64) -> Option<u64> {
     if m.width == 0 { m.start(r) }
-    let row = FIRST
-    let at: u64 = 0
+    let row = if from == 0 { FIRST } else { m.begin(r, if is_word(text[from - 1]) { 1 } else { 0 }) }
+    let at = from
     // Goes through known rows until one is missing, fills that in, and goes on.
     loop {
         let go = run(if m.more.is_empty() { m.next[..] } else { m.more.view_of() }, r.class, r.classes, text, mut row, mut at)
+        if go == UNKNOWN { go = m.build(r, row, if at < text.len() { .Some(text[at]) } else { .None }) }
+        if go == YES { return .Some(at) }
+        if at >= text.len() { return .None }
+        row = go
+        at += 1
+    }
+}
+
+/// A place in the first line from `at` on that matches. `text` holds whole lines.
+pub fn Matcher.first(mut m: Matcher, r: Regex, text: [u8], from: u64) -> Option<u64> {
+    if m.width == 0 { m.start(r) }
+    let at = from
+    let row = FIRST
+    loop {
+        let go = run(if m.more.is_empty() { m.next[..] } else { m.more.view_of() }, r.class, r.classes, text, mut row, mut at)
+        if at >= text.len() { return .None }
         if go == UNKNOWN {
-            go = m.build(r, row, if at < text.len() { .Some(text[at]) } else { .None })
-            if go >= FIRST {
-                row = go
-                at += 1
-                continue
-            }
+            let ended = r.class[text[at].to_u64()].to_u64() == r.classes
+            go = m.build(r, row, if ended { .None } else { .Some(text[at]) })
         }
-        // With back references, the state machine only rules texts out.
-        return go == YES && (!r.back || matches_back(r, text))
+        if go == YES { return .Some(at) }
+        row = go
+        at += 1
+    }
+}
+
+/// The first line of `text` from `from` on that matches, with its end. `text` holds whole lines.
+pub fn Matcher.line(mut m: Matcher, r: Regex, text: [u8], from: u64, end: u8) -> Option<Span> {
+    let at = from
+    while r.sieve.size() > 0 && m.wasted <= m.skipped {
+        if r.sieve.find(text, at) is .Some(p) {
+            let start = if std.bytes.rfind_byte(text[at..p], end) is .Some(before) { at + before + 1 } else { at }
+            let stop = std.bytes.find_byte(text, p, text.len(), end)
+            let line = text[start..stop]
+            if m.reaches(r, line, p - start).is_some() && (!r.back || find_back(r, line, p - start, false).is_some()) {
+                return .Some(Span { from: start, to: stop + 1 })
+            }
+            // If it stops for nothing too often, it isn't used any more.
+            m.skipped += p - at
+            m.wasted += 64
+            at = stop + 1
+        } else {
+            return .None
+        }
+    }
+    while at < text.len() {
+        let place = if r.needle.size() > 0 { r.needle.find(text, at) } else { m.first(r, text, at) }
+        if place is .Some(p) {
+            let start = if std.bytes.rfind_byte(text[at..p], end) is .Some(before) { at + before + 1 } else { at }
+            let stop = std.bytes.find_byte(text, p, text.len(), end)
+            if r.exact || (if r.needle.size() > 0 { m.matches(r, text[start..stop]) } else { !r.back || find_back(r, text[start..stop], 0, false).is_some() }) {
+                return .Some(Span { from: start, to: stop + 1 })
+            }
+            at = stop + 1
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Finds the leftmost match in the line `text` from `from` on, and the longest one there. `m` and `f`
+/// are the working memory; `f` comes from `Matcher.fixed`.
+pub fn Matcher.find(mut m: Matcher, mut f: Matcher, r: Regex, text: [u8], from: u64) -> Option<Span> {
+    if m.reaches(r, text, from) is .Some(first) {
+        if r.back { return find_back(r, text, from, true) }
+        for at in from..first + 1 { if f.longest(r, text, at) is .Some(to) { return .Some(Span { from: at, to }) } }
+    }
+    .None
+}
+
+pub fn Matcher.fixed() -> Matcher { Matcher.of(true) }
+
+/// Where the longest match that starts at `from` ends.
+priv fn Matcher.longest(mut m: Matcher, r: Regex, text: [u8], from: u64) -> Option<u64> {
+    if m.width == 0 { m.start(r) }
+    let row = if from == 0 { FIRST } else { m.begin(r, if is_word(text[from - 1]) { 1 } else { 0 }) }
+    let at = from
+    let to: Option<u64> = .None
+    loop {
+        let class = if at < text.len() { r.class[text[at].to_u64()].to_u64() } else { r.classes }
+        let place = row.to_u64() + class
+        let go = if m.more.is_empty() { m.next[place] } else { m.more[place] }
+        if go == UNKNOWN { go = m.build(r, row, if at < text.len() { .Some(text[at]) } else { .None }) }
+        if go & ENDS != 0 { to = .Some(at) }
+        row = go & (ENDS - 1)
+        if row < FIRST || at == text.len() { return to }
+        at += 1
     }
 }
 
@@ -639,31 +1249,44 @@ priv fn run(next: [u32], class: [u8; 256], classes: u64, text: [u8], mut row: u3
     next[here.to_u64() + classes]
 }
 
-/// A choice to come back to: a step, a place in the text, and the registers to restore.
+/// A choice to come back to: a step, a place in the text, and how many changes to registers to keep.
 @derive(Copy)
 struct Choice { step: u64, at: u64, kept: u64 }
 
+/// A register and what it held before.
+@derive(Copy)
+struct Old { k: u64, x: u64 }
+
 const UNSET: u64 = 0xFFFFFFFFFFFFFFFF
 
-/// Tries every way to match, because back references depend on how the groups matched.
-priv fn matches_back(r: Regex, text: [u8]) -> bool {
+/// Tries every way to match, because back references depend on how the groups matched. Finds the first
+/// place from `begin` on where a match starts, and with `longest` the longest one there.
+priv fn find_back(r: Regex, text: [u8], begin: u64, longest: bool) -> Option<Span> {
     let size = 2 * (r.groups + 1) + r.marks
     // Coming back to a split at the same place with the same groups can't end differently.
     let been: Set<Vec<u64>> = Set.new()
     let splits: u64 = 0
     let regs: Few<u64> = Few.new(UNSET)
     for _ in 0..size { regs.push(UNSET) }
-    let saved: Few<u64> = Few.new(0u64)
+    let saved: Few<Old> = Few.new(Old { k: 0, x: 0 })
     let choices: Few<Choice> = Few.new(Choice { step: 0, at: 0, kept: 0 })
-    for start in 0..text.len() + 1 {
+    let anchored = r.ops.at(0) is .At { look: .Start }
+    for start in begin..text.len() + 1 {
+        if anchored && start > 0 { break }
         for k in 0..size { regs.put(k, UNSET) }
         saved.cut(0)
         let step: u64 = 0
         let at = start
+        let best: Option<u64> = .None
+        if longest { been.clear() }
         loop {
             let alive = true
             match r.ops.at(step) {
-                .Match => return true,
+                .Match => {
+                    if !longest { return .Some(Span { from: start, to: at }) }
+                    if best.is_none() || at > (best ?? 0) { best = .Some(at) }
+                    alive = false
+                }
                 .Set { set } => {
                     if at < text.len() && r.sets.at(set).has(text[at]) {
                         at += 1
@@ -683,32 +1306,31 @@ priv fn matches_back(r: Regex, text: [u8]) -> bool {
                     }
                     if alive {
                         choices.push(Choice { step: b, at, kept: saved.len() })
-                        for x in regs.all() { saved.push(x) }
                         step = a
                     }
                 }
                 .Jump { to } => { step = to }
                 .Open { n } => {
-                    regs.put(2 * n, at)
+                    set(mut regs, mut saved, 2 * n, at)
                     step += 1
                 }
                 .Close { n } => {
-                    regs.put(2 * n + 1, at)
+                    set(mut regs, mut saved, 2 * n + 1, at)
                     step += 1
                 }
                 .Mark { r: k } => {
-                    regs.put(2 * (r.groups + 1) + k, at)
+                    set(mut regs, mut saved, 2 * (r.groups + 1) + k, at)
                     step += 1
                 }
                 .Moved { r: k, out } => {
                     if regs.at(2 * (r.groups + 1) + k) != at { step += 1 } else if out is .Some(to) { step = to } else { alive = false }
                 }
-                .Back { n } => {
+                .Back { n, out, .. } => {
                     let from = regs.at(2 * n)
                     let to = regs.at(2 * n + 1)
-                    if from != UNSET && to != UNSET && to >= from && at + (to - from) <= text.len() && text[at..at + (to - from)] == text[from..to] {
+                    if from != UNSET && to != UNSET && to >= from && at + (to - from) <= text.len() && same(text[at..at + (to - from)], text[from..to], r.fold) {
                         at += to - from
-                        step += 1
+                        step = out
                     } else {
                         alive = false
                     }
@@ -724,12 +1346,27 @@ priv fn matches_back(r: Regex, text: [u8]) -> bool {
                 let c = choices.pop()
                 step = c.step
                 at = c.at
-                for k in 0..size { regs.put(k, saved.at(c.kept + k)) }
-                saved.cut(c.kept)
+                while saved.len() > c.kept {
+                    let old = saved.pop()
+                    regs.put(old.k, old.x)
+                }
             }
         }
+        if best is .Some(to) { return .Some(Span { from: start, to }) }
     }
-    false
+    .None
+}
+
+@inline
+fn set(mut regs: Few<u64>, mut saved: Few<Old>, k: u64, x: u64) {
+    saved.push(Old { k, x: regs.at(k) })
+    regs.put(k, x)
+}
+
+priv fn same(a: [u8], b: [u8], fold: bool) -> bool {
+    if !fold { return a == b }
+    for k in 0..a.len() { if upper(a[k]) != upper(b[k]) { return false } }
+    true
 }
 
 priv fn says(pattern: str, text: str) -> str {
@@ -749,4 +1386,25 @@ test "basic regular expressions" {
         ("[]a]", "]", "yes"), ("[^]a]", "]a", "no"), ("[[:digit:]x-z]", "y", "yes"), ("\\<b", "ab", "no"), ("a\\>", "a b", "yes"),
         ("a\\{1", "", "Unmatched \\{"), ("[a", "", OPEN_BRACKET), ("\\(a", "", "Unmatched ( or \\("), ("\\1", "", "Invalid back reference"), ("\\(a\\)\\|\\1", "", "Invalid back reference"), ("\\(a\\|\\(b\\)\\)\\2", "bb", "yes"), ("", "", "yes"), ("a\\>*", "a", "no"), ("a\\>**", "a", "yes"),
     ] { assert says(pattern, text) == want }
+}
+
+priv fn finds(pattern: str, text: str) -> str {
+    let p = Patterns.new(Style { extended: true, grep: true, fold: true })
+    try {
+        for part in pattern.split("\n") { p.add(std.bytes.of_str(part))? }
+        let r = p.finish(.Anything)?
+        let m = Matcher.new()
+        let f = Matcher.fixed()
+        if m.find(mut f, r, std.bytes.of_str(text), 0) is .Some(s) { "${s.from}-${s.to}" } else { "no" }
+    } catch {
+        BadPattern { why } => why,
+    }
+}
+
+test "extended regular expressions and where they match" {
+    for (pattern, text, want) in [
+        ("b+", "abbc", "1-3"), ("a|ab|abc", "xabcd", "1-4"), ("(a|ab)(c|bcd)?", "xabcd", "1-5"), ("(b)\\1", "abBb", "1-3"), ("x*", "ax", "0-0"),
+        ("a{1", "a{1", "0-3"), ("a{2,}", "aAa", "0-3"), ("*b", "b", "0-1"), ("c$|^b", "abc", "2-3"), ("\\<b", "ab b", "3-4"), ("[^a]", "Aab", "2-3"),
+        ("a)", "a)", "0-2"), ("(*)", "", "Unmatched ( or \\("), ("(a", "", "Unmatched ( or \\("), ("a{2,1}", "", "Invalid content of \\{\\}"), ("foo\nbar", "a bar", "2-5"),
+    ] { assert finds(pattern, text) == want }
 }

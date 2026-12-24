@@ -1,0 +1,319 @@
+/// Files and folders: which ones are searched, and what is said about each.
+namespace grep
+
+@derive(Eq, Copy)
+enum Folders { Read, Recurse, Skip }
+
+/// `include` tells the two kinds of rule apart, `folders` is for `--exclude-dir`. `text` is the pattern.
+@derive(Copy)
+struct Rule { include: bool, folders: bool, text: kit.Span }
+
+/// Everything about choosing files, and what happened so far.
+struct World {
+    folders: Folders = .Read
+    /// Whether links to folders inside a searched folder are followed.
+    follow: bool = false
+    skip_devices: bool = false
+    read_devices: bool = false
+    rules: kit.Few<Rule>
+    /// The texts of rules.
+    globs: std.bytes.Bytes
+    output: std.sys.CStat
+    /// Whether lines carry file names, unless the options say so.
+    many: bool = false
+    any: bool = false
+    hit: bool = false
+    failed: bool = false
+    /// Output was lost before a message, which hides why.
+    lost_early: bool = false
+    /// The folders that the walk is in, to notice links that lead back to them.
+    open: Vec<(i64, i64)>
+}
+
+/// Whether `glob` matches all of `name`.
+fn fits(glob: [u8], name: [u8]) -> bool {
+    let g: u64 = 0
+    let n: u64 = 0
+    // Where to go on after the last star, if what follows it fails.
+    let star: Option<(u64, u64)> = .None
+    loop {
+        let good = false
+        if g < glob.len() && glob[g] == '*' {
+            star = .Some((g + 1, n))
+            g += 1
+            continue
+        }
+        if g == glob.len() && n == name.len() { return true }
+        if g < glob.len() && n < name.len() {
+            let next = g + 1
+            good = match glob[g] {
+                '?' => true,
+                '[' => fits_class(glob, mut next, name[n]),
+                '\\' => {
+                    if next < glob.len() { next += 1 }
+                    glob[next - 1] == name[n]
+                }
+                _ => glob[g] == name[n],
+            }
+            if good {
+                g = next
+                n += 1
+            }
+        }
+        if !good {
+            if star is .Some((after, from)) {
+                if from >= name.len() { return false }
+                star = .Some((after, from + 1))
+                g = after
+                n = from + 1
+            } else {
+                return false
+            }
+        }
+    }
+}
+
+/// Matches one byte with the bracket that starts just before `at`, and moves past it. A bracket that
+/// isn't closed stands for itself.
+fn fits_class(glob: [u8], mut at: u64, c: u8) -> bool {
+    let k = at
+    let inverse = k < glob.len() && (glob[k] == '!' || glob[k] == '^')
+    if inverse { k += 1 }
+    let first = k
+    let found = false
+    while k < glob.len() && (glob[k] != ']' || k == first) {
+        if glob[k] == '[' && k + 1 < glob.len() && glob[k + 1] == ':' {
+            let stop = k + 2
+            while stop + 1 < glob.len() && !(glob[stop] == ':' && glob[stop + 1] == ']') { stop += 1 }
+            if stop + 1 < glob.len() {
+                if kit.in_class(glob[k + 2..stop], c) { found = true }
+                k = stop + 2
+                continue
+            }
+        }
+        if glob[k] == '\\' && k + 1 < glob.len() { k += 1 }
+        let low = glob[k]
+        let high = low
+        if k + 2 < glob.len() && glob[k + 1] == '-' && glob[k + 2] != ']' {
+            k += 2
+            if glob[k] == '\\' && k + 1 < glob.len() { k += 1 }
+            high = glob[k]
+        }
+        if c >= low && c <= high { found = true }
+        k += 1
+    }
+    if k >= glob.len() { return c == '[' }
+    at = k + 1
+    found != inverse
+}
+
+/// Whether the rules leave out `name`. For names from the command line, the end of a path is enough.
+fn World.leaves_out(w: World, name: [u8], folder: bool, given: bool) -> bool {
+    let verdict: Option<bool> = .None
+    let first = true
+    let fallback = false
+    for rule in w.rules.all() {
+        if rule.folders != folder { continue }
+        // If the first rule includes some files, all others are left out.
+        if first && rule.include { fallback = true }
+        first = false
+        let glob = rule.text.of(w.globs)
+        let match_ = fits(glob, name)
+        let at: u64 = 0
+        while given && !match_ && at < name.len() {
+            at = std.bytes.find_byte(name, at, name.len(), '/') + 1
+            if at < name.len() && name[at] != '/' { match_ = fits(glob, name[at..]) }
+        }
+        if match_ { verdict = .Some(!rule.include) }
+    }
+    verdict ?? fallback
+}
+
+/// Says something about `name`, after everything that was printed before.
+fn World.say(mut w: World, name: [u8], what: str, mut out: Sheet) needs { kit.Io } {
+    out.flush()
+    if out.lost != 0 { w.lost_early = true }
+    let m = std.bytes.Bytes.new()
+    m.push_bytes(name)
+    m.push_str(": ")
+    m.push_str(what)
+    kit.complain(m)
+}
+
+fn World.fail(mut w: World, plan: Plan, name: [u8], code: i32, mut out: Sheet) needs { kit.Io } {
+    w.failed = true
+    if !plan.silent { w.say(name, kit.reason(code), mut out) }
+}
+
+/// Searches something named on the command line. `implied` says that it wasn't really.
+fn World.visit(mut w: World, plan: Plan, r: kit.Regex, mut t: Tools, name: [u8], implied: bool, mut out: Sheet) needs { kit.Io, std.tasks.Tasks } {
+    if name == b"-"[..] && !implied { return w.search(0, plan.label.text(), plan, r, mut t, true, mut out) }
+    let st = std.sys.CStat { words: [0; 18] }
+    if w.skip_devices && kit.stat(name, mut st) && is_device(st) { return }
+    w.enter(plan, r, mut t, name, implied, true, mut out)
+}
+
+fn kind_of(st: std.sys.CStat) -> u32 { std.sys.stat_mode(st).to_u32() & 0xF000 }
+
+fn is_device(st: std.sys.CStat) -> bool {
+    let k = kind_of(st)
+    k == 0x2000 || k == 0x6000 || k == 0x1000 || k == 0xC000
+}
+
+/// Opens and searches a file or folder.
+fn World.enter(mut w: World, plan: Plan, r: kit.Regex, mut t: Tools, name: [u8], implied: bool, given: bool, mut out: Sheet) needs { kit.Io, std.tasks.Tasks } {
+    try {
+        // Inside a folder, links aren't followed unless asked, and opening a device must not wait.
+        let fd = kit.open(if implied { b"."[..] } else { name }, 0x100 | 0x80000 | (if given || w.follow { 0 } else { 0x20000 }) | (if given || w.read_devices { 0 } else { 0x800 }))?
+        let st = std.sys.CStat { words: [0; 18] }
+        let _ = std.os.Libc.fstat(fd, mut st)?
+        if kind_of(st) == 0x4000 {
+            if w.folders == .Recurse {
+                if !given || implied || !w.leaves_out(name, true, true) { w.walk(fd, st, plan, r, mut t, if implied { name[..0] } else { name }, mut out) }
+            } else if w.folders == .Read && !w.leaves_out(name, true, true) {
+                w.search(fd, name, plan, r, mut t, given, mut out)
+            }
+        } else if (given && w.leaves_out(name, false, true)) || (!given && is_device(st) && !w.read_devices) {
+        } else {
+            w.search(fd, name, plan, r, mut t, given, mut out)
+        }
+        let _ = kit.Sys.close(fd)
+    } catch {
+        std.os.Errno { code } => w.fail(plan, name, code, mut out),
+    }
+}
+
+/// Searches everything in the folder `fd`, in the order in which it is listed.
+fn World.walk(mut w: World, fd: i32, st: std.sys.CStat, plan: Plan, r: kit.Regex, mut t: Tools, name: [u8], mut out: Sheet) needs { kit.Io, std.tasks.Tasks } {
+    w.many = true
+    let me = (std.sys.stat_dev(st).to_i64(), std.sys.stat_ino(st).to_i64())
+    for other in w.open { if other == me {
+        if !plan.silent { w.say(name, "warning: recursive directory loop", mut out) }
+        return
+    } }
+    w.open.push(me)
+    // Read as a whole first, so that deep folders don't change what is listed.
+    let names = std.bytes.Bytes.new()
+    let entries: [u8; 32768] = [0; 32768]
+    loop {
+        let got: u64 = 0
+        try {
+            got = kit.Sys.getdents64(fd, mut entries)?.to_u64()
+        } catch {
+            std.os.Errno { code } => w.fail(plan, name, code, mut out),
+        }
+        if got == 0 { break }
+        let at: u64 = 0
+        while at < got {
+            let size = entries[at + 16].to_u64() + entries[at + 17].to_u64() * 256
+            let from = at + 19
+            let to = std.bytes.find_byte(entries, from, got, 0)
+            let entry = entries[from..to]
+            if entry != b"."[..] && entry != b".."[..] {
+                names.push_byte(entries[at + 18])
+                names.push_bytes(entry)
+                names.push_byte(0)
+            }
+            at += size
+        }
+    }
+    let path = std.bytes.Bytes.new()
+    path.push_bytes(name)
+    while path.len() > 1 && path.byte(path.len() - 1) == '/' { path.truncate(path.len() - 1) }
+    if !path.is_empty() && path.byte(path.len() - 1) != '/' { path.push_byte('/') }
+    let base = path.len()
+    let at: u64 = 0
+    while at < names.len() && out.lost == 0 && !(plan.quiet && w.hit) {
+        let kind = names.byte(at)
+        let to = std.bytes.find_byte(names, at + 1, names.len(), 0)
+        let entry = names.view_range(at + 1, to)
+        at = to + 1
+        path.truncate(base)
+        path.push_bytes(entry)
+        // 4 is a folder, 8 a file, 10 a link, 0 unknown, and the rest are devices.
+        if kind == 0 { kind = w.find_kind(path) }
+        if kind == 10 && !w.follow { continue }
+        if kind == 10 {
+            let target = std.sys.CStat { words: [0; 18] }
+            if kit.stat(path, mut target) { kind = (kind_of(target) >> 12).to_u8() }
+        }
+        if kind != 4 && kind != 8 && kind != 10 && !w.read_devices { continue }
+        if w.leaves_out(entry, kind == 4, false) { continue }
+        w.enter(plan, r, mut t, path, false, false, mut out)
+    }
+    let _ = w.open.pop() ?? me
+}
+
+fn World.find_kind(w: World, path: [u8]) -> u8 needs { kit.Io } {
+    let z = std.bytes.Bytes.new()
+    z.push_bytes(path)
+    z.push_byte(0)
+    let st = std.sys.CStat { words: [0; 18] }
+    if (try kit.Sys.lstat(z, mut st)).is_ok() { (kind_of(st) >> 12).to_u8() } else { 8 }
+}
+
+/// Searches the file open as `fd` and prints what is said about it as a whole.
+fn World.search(mut w: World, fd: i32, name: [u8], plan: Plan, r: kit.Regex, mut t: Tools, given: bool, mut out: Sheet) needs { kit.Io, std.tasks.Tasks } {
+    let named = match plan.names {
+        .Always => true,
+        .Never => false,
+        .Auto => w.many,
+    }
+    let h = Hunt { named, left: plan.most, any: w.any }
+    try {
+        let st = std.sys.CStat { words: [0; 18] }
+        let _ = std.os.Libc.fstat(fd, mut st)?
+        let source = Source { fd, regular: kit.is_regular(st), from: 0, size: std.sys.stat_size(st).to_u64() }
+        if source.regular {
+            let room: [u8; 20] = [0; 20]
+            h.width = std.num.min(19, 20 - digits(source.size + 1, mut room))
+            if fd == 0 { source.from = std.os.FdAtSys.lseek(fd, 0, 1)?.to_u64() }
+            if !plan.brief() && !plan.count && plan.most > 1 && kit.is_regular(w.output) && std.sys.stat_ino(st) == std.sys.stat_ino(w.output) && std.sys.stat_dev(st) == std.sys.stat_dev(w.output) {
+                w.failed = true
+                if !plan.silent { w.say(name, "input file is also the output", mut out) }
+                return
+            }
+        }
+        if kind_of(st) == 0x4000 { fail std.os.Errno { code: 21 } }
+        if named { t.name = Word.of(name) }
+        h.run(source, plan, r, mut t, mut out)?
+        // What wasn't searched is left for the next program, though not in every case.
+        let stays = plan.quiet || (plan.list != .None && plan.most == NO_LIMIT && !plan.unseen)
+        if fd == 0 && source.regular && h.done && !stays {
+            let _ = std.os.FdAtSys.lseek(fd, if h.left == 0 { (source.from + h.last).to_i64() } else { 0 }, if h.left == 0 { 0 } else { 2 })?
+        }
+    } catch {
+        // What was found before the error still counts.
+        std.os.Errno { code } => w.fail(plan, name, code, mut out),
+    }
+    w.any = h.any
+    // A limit on the number of lines makes the original say this even if it only lists files.
+    let notice = h.binary && h.hits > 0 && plan.binary == .Notice && !plan.unseen && (if plan.list == .None { !plan.count } else { plan.most != NO_LIMIT })
+    if notice && plan.grouped { w.any = true }
+    if h.binary && plan.binary == .Skip { h.hits = 0 }
+    if h.hits > 0 { w.hit = true }
+    if plan.quiet { return }
+    if notice && plan.list != .None { w.say(name, "binary file matches", mut out) }
+    if plan.count && plan.list == .None {
+        if named {
+            plan.paint.put(mut out, NAME, name)
+            if plan.nulls { out.put_byte(0) } else { plan.paint.put(mut out, MARK, b":") }
+        }
+        let room: [u8; 20] = [' '; 20]
+        let k = digits(h.hits, mut room)
+        out.put(room[k..])
+        out.put_byte('\n')
+    }
+    if plan.list != .None && (h.hits > 0) == (plan.list == .With) {
+        plan.paint.put(mut out, NAME, name)
+        out.put_byte(if plan.nulls { 0 } else { '\n' })
+    }
+    if notice && plan.list == .None { w.say(name, "binary file matches", mut out) }
+}
+
+test "file name patterns" {
+    for (glob, name, want) in [
+        ("*.c", "a.c", true), ("*.c", "a.cc", false), ("a*b*c", "axxbyybzc", true), ("[a-c]?", "bz", true), ("[!a-c]?", "bz", false), ("\\*", "*", true),
+        ("[", "[", true), ("*", "", true), ("?", "", false), ("[[:digit:]]*", "7x", true), ("a**", "a", true),
+    ] { assert fits(std.bytes.of_str(glob), std.bytes.of_str(name)) == want }
+}

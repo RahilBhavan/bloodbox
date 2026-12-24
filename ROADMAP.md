@@ -13,6 +13,7 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 | `tr` | correct, not measured yet | | one combined pass for `-cs` |
 | `cat` | correct, not measured yet | | see whether plain copying can beat the kernel's one call |
 | `sort` | correct except `--debug`, not measured yet | | `--debug`; measure `-m` on sorted files |
+| `grep` | correct except `-P`, not measured yet | | context lines on several threads; `-o` with many matches |
 
 ## What every tool can reuse
 
@@ -22,6 +23,6 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 - Writing 64 MB to a file in memory takes about 18 ms by itself, so tools that print most of their input can't reach 10x unless the original takes over 180 ms.
 - Option values and operands are quoted with `kit.quote_value`, file names with `kit.quote`. The originals use different rules for the two.
 - `kit.relay` is `kit.lanes` for output that depends on how many lines came before, such as line numbers. `kit.flow` is for work on bytes that ignores lines and never makes the text longer.
-- `kit/regex.blood` matches basic regular expressions. `kit.Few` is a list that stays off the heap while it is short.
+- `kit/regex.blood` matches basic and extended regular expressions, for whole lines or places in them. `kit.Needle` finds a text, and `kit.Sieve` finds places by which bytes the first three may be. `kit.Few` is a list that stays off the heap while it is short.
 - A mapped output file would be faster than writing, but a full disk would crash the program.
 - `bench.py` refuses to measure on a busy machine. A last argument `<{text}` in `BENCH` is standard input.

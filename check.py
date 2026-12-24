@@ -47,6 +47,9 @@ def files():
     made['steps_late.txt'] = b''.join(steps[:390_000] + [b'0000009 late ' + b'y' * 90_000 + b'\n'] + steps[390_000:] + [b'0'])
     made['steps_twice.txt'] = b''.join(steps[:300_000] + steps[299_999:300_100] + [b'\n'] + steps[300_100:])
     made['dash0.txt'] = b'-\0plain.txt\0'
+    made['late_nul.txt'] = b''.join(b'%d a line\n' % i for i in range(30_000)) + b'a\0b\n' + b'a line after\n' * 20_000
+    made['blocks.txt'] = b''.join(b'%06d %s\n' % (i, b'ab ' * (i * 13 % 40)) for i in range(60_000)) + b'x' * 300_000 + b'a\n' + b'needle\n' * 30_000 + b'end a'
+    made['words.txt'] = b''.join(b'%s\n' % random_text(rng, rng.randrange(1, 5), b'abc') for _ in range(300))
     made['log.jsonl'] = b'\n'.join([
         json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'Bash'}, {'type': 'text', 'text': 'tool_use'}]}}).encode(),
         json.dumps({'message': {'content': 'plain text'}}).encode(), b'{broken', b'[]', b'', b'{"message":null}',
@@ -56,7 +59,7 @@ def files():
 
 FILES = files()
 # Only the tools they were made for use these.
-OWN = ('log.jsonl', 'sections', 'patterns', 'numbers', 'versions', 'mixed', 'ordered', 'stamps', 'steps', 'dash0')
+OWN = ('log.jsonl', 'sections', 'patterns', 'numbers', 'versions', 'mixed', 'ordered', 'stamps', 'steps', 'dash0', 'late_nul', 'blocks', 'words')
 TEXT = [name for name in FILES if not name.startswith(OWN)]
 
 # These can destroy data or signal other processes, so they never run without the sandbox.

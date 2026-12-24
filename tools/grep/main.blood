@@ -1,0 +1,474 @@
+/// `grep [OPTION]... PATTERNS [FILE]...`: prints the lines that match a pattern.
+///
+/// Supports every option of the original except `-P`, `-V`, `--help` and `--version`: `-A -B -C -NUM -D -E
+/// -F -G -H -I -L -R -T -U -Z -a -b -c -d -e -f -h -i -l -m -n -o -q -r -s -v -w -x -y -z`, their
+/// long names, `--binary-files`, `--color`, `--exclude`, `--exclude-dir`, `--exclude-from`,
+/// `--group-separator`, `--include`, `--label`, `--line-buffered` and `--no-ignore-case`. Colours
+/// follow `GREP_COLOR` and `GREP_COLORS`. Text is read in the C locale: one byte is one character.
+namespace grep
+
+const TROUBLE: i32 = 2
+
+/// Long options without a letter.
+const BINARY_FILES: u8 = 1
+const COLOR: u8 = 2
+const EXCLUDE: u8 = 3
+const EXCLUDE_FROM: u8 = 4
+const EXCLUDE_DIR: u8 = 5
+const GROUP: u8 = 6
+const NO_GROUP: u8 = 7
+const INCLUDE: u8 = 8
+const LABEL: u8 = 9
+const BUFFERED: u8 = 10
+const KEEP_CASE: u8 = 11
+
+fn next_item(mut walk: kit.Walk, text: [u8]) -> kit.Item needs { kit.Io } {
+    walk.next(text, b"0123456789A:B:C:D:EFGHILPRTUVX:abcd:e:f:hilm:noqrsuvwxyzZ", [
+        kit.Long { name: "basic-regexp", takes: .Nothing, code: 'G' },
+        kit.Long { name: "extended-regexp", takes: .Nothing, code: 'E' },
+        kit.Long { name: "fixed-regexp", takes: .Nothing, code: 'F' },
+        kit.Long { name: "fixed-strings", takes: .Nothing, code: 'F' },
+        kit.Long { name: "perl-regexp", takes: .Nothing, code: 'P' },
+        kit.Long { name: "after-context", takes: .Value, code: 'A' },
+        kit.Long { name: "before-context", takes: .Value, code: 'B' },
+        kit.Long { name: "group-separator", takes: .Value, code: GROUP },
+        kit.Long { name: "binary-files", takes: .Value, code: BINARY_FILES },
+        kit.Long { name: "byte-offset", takes: .Nothing, code: 'b' },
+        kit.Long { name: "context", takes: .Value, code: 'C' },
+        kit.Long { name: "color", takes: .Maybe, code: COLOR },
+        kit.Long { name: "colour", takes: .Maybe, code: COLOR },
+        kit.Long { name: "count", takes: .Nothing, code: 'c' },
+        kit.Long { name: "devices", takes: .Value, code: 'D' },
+        kit.Long { name: "directories", takes: .Value, code: 'd' },
+        kit.Long { name: "exclude", takes: .Value, code: EXCLUDE },
+        kit.Long { name: "exclude-from", takes: .Value, code: EXCLUDE_FROM },
+        kit.Long { name: "exclude-dir", takes: .Value, code: EXCLUDE_DIR },
+        kit.Long { name: "file", takes: .Value, code: 'f' },
+        kit.Long { name: "files-with-matches", takes: .Nothing, code: 'l' },
+        kit.Long { name: "files-without-match", takes: .Nothing, code: 'L' },
+        kit.Long { name: "help", takes: .Nothing, code: 'H' },
+        kit.Long { name: "include", takes: .Value, code: INCLUDE },
+        kit.Long { name: "ignore-case", takes: .Nothing, code: 'i' },
+        kit.Long { name: "no-ignore-case", takes: .Nothing, code: KEEP_CASE },
+        kit.Long { name: "initial-tab", takes: .Nothing, code: 'T' },
+        kit.Long { name: "label", takes: .Value, code: LABEL },
+        kit.Long { name: "line-buffered", takes: .Nothing, code: BUFFERED },
+        kit.Long { name: "line-number", takes: .Nothing, code: 'n' },
+        kit.Long { name: "line-regexp", takes: .Nothing, code: 'x' },
+        kit.Long { name: "max-count", takes: .Value, code: 'm' },
+        kit.Long { name: "no-filename", takes: .Nothing, code: 'h' },
+        kit.Long { name: "no-group-separator", takes: .Nothing, code: NO_GROUP },
+        kit.Long { name: "no-messages", takes: .Nothing, code: 's' },
+        kit.Long { name: "null", takes: .Nothing, code: 'Z' },
+        kit.Long { name: "null-data", takes: .Nothing, code: 'z' },
+        kit.Long { name: "only-matching", takes: .Nothing, code: 'o' },
+        kit.Long { name: "quiet", takes: .Nothing, code: 'q' },
+        kit.Long { name: "recursive", takes: .Nothing, code: 'r' },
+        kit.Long { name: "dereference-recursive", takes: .Nothing, code: 'R' },
+        kit.Long { name: "regexp", takes: .Value, code: 'e' },
+        kit.Long { name: "invert-match", takes: .Nothing, code: 'v' },
+        kit.Long { name: "silent", takes: .Nothing, code: 'q' },
+        kit.Long { name: "text", takes: .Nothing, code: 'a' },
+        kit.Long { name: "version", takes: .Nothing, code: 'V' },
+        kit.Long { name: "binary", takes: .Nothing, code: 'U' },
+        kit.Long { name: "with-filename", takes: .Nothing, code: 'H' },
+        kit.Long { name: "word-regexp", takes: .Nothing, code: 'w' },
+    ], TROUBLE)
+}
+
+fn stop(message: [u8]) needs { kit.Io } {
+    kit.complain(message)
+    kit.Sys.exit(TROUBLE)
+}
+
+/// A whole number, or `None`. One that is too large counts as the largest.
+fn number_of(v: [u8]) -> Option<i64> {
+    let at: u64 = 0
+    while at < v.len() && (v[at] == ' ' || (v[at] >= 9 && v[at] <= 13)) { at += 1 }
+    let minus = at < v.len() && v[at] == '-'
+    if minus || (at < v.len() && v[at] == '+') { at += 1 }
+    if at == v.len() { return .None }
+    let n: i64 = 0
+    while at < v.len() {
+        if v[at] < '0' || v[at] > '9' { return .None }
+        n = if n > 100000000000000000 { n } else { n * 10 + (v[at] - '0').to_i64() }
+        at += 1
+    }
+    .Some(if minus { 0 - n } else { n })
+}
+
+fn context_of(v: [u8]) -> u64 needs { kit.Io } {
+    let n = number_of(v) ?? -1
+    if n < 0 {
+        let m = std.bytes.Bytes.new()
+        m.push_bytes(v)
+        m.push_str(": invalid context length argument")
+        stop(m)
+    }
+    n.to_u64()
+}
+
+/// One pattern: a place in the arguments, or in the text of pattern files if `file` is set. Then `line` says where it was.
+@derive(Copy)
+struct Key { at: kit.Span, file: Option<kit.Span>, line: u64 }
+
+struct Keys { list: kit.Few<Key>, texts: std.bytes.Bytes, given: bool = false }
+
+fn Keys.text(k: Keys, args: [u8], key: Key) -> [u8] { key.at.of(if key.file.is_some() { k.texts.view_of() } else { args }) }
+
+/// Adds the patterns in `at`, one on each line.
+fn Keys.add(mut k: Keys, args: [u8], at: kit.Span, file: Option<kit.Span>) {
+    k.given = true
+    let from = at.from
+    let line: u64 = 1
+    loop {
+        let to = std.bytes.find_byte(if file.is_some() { k.texts.view_of() } else { args }, from, at.to, '\n')
+        k.list.push(Key { at: kit.Span { from, to }, file, line })
+        if to == at.to { return }
+        from = to + 1
+        line += 1
+    }
+}
+
+/// Drops patterns that are there already.
+@inline(never)
+fn Keys.tidy(mut k: Keys, args: [u8]) {
+    if k.list.len() < 2 { return }
+    let size: u64 = 64
+    while size < k.list.len() * 2 { size = size * 2 }
+    let table: Vec<u32> = []
+    for _ in 0..size { table.push(0) }
+    let kept: u64 = 0
+    for i in 0..k.list.len() {
+        let key = k.list.at(i)
+        let text = k.text(args, key)
+        let hash: u64 = 1469598103934665603
+        for c in text { hash = (hash ^ c.to_u64()).wrapping_mul(1099511628211) }
+        let slot = (hash ^ (hash >> 32)) & (size - 1)
+        let known = false
+        loop {
+            let there = table[slot]
+            if there == 0 { break }
+            if k.text(args, k.list.at((there - 1).to_u64())) == text {
+                known = true
+                break
+            }
+            slot = (slot + 1) & (size - 1)
+        }
+        if known { continue }
+        k.list.put(kept, key)
+        kept += 1
+        table[slot] = kept.to_u32()
+    }
+    k.list.cut(kept)
+}
+
+/// Reads all of the file `name`, or ends the program.
+@inline(never)
+fn slurp(name: [u8], mut into: std.bytes.Bytes) needs { kit.Io } {
+    try {
+        let fd = if name == b"-"[..] { 0i32 } else { kit.open(name, 0)? }
+        let block: [u8; 16384] = [0; 16384]
+        loop {
+            let got = kit.read(fd, mut block)?
+            if got == 0 { break }
+            into.push_bytes(block[..got])
+        }
+        if fd != 0 { let _ = kit.Sys.close(fd) }
+    } catch {
+        std.os.Errno { code } => {
+            let m = std.bytes.Bytes.new()
+            m.push_bytes(name)
+            m.push_str(": ")
+            m.push_str(kit.reason(code))
+            stop(m)
+        }
+    }
+}
+
+/// Compiles the patterns, or complains about them and ends the program. `twisted` tells whether the C library reads them differently,
+/// and `several` whether they are several plain texts.
+fn compile(keys: Keys, args: [u8], fixed: bool, style: kit.Style, around: kit.Around, mut twisted: bool, mut several: bool) -> kit.Regex needs { kit.Io } {
+    let p = kit.Patterns.new(style)
+    let good = true
+    for key in keys.list.all() {
+        let text = keys.text(args, key)
+        if fixed {
+            p.add_text(text)
+            continue
+        }
+        try {
+            p.add(text)?
+        } catch {
+            kit.BadPattern { why } => {
+                good = false
+                let m = std.bytes.Bytes.new()
+                if key.file is .Some(name) {
+                    m.push_bytes(name.of(args))
+                    m.push_byte(':')
+                    m.push_str("${key.line}: ")
+                }
+                m.push_str(why)
+                kit.complain(m)
+            }
+        }
+    }
+    if !good { kit.Sys.exit(TROUBLE) }
+    several = p.plain && keys.list.len() > 1
+    // Several patterns without operators are searched for as they are, and nobody reads them closely.
+    if !style.strict && p.notes.len() > 0 && !several {
+        let at: u64 = 0
+        while at < p.notes.len() {
+            let to = std.bytes.find_byte(p.notes, at, p.notes.len(), '\n')
+            kit.complain(p.notes.view_range(at, to))
+            at = to + 1
+        }
+    }
+    twisted = p.twisted
+    if !p.late.is_empty() { stop(std.bytes.of_str(p.late)) }
+    try {
+        return p.finish(around)?
+    } catch {
+        kit.BadPattern { why } => stop(std.bytes.of_str(why)),
+    }
+    kit.Regex.none()
+}
+
+fn run(args: [u8]) -> i32 needs { kit.Io, std.tasks.Tasks } {
+    let plan = Plan { gap: Word.of(b"--"), label: Word.of(b"(standard input)"), paint: Paint.none(), other: [] }
+    let w = World { rules: kit.Few.new(Rule { include: false, folders: false, text: kit.Span { from: 0, to: 0 } }), globs: std.bytes.Bytes.new(), output: std.sys.CStat { words: [0; 18] }, open: [] }
+    let keys = Keys { list: kit.Few.new(Key { at: kit.Span { from: 0, to: 0 }, file: .None, line: 0 }), texts: std.bytes.Bytes.new() }
+    let style = kit.Style { grep: true }
+    let kind: u8 = 0
+    let words = false
+    let lines = false
+    let paint: u8 = 0
+    let near: Option<u64> = .None
+    let before: Option<u64> = .None
+    let after: Option<u64> = .None
+    let files: u64 = 0
+    let walk = kit.Walk.start(args)
+    walk.about = .Patterns
+    let begin = walk
+    // Digits that follow each other in one argument are one number.
+    let counting = false
+    loop {
+        let inside = walk.letter != 0
+        let item = next_item(mut walk, args)
+        match item {
+            .End => break,
+            .Operand { .. } => { files += 1 }
+            .Opt { code, value } => {
+                let at = value ?? kit.Span { from: 0, to: 0 }
+                let v = at.of(args)
+                if is_digit(code) {
+                    let old = if counting && inside { near ?? 0 } else { 0 }
+                    near = .Some(std.num.min(old * 10 + (code - '0').to_u64(), 100000000000000000))
+                    counting = true
+                    continue
+                }
+                counting = false
+                match code {
+                    'A' => { after = .Some(context_of(v)) }
+                    'B' => { before = .Some(context_of(v)) }
+                    'C' => { near = .Some(context_of(v)) }
+                    'D' => {
+                        w.read_devices = v == b"read"[..]
+                        w.skip_devices = v == b"skip"[..]
+                        if !w.read_devices && !w.skip_devices { stop(b"unknown devices method") }
+                    }
+                    'E' | 'F' | 'G' => {
+                        if kind != 0 && kind != code { stop(b"conflicting matchers specified") }
+                        kind = code
+                    }
+                    'P' => stop(b"this rebuild has no Perl patterns (-P)"),
+                    'X' => stop(b"this rebuild has no '-X'"),
+                    'V' => stop(b"this rebuild has no '-V'"),
+                    'H' => { plan.names = .Always }
+                    'h' => { plan.names = .Never }
+                    'I' => { plan.binary = .Skip }
+                    'a' => { plan.binary = .Text }
+                    BINARY_FILES => {
+                        if v == b"binary"[..] {
+                            plan.binary = .Notice
+                        } else if v == b"text"[..] {
+                            plan.binary = .Text
+                        } else if v == b"without-match"[..] {
+                            plan.binary = .Skip
+                        } else {
+                            stop(b"unknown binary-files type")
+                        }
+                    }
+                    'L' => { plan.list = .Without }
+                    'l' => { plan.list = .With }
+                    'R' => {
+                        w.folders = .Recurse
+                        w.follow = true
+                    }
+                    'r' => {
+                        w.folders = .Recurse
+                    }
+                    'd' => {
+                        let ways = ["read", "recurse", "skip"]
+                        if kit.choose(v, ways) is .Some(k) {
+                            w.folders = if k == 0 { .Read } else if k == 1 { .Recurse } else { .Skip }
+                        } else {
+                            kit.list_choices(v, "--directories", ways)
+                            walk.advise(1)
+                        }
+                    }
+                    'T' => { plan.tabs = true }
+                    'Z' => { plan.nulls = true }
+                    'b' => { plan.offsets = true }
+                    'c' => { plan.count = true }
+                    'e' => keys.add(args, at, .None),
+                    'f' => {
+                        let from = keys.texts.len()
+                        slurp(v, mut keys.texts)
+                        let to = keys.texts.len()
+                        keys.given = true
+                        if to > from {
+                            if keys.texts.byte(to - 1) == '\n' { to -= 1 }
+                            keys.add(args, kit.Span { from, to }, .Some(at))
+                        }
+                    }
+                    'i' | 'y' => { style.fold = true }
+                    KEEP_CASE => { style.fold = false }
+                    'm' => {
+                        if number_of(v) is .Some(n) { plan.most = if n < 0 { NO_LIMIT } else { n.to_u64() } } else { stop(b"invalid max count") }
+                    }
+                    'n' => { plan.numbers = true }
+                    'o' => { plan.only = true }
+                    'q' => { plan.quiet = true }
+                    's' => { plan.silent = true }
+                    'v' => { plan.invert = true }
+                    'w' => { words = true }
+                    'x' => { lines = true }
+                    'z' => {
+                        plan.end = 0
+                        style.end = 0
+                    }
+                    COLOR => {
+                        if value.is_none() || v == b"tty"[..] || v == b"auto"[..] || v == b"if-tty"[..] {
+                            paint = 1
+                        } else if v == b"always"[..] || v == b"yes"[..] || v == b"force"[..] {
+                            paint = 2
+                        } else if v == b"never"[..] || v == b"no"[..] || v == b"none"[..] {
+                            paint = 0
+                        } else {
+                            stop(b"this rebuild has no other '--color'")
+                        }
+                    }
+                    EXCLUDE | INCLUDE | EXCLUDE_DIR => {
+                        let from = w.globs.len()
+                        w.globs.push_bytes(v)
+                        let to = w.globs.len()
+                        while code == EXCLUDE_DIR && to > from + 1 && w.globs.byte(to - 1) == '/' { to -= 1 }
+                        w.rules.push(Rule { include: code == INCLUDE, folders: code == EXCLUDE_DIR, text: kit.Span { from, to } })
+                    }
+                    EXCLUDE_FROM => {
+                        let from = w.globs.len()
+                        slurp(v, mut w.globs)
+                        while from < w.globs.len() {
+                            let to = std.bytes.find_byte(w.globs, from, w.globs.len(), '\n')
+                            if to > from { w.rules.push(Rule { include: false, folders: false, text: kit.Span { from, to } }) }
+                            from = to + 1
+                        }
+                    }
+                    GROUP => { plan.gap = Word.of(v) }
+                    NO_GROUP => { plan.no_gap = true }
+                    LABEL => { plan.label = Word.of(v) }
+                    'U' | BUFFERED => (),
+                    _ => walk.advise(TROUBLE),
+                }
+            }
+        }
+    }
+    // Without `-e` and `-f`, the first operand holds the patterns.
+    let skip = !keys.given
+    if skip {
+        let again = begin
+        loop {
+            match next_item(mut again, args) {
+                .Operand { at } => {
+                    keys.add(args, at, .None)
+                    files -= 1
+                    break
+                }
+                .End => {
+                    walk.advise(TROUBLE)
+                    break
+                }
+                .Opt { .. } => (),
+            }
+        }
+    }
+    plan.before = before ?? near ?? 0
+    plan.after = after ?? near ?? 0
+    plan.grouped = !plan.count && (before.is_some() || after.is_some() || near.is_some())
+    if paint == 2 || (paint == 1 && is_terminal()) { plan.paint = Paint.read() }
+    if (try std.os.Libc.fstat(1, mut w.output)).is_ok() { plan.unseen = is_nowhere(w.output) }
+    keys.tidy(args)
+    // Nothing can be found, so nothing is read.
+    let hopeless = plan.most == 0 || (!plan.invert && keys.list.len() == 0) || (plan.invert && !words && !lines && keys.list.len() == 1 && keys.text(args, keys.list.at(0)).is_empty())
+    if hopeless && plan.list != .Without { return 1 }
+    style.extended = kind == 'E'
+    let around: kit.Around = if lines { .Lines } else if words { .Words } else { .Anything }
+    let twisted = false
+    let several = false
+    let r = compile(keys, args, kind == 'F', style, around, mut twisted, mut several)
+    plan.ends = lines && words && !several
+    if twisted {
+        style.strict = true
+        let other = compile(keys, args, false, style, around, mut twisted, mut several)
+        // It also decides which lines match if there are back references.
+        if other.refers_back() { r = other.clone() }
+        plan.other.push(other)
+    }
+    // With `-R` devices are read like files, unless `-D skip` was given.
+    if w.follow && w.folders == .Recurse && !w.skip_devices { w.read_devices = true }
+    w.many = files > 1
+    let t = Tools.new(b"")
+    let out = Sheet.new(false)
+    if files == 0 {
+        if w.folders == .Recurse { w.visit(plan, r, mut t, b".", true, mut out) } else { w.visit(plan, r, mut t, b"-", false, mut out) }
+    }
+    walk = begin
+    let first = skip
+    loop {
+        match next_item(mut walk, args) {
+            .Operand { at } => {
+                if first {
+                    first = false
+                    continue
+                }
+                w.visit(plan, r, mut t, at.of(args), false, mut out)
+                if out.lost != 0 || (plan.quiet && w.hit) { break }
+            }
+            .End => break,
+            .Opt { .. } => (),
+        }
+    }
+    out.flush()
+    if out.lost != 0 {
+        if w.lost_early { kit.complain("write error") } else { kit.complain(kit.phrase_plain("write error: ", kit.reason(out.lost))) }
+        return TROUBLE
+    }
+    if w.failed && !(plan.quiet && w.hit) { return TROUBLE }
+    if w.hit { 0 } else { 1 }
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Whether standard output is `/dev/null`.
+fn is_nowhere(st: std.sys.CStat) -> bool { kind_of(st) == 0x2000 && std.sys.stat_rdev(st) == 259 }
+
+fn is_terminal() -> bool needs { kit.Io } { kit.Sys.isatty(1) == 1 && !(kit.has_env(b"TERM\0") && (std.os.env_bytes("TERM") ?? std.bytes.Bytes.new()).view_of() == b"dumb"[..]) }
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys, std.tasks.PoolTasks } {
+        let args = kit.Args.load()
+        kit.finish(run(args.text()).to_u8())
+        0
+    }
+}
