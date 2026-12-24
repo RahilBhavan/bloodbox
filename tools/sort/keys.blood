@@ -1,0 +1,298 @@
+/// Keys: which part of a line counts, and how two lines compare.
+namespace sort
+
+@derive(Eq, Copy)
+enum Kind { Text, Number, General, Human, Month, Random, Version }
+
+/// One `-k`. Fields and characters count from 1. `last` 0 means up to the end of the line, and
+/// `last_char` 0 up to the end of that field.
+@derive(Copy)
+struct Key {
+    first: u64 = 1
+    first_char: u64 = 1
+    last: u64 = 0
+    last_char: u64 = 0
+    skip_first: bool = false
+    skip_last: bool = false
+    kind: Kind = .Text
+    dictionary: bool = false
+    printable: bool = false
+    fold: bool = false
+    reverse: bool = false
+    /// Which of the kinds that exclude each other were asked for, as bits.
+    kinds: u8 = 0
+}
+
+/// Whether the key says itself how to sort, so that the options outside keys don't apply to it.
+fn Key.has_options(k: Key) -> bool { k.skip_first || k.skip_last || k.dictionary || k.printable || k.fold || k.reverse || k.kinds != 0 }
+
+/// Whether bytes are compared as they are.
+@inline
+fn Key.is_plain(k: Key) -> bool { !k.dictionary && !k.printable && !k.fold }
+
+/// Whether every byte counts, as it is or in capitals.
+@inline
+fn Key.is_whole(k: Key) -> bool { !k.dictionary && !k.printable }
+
+/// The byte that is compared for `c`, or -1 if `c` is left out.
+@inline
+fn Key.see(k: Key, c: u8) -> i32 {
+    if k.dictionary {
+        if !is_digit(c) && !is_letter(c) && !is_blank(c) { return -1 }
+    } else if k.printable && (c < ' ' || c > '~') {
+        return -1
+    }
+    if k.fold { upper(c).to_i32() } else { c.to_i32() }
+}
+
+struct Job {
+    keys: kit.Few<Key>
+    /// What separates fields, or -1 for the change from anything else to a blank.
+    tab: i32 = -1
+    end: u8 = '\n'
+    unique: bool = false
+    stable: bool = false
+    reverse: bool = false
+    /// Mixed into every hash of `-R`.
+    salt: [u8; 16] = [0; 16]
+}
+
+/// A line. `code` sorts like its first key, or like the line if there are no keys. `place` holds
+/// where it starts (40 bits), its length (23 bits, all set if it is longer) and whether equal codes
+/// mean equal keys.
+@derive(Copy)
+struct Item { code: u64, place: u64 }
+
+const LONG: u64 = 0x7FFFFF
+
+fn Item.at(i: Item) -> u64 { i.place >> 24 }
+
+fn Item.is_exact(i: Item) -> bool { i.place & 1 == 1 }
+
+/// Where the line is, without its end.
+@inline
+fn Item.line(i: Item, text: [u8], end: u8) -> kit.Span {
+    let from = i.place >> 24
+    let size = (i.place >> 1) & LONG
+    if size == LONG { size = std.bytes.find_byte(text, from + size, text.len(), end) - from }
+    kit.Span { from, to: from + size }
+}
+
+fn Item.new(text: [u8], line: kit.Span, job: Job) -> Item {
+    let c = if job.keys.len() == 0 { first_bytes(line.of(text), Key {}) } else { code_of(find(text, line, job.keys.at(0), job.tab).of(text), job.keys.at(0), job) }
+    let bits = if job.keys.len() == 0 { if job.reverse { ~c.bits } else { c.bits } } else if job.keys.at(0).reverse { ~c.bits } else { c.bits }
+    Item { code: bits, place: (line.from << 24) | (std.num.min(line.to - line.from, LONG) << 1) | (if c.exact { 1 } else { 0 }) }
+}
+
+@inline
+fn skip_blanks(text: [u8], from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to && is_blank(text[at]) { at += 1 }
+    at
+}
+
+/// Goes past `count` fields, up to the start of the next one.
+@inline
+fn skip_fields(text: [u8], from: u64, to: u64, count: u64, tab: i32) -> u64 {
+    let at = from
+    let left = count
+    while left > 0 && at < to {
+        if tab >= 0 {
+            at = std.num.min(std.bytes.find_byte(text, at, to, tab.to_u8()) + 1, to)
+        } else {
+            at = skip_blanks(text, at, to)
+            while at < to && !is_blank(text[at]) { at += 1 }
+        }
+        left -= 1
+    }
+    at
+}
+
+/// The part of `line` that `key` names.
+fn find(text: [u8], line: kit.Span, key: Key, tab: i32) -> kit.Span {
+    let from = skip_fields(text, line.from, line.to, key.first - 1, tab)
+    if key.skip_first { from = skip_blanks(text, from, line.to) }
+    from += std.num.min(key.first_char - 1, line.to - from)
+    if key.last == 0 { return kit.Span { from, to: line.to } }
+    let to = skip_fields(text, line.from, line.to, key.last - 1, tab)
+    if key.last_char == 0 {
+        if tab >= 0 {
+            to = std.bytes.find_byte(text, to, line.to, tab.to_u8())
+        } else {
+            to = skip_fields(text, to, line.to, 1, tab)
+        }
+    } else {
+        if key.skip_last { to = skip_blanks(text, to, line.to) }
+        to += std.num.min(key.last_char, line.to - to)
+    }
+    kit.Span { from, to: std.num.max(from, to) }
+}
+
+/// Eight bytes at once with small letters made capitals.
+@inline @overflow(wrap)
+fn capitals(x: u64) -> u64 {
+    let low = x & 0x7F7F7F7F7F7F7F7F
+    // The top bit of each byte says: `a` or later, not after `z`, plain ASCII.
+    let small = (low + 0x1F1F1F1F1F1F1F1F) & ~(low + 0x0505050505050505) & ~x & 0x8080808080808080
+    x - (small >> 2)
+}
+
+/// The first eight bytes that count, highest first.
+@inline
+fn first_bytes(t: [u8], key: Key) -> Code {
+    if key.is_whole() {
+        let bits: u64 = 0
+        if t.len() >= 8 { bits = std.bytes.load_u64_be(t, 0) } else { for k in 0..t.len() { bits |= t[k].to_u64() << (56 - 8 * k) } }
+        return Code { bits: if key.fold { capitals(bits) } else { bits }, exact: t.is_empty() || (t.len() <= 8 && t[t.len() - 1] != 0) }
+    }
+    let bits: u64 = 0
+    let used: u64 = 0
+    let last = 1i32
+    for c in t {
+        let x = key.see(c)
+        if x < 0 { continue }
+        if used == 8 { return Code { bits, exact: false } }
+        bits |= x.to_u64() << (56 - 8 * used)
+        used += 1
+        last = x
+    }
+    Code { bits, exact: last != 0 }
+}
+
+/// `start`, then the bytes of `t` as they are compared.
+fn seen(start: [u8], t: [u8], key: Key) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(start.len() + t.len())
+    b.push_bytes(start)
+    if key.is_plain() {
+        b.push_bytes(t)
+    } else {
+        for c in t {
+            let x = key.see(c)
+            if x >= 0 { b.push_byte(x.to_u8()) }
+        }
+    }
+    b
+}
+
+fn hash(t: [u8], key: Key, job: Job) -> [u8; 16] { std.crypto.md5(seen(job.salt, t, key)) }
+
+/// Follows `compare_versions`: the rank of the name, then its first letters and first number.
+fn version_code(t: [u8]) -> u64 {
+    let bits = rank(t)
+    let name = t[..endings(t)]
+    let at: u64 = 0
+    let left: u64 = 7
+    while left > 0 {
+        let w = weight(name, at)
+        // Letters keep their place, `~`, the end and the rest go around them. What follows a number is left out.
+        bits = (bits << 8) | (if w < 256 { w } else { std.num.min(w - 128, 255) })
+        left -= 1
+        if w == 1 || w >= 256 { break }
+        at += 1
+    }
+    if left > 0 && weight(name, at) == 1 {
+        while at < name.len() && name[at] == '0' { at += 1 }
+        let to = at
+        while to < name.len() && is_digit(name[to]) { to += 1 }
+        bits = (bits << 8) | std.num.min(to - at, 255)
+        left -= 1
+        while left > 0 && at < to && to - at < 255 {
+            bits = (bits << 8) | name[at].to_u64()
+            at += 1
+            left -= 1
+        }
+    }
+    bits << (8 * left)
+}
+
+fn code_of(t: [u8], key: Key, job: Job) -> Code {
+    match key.kind {
+        .Text => first_bytes(t, key),
+        .Number => Decimal.read(t).code(t),
+        .Human => human_code(t),
+        .Month => Code { bits: month(t), exact: true },
+        .General => {
+            let r = Real.read(t)
+            // The last bits of a number don't fit in the code.
+            Code { bits: r.high, exact: r.low == (if r.high >= TOP || r.high < 3 { 0 } else { 0x1FFFF }) }
+        }
+        .Random => {
+            let h = hash(t, key, job)
+            Code { bits: std.bytes.load_u64_be(h, 0), exact: false }
+        }
+        .Version => Code { bits: if key.is_plain() { version_code(t) } else { version_code(seen(t[0..0], t, key)) }, exact: false },
+    }
+}
+
+fn compare_text(a: [u8], b: [u8], key: Key) -> i32 {
+    if key.is_plain() { return compare_bytes(a, b) }
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        let x = -1i32
+        let y = -1i32
+        while i < a.len() && x < 0 {
+            x = key.see(a[i])
+            i += 1
+        }
+        while j < b.len() && y < 0 {
+            y = key.see(b[j])
+            j += 1
+        }
+        if x != y { return if x < y { -1 } else { 1 } }
+        if x < 0 { return 0 }
+    }
+}
+
+fn compare_key(a: [u8], b: [u8], key: Key, job: Job) -> i32 {
+    match key.kind {
+        .Text => compare_text(a, b, key),
+        .Number => compare_decimals(a, Decimal.read(a), b, Decimal.read(b)),
+        .Human => compare_human(a, b),
+        .Month => sign(month(a), month(b)),
+        .General => {
+            let x = Real.read(a)
+            let y = Real.read(b)
+            let c = sign(x.high, y.high)
+            if c != 0 { c } else { sign(x.low, y.low) }
+        }
+        .Random => compare_bytes(hash(a, key, job), hash(b, key, job)),
+        .Version => if key.is_plain() { compare_versions(a, b) } else { compare_versions(seen(a[0..0], a, key), seen(b[0..0], b, key)) },
+    }
+}
+
+/// Compares what follows when the codes of two lines, one in each text, are equal. 0 means that `-u`
+/// keeps one of the two.
+@inline(never)
+fn compare_between(s: [u8], a: Item, t: [u8], b: Item, job: Job) -> i32 {
+    let x = a.line(s, job.end)
+    let y = b.line(t, job.end)
+    let both = a.is_exact() && b.is_exact()
+    if job.keys.len() > 0 {
+        for k in (if both { 1u64 } else { 0 })..job.keys.len() {
+            let key = job.keys.at(k)
+            let c = compare_key(find(s, x, key, job.tab).of(s), find(t, y, key, job.tab).of(t), key, job)
+            if c != 0 { return if key.reverse { 0 - c } else { c } }
+        }
+        if job.unique || job.stable { return 0 }
+    } else if both {
+        return 0
+    }
+    let c = compare_bytes(x.of(s), y.of(t))
+    if job.reverse { 0 - c } else { c }
+}
+
+/// The order of two lines, 0 only for lines that count as the same.
+@inline
+fn compare(text: [u8], a: Item, b: Item, job: Job) -> i32 {
+    if a.code != b.code { return if a.code < b.code { -1 } else { 1 } }
+    compare_between(text, a, text, b, job)
+}
+
+/// Whether `a` goes before `b`. Lines that count as the same stay in the order of the input.
+@inline
+fn is_before(text: [u8], a: Item, b: Item, job: Job) -> bool {
+    if a.code != b.code { return a.code < b.code }
+    let c = compare_between(text, a, text, b, job)
+    if c != 0 { c < 0 } else { a.place < b.place }
+}

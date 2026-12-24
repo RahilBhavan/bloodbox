@@ -48,9 +48,9 @@ pub struct Long { name: str, takes: Takes, code: u8 }
 @derive(Copy)
 pub enum Item { Opt { code: u8, value: Option<Span> }, Operand { at: Span }, End }
 
-/// A position in the arguments. Walking twice gives the same items twice.
+/// A position in the arguments. `ended` says that a `--` was passed. Walking twice gives the same items twice.
 @derive(Copy)
-pub struct Walk { at: u64, letter: u64 = 0, operands_only: bool = false }
+pub struct Walk { at: u64, letter: u64 = 0, operands_only: bool = false, ended: bool = false }
 
 pub fn Walk.start(text: [u8]) -> Walk { Walk { at: std.bytes.find_byte(text, 0, text.len(), 0) + 1 } }
 
@@ -82,6 +82,7 @@ pub fn Walk.next(mut w: Walk, text: [u8], short: [u8], long: [Long], status: i32
             w.at = end + 1
             if n == 2 {
                 w.operands_only = true
+                w.ended = true
                 return w.next(text, short, long, status)
             }
             return long_option(mut w, text, here, long, status)

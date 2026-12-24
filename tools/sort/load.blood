@@ -1,0 +1,351 @@
+/// Reading the input: into memory as a whole, or line by line for `-c`.
+namespace sort
+
+fn open_input(name: [u8], what: str) -> i32 needs { kit.Io } {
+    if is_dash(name) { return 0 }
+    try {
+        return kit.open(name, 0)?
+    } catch {
+        std.os.Errno { code } => quit_file(what, name, code)
+    }
+    0
+}
+
+/// Sorts one input. A short one never touches the heap.
+fn sort_one(name: [u8], job: Job, threads: u64, target: Target, args: [u8]) needs { kit.Io, std.tasks.Tasks } {
+    let fd = open_input(name, "open failed: ")
+    let page: [u8; 4097] = [0; 4097]
+    let have: u64 = 0
+    try {
+        while have < 4096 {
+            let got = kit.read(fd, mut page[have..4096])?
+            if got == 0 { break }
+            have += got
+        }
+    } catch {
+        std.os.Errno { code } => quit_file("read failed: ", name, code)
+    }
+    if have == 4096 || !sort_page(mut page, have, job, target, args) {
+        let data = std.bytes.Bytes.new()
+        read_rest(fd, name, page[..have], mut data, job.end, threads)
+        sort_text(data, job, threads, target, args)
+    }
+}
+
+const FEW: u64 = 256
+
+/// Sorts what a page holds. False if it has too many lines for that.
+fn sort_page(mut page: [u8], size: u64, job: Job, target: Target, args: [u8]) -> bool needs { kit.Io } {
+    let have = size
+    if have > 0 && page[have - 1] != job.end {
+        page[have] = job.end
+        have += 1
+    }
+    if kit.count(page[..have], job.end) > FEW { return false }
+    let items = [Item { code: 0, place: 0 }; 256]
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < have {
+        let to = std.bytes.find_byte(page, at, have, job.end)
+        items[count] = Item.new(page, kit.Span { from: at, to }, job)
+        count += 1
+        at = to + 1
+    }
+    let spare = [Item { code: 0, place: 0 }; 1]
+    sort_items(page, mut items[..count], mut spare, job)
+    target.open(args, REPLACE)
+    let out: [u8; 4097] = [0; 4097]
+    write_items(page, items[..count], job, mut out, target.sink)
+    true
+}
+
+/// Puts `start` and the rest of `fd` at the end of `data`, and a line end after them if it is missing.
+fn read_rest(fd: i32, name: [u8], start: [u8], mut data: std.bytes.Bytes, end: u8, threads: u64) needs { kit.Io, std.tasks.Tasks } {
+    let base = data.len()
+    let have = base + start.len()
+    try {
+        let st = std.sys.stat_of(0, 0)
+        let _ = std.os.Libc.fstat(fd, mut st)?
+        let left: u64 = 0
+        if kit.is_regular(st) {
+            let at = std.os.FdAtSys.lseek(fd, 0, 1)?.to_u64()
+            left = std.sys.stat_size(st).to_u64()
+            left = if left > at { left - at } else { 0 }
+            if left > kit.LARGE {
+                reserve(mut data, have + left + 2)
+                have += read_wide(fd, at, mut data.slice_mut(have, have + left), threads)?
+                let _ = std.os.FdAtSys.lseek(fd, (at + have - base - start.len()).to_i64(), 0)?
+                left = 0
+            }
+        }
+        reserve(mut data, have + left + 65536)
+        data.copy_from_slice(base, start, 0, start.len())
+        loop {
+            // Room for a line end that is missing.
+            if have + 1 >= data.len() { reserve(mut data, data.len() * 2) }
+            let top = data.len() - 1
+            let got = kit.read(fd, mut data.slice_mut(have, top))?
+            if got == 0 { break }
+            have += got
+        }
+    } catch {
+        std.os.Errno { code } => quit_file("read failed: ", name, code)
+    }
+    if have > base && data.byte(have - 1) != end {
+        data.set(have, end)
+        have += 1
+    }
+    data.truncate(have)
+}
+
+fn reserve(mut data: std.bytes.Bytes, size: u64) {
+    if data.len() >= size { return }
+    if data.is_empty() { data = std.bytes.Bytes.zeroed(size) } else { data.resize(size, 0) }
+}
+
+/// Reads `into.len()` bytes from `at` on, on several threads. Returns how many there were.
+fn read_wide(fd: i32, at: u64, mut into: [u8], threads: u64) -> u64 needs { kit.Io, std.tasks.Tasks } fails { std.os.Errno } {
+    let have = std.sync.Atomic.new(into.len())
+    let failed = std.sync.Atomic.new(0i32)
+    let part = into.len() / threads + 1
+    std.tasks.par_for_chunks_mut(mut into, part) { k, mut piece =>
+        let done: u64 = 0
+        try {
+            while done < piece.len() {
+                let got = kit.read_at(fd, mut piece[done..], at + k * part + done)?
+                if got == 0 { break }
+                done += got
+            }
+        } catch {
+            std.os.Errno { code } => failed.store(code, .Relaxed)
+        }
+        // The file got shorter: nothing after the first gap counts.
+        if done < piece.len() {
+            let old = have.load(.Relaxed)
+            while k * part + done < old {
+                let (now, set) = have.compare_exchange(old, k * part + done, .Relaxed, .Relaxed)
+                if set { break }
+                old = now
+            }
+        }
+    }
+    let code = failed.load(.Relaxed)
+    if code != 0 { fail std.os.Errno { code } }
+    have.load(.Relaxed)
+}
+
+/// Text shorter than this is sorted on one thread.
+const WIDE: u64 = 262144
+
+fn sort_text(text: std.bytes.Bytes, job: Job, threads: u64, target: Target, args: [u8]) needs { kit.Io, std.tasks.Tasks } {
+    if text.len() < WIDE || threads < 2 {
+        let items: Vec<Item> = Vec.with_capacity(kit.count(text, job.end))
+        let at: u64 = 0
+        while at < text.len() {
+            let to = std.bytes.find_byte(text, at, text.len(), job.end)
+            items.push(Item.new(text, kit.Span { from: at, to }, job))
+            at = to + 1
+        }
+        let spare: Vec<Item> = Vec.with_capacity(items.len())
+        for x in items { spare.push(x) }
+        sort_items(text, mut items, mut spare, job)
+        target.open(args, REPLACE)
+        let out = std.bytes.Bytes.zeroed(65536)
+        write_items(text, items, job, mut out.slice_mut(0, out.len()), target.sink)
+        return
+    }
+    let parts: Vec<kit.Span> = []
+    let from: u64 = 0
+    for k in 1..=threads {
+        let to = std.num.max(text.len() * k / threads, from + 1) - 1
+        if from >= text.len() { break }
+        to = std.bytes.find_byte(text, std.num.min(to, text.len() - 1), text.len(), job.end) + 1
+        parts.push(kit.Span { from, to })
+        from = to
+    }
+    target.open(args, REPLACE)
+    write_sorted(text, parts, job, threads, target.sink)
+}
+
+/// Sorts several inputs as one.
+fn sort_all(names: [u8], files: [kit.Span], job: Job, threads: u64, target: Target, args: [u8]) needs { kit.Io, std.tasks.Tasks } {
+    let data = std.bytes.Bytes.new()
+    for at in files {
+        let name = at.of(names)
+        let fd = open_input(name, "open failed: ")
+        read_rest(fd, name, names[0..0], mut data, job.end, threads)
+        if fd > 0 { let _ = kit.Sys.close(fd) }
+    }
+    sort_text(data, job, threads, target, args)
+}
+
+/// Whether `b` may not follow `a`. If `strict`, lines that `-u` would drop may not.
+@inline
+fn is_wrong(text: [u8], a: Item, b: Item, job: Job, strict: bool) -> bool {
+    let c = compare(text, a, b, job)
+    c > 0 || (c == 0 && strict)
+}
+
+/// The first line that is out of order: where it starts in the file, and its number counted from the start of the check.
+@derive(Copy)
+struct Wrong { at: u64, number: u64 }
+
+/// Checks the lines of `fd` from `from` to `to` on several threads.
+fn check_wide(fd: i32, from: u64, to: u64, job: Job, strict: bool, threads: u64) -> Option<Wrong> needs { kit.Io, std.tasks.Tasks } fails { std.os.Errno } {
+    let claimed = std.sync.Atomic.new(0u64)
+    let turn = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(false)
+    let failed = std.sync.Atomic.new(0i32)
+    let lines = std.sync.Atomic.new(0u64)
+    let place = std.sync.Atomic.new(0u64)
+    let steps = (to - from + kit.STEP - 1) / kit.STEP
+    let done = std.tasks.run_workers(threads) { _ =>
+        let text = std.bytes.Bytes.new()
+        loop {
+            // Asked before taking a piece: others wait for the turn of every piece that was taken.
+            if stop.load(.Relaxed) { break }
+            let k = claimed.fetch_add(1, .Relaxed)
+            if k >= steps { break }
+            let count: u64 = 0
+            let wrong: Option<u64> = .None
+            let code = 0i32
+            try {
+                let piece = kit.read_piece(fd, from, to, k, job.end, mut text)?
+                let old: Option<Item> = .None
+                if piece.before is .Some(line) { old = .Some(Item.new(text, line, job)) }
+                let at = piece.lines.from
+                while at < piece.lines.to {
+                    let end = std.bytes.find_byte(text, at, piece.lines.to, job.end)
+                    let item = Item.new(text, kit.Span { from: at, to: end }, job)
+                    count += 1
+                    if old is .Some(before) && is_wrong(text, before, item, job, strict) {
+                        wrong = .Some(piece.base + at)
+                        break
+                    }
+                    old = .Some(item)
+                    at = end + 1
+                }
+            } catch {
+                std.os.Errno { code: c } => { code = c }
+            }
+            kit.wait_for(turn, k)
+            if !stop.load(.Relaxed) {
+                let _ = lines.fetch_add(count, .Relaxed)
+                if wrong is .Some(at) { place.store(at, .Relaxed) }
+                failed.store(code, .Relaxed)
+                if wrong.is_some() || code != 0 { stop.store(true, .Relaxed) }
+            }
+            turn.store(k + 1, .Release)
+        }
+        0u8
+    }
+    let _ = done.len()
+    let code = failed.load(.Relaxed)
+    if code != 0 { fail std.os.Errno { code } }
+    if stop.load(.Relaxed) { .Some(Wrong { at: place.load(.Relaxed), number: lines.load(.Relaxed) }) } else { .None }
+}
+
+/// `-c` and `-C`: stops at the first line that is out of order.
+fn check_order(name: [u8], job: Job, say: bool, threads: u64) -> u8 needs { kit.Io, std.tasks.Tasks } {
+    let fd = open_input(name, "open failed: ")
+    let data = std.bytes.Bytes.zeroed(65536)
+    let have: u64 = 0
+    // The line before the ones that are new, if any was read yet.
+    let old: Option<Item> = .None
+    let at: u64 = 0
+    let checked: u64 = 0
+    let number: u64 = 0
+    let more = true
+    let tried = false
+    while more {
+        if have + 1 >= data.len() { data.resize(data.len() * 2, 0) }
+        let top = data.len() - 1
+        try {
+            let got = kit.read(fd, mut data.slice_mut(have, top))?
+            have += got
+            more = got > 0
+        } catch {
+            std.os.Errno { code } => quit_file("read failed: ", name, code)
+        }
+        if !more && have > at && data.byte(have - 1) != job.end {
+            data.set(have, job.end)
+            have += 1
+        }
+        loop {
+            let to = std.bytes.find_byte(data, std.num.max(at, checked), have, job.end)
+            if to == have { break }
+            number += 1
+            let item = Item.new(data, kit.Span { from: at, to }, job)
+            if old is .Some(before) {
+                if is_wrong(data, before, item, job, job.unique) {
+                    if say { report(name, number, data.view_range(at, to), job.end) }
+                    return 1
+                }
+            }
+            old = .Some(item)
+            at = to + 1
+        }
+        checked = have
+        // Keep the last line and what follows it.
+        if old is .Some(last) {
+            let from = last.at()
+            if from > 0 {
+                data.copy_within(0, from, have - from)
+                have -= from
+                at -= from
+                checked -= from
+                old = .Some(Item.new(data, kit.Span { from: 0, to: at - 1 }, job))
+            }
+            if threads > 1 && more && !tried {
+                tried = true
+                try {
+                    let st = std.sys.stat_of(0, 0)
+                    let _ = std.os.Libc.fstat(fd, mut st)?
+                    if kit.is_regular(st) {
+                        let from = std.os.FdAtSys.lseek(fd, 0, 1)?.to_u64() - have
+                        let to = std.sys.stat_size(st).to_u64()
+                        if to > from + kit.LARGE {
+                            // The last line is checked again, against nothing.
+                            if check_wide(fd, from, to, job, job.unique, threads)? is .Some(wrong) {
+                                if say {
+                                    let size = read_line(fd, wrong.at, mut data, job.end)?
+                                    report(name, number + wrong.number - 1, data.view_range(0, size), job.end)
+                                }
+                                return 1
+                            }
+                            return 0
+                        }
+                    }
+                } catch {
+                    std.os.Errno { code } => quit_file("read failed: ", name, code)
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Reads the line that starts at `at` in the file into `data` and returns its size.
+fn read_line(fd: i32, at: u64, mut data: std.bytes.Bytes, end: u8) -> u64 needs { kit.Io } fails { std.os.Errno } {
+    let have: u64 = 0
+    loop {
+        if have == data.len() { data.resize(have * 2, 0) }
+        let top = data.len()
+        let got = kit.read_at(fd, mut data.slice_mut(have, top), at + have)?
+        let to = std.bytes.find_byte(data, have, have + got, end)
+        if got == 0 || to < have + got { return to }
+        have += got
+    }
+}
+
+fn report(name: [u8], number: u64, line: [u8], end: u8) needs { kit.Io } {
+    let m = kit.program()
+    m.push_str(": ")
+    m.push_bytes(kit.quote(name, false))
+    m.push_byte(':')
+    m.push_u64(number)
+    m.push_str(": disorder: ")
+    m.push_bytes(line)
+    m.push_byte(end)
+    let _ = try kit.write_all(2, m)
+}

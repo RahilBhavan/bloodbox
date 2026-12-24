@@ -34,6 +34,19 @@ def files():
     made['sections.txt'] = b''.join(rng.choice([b'\n', b'\n', b'text 12\n', b'even abab\n', b'aa1\n', b'x\\:\n', b'\\:x\n', *marks]) for _ in range(300))
     made['sections_large.txt'] = b''.join(b'%d word\n' % i * (i % 3) + b'\n' + (rng.choice(marks) if i % 5000 == 77 else b'') for i in range(900_000))
     made['patterns.txt'] = b''.join(random_text(rng, rng.randrange(9), b'aaabbbc1 .*+{}()|^$]\\_\xe9\x00') + b'\n' for _ in range(400))
+    numbers = [b'', b'-', b'+', b'.', b' ', b'0', b'00', b'-0', b'.0', b'1', b'01', b'1.0', b'1.', b'.5', b'-.5', b'10', b'9', b'99999999999999999999', b'100000000000000000000', b'0.1', b'0.10', b'0.3', b'1e3', b'1E-3', b'1e', b'1e+',
+               b'1e400', b'1e-4940', b'4e-4951', b'1e-4960', b'1e4932', b'2e4932', b'0x', b'0x1f', b'0x1.8p1', b'0x.8', b'inf', b'Infinity', b'nan', b'nan(1)', b'1.0000000000000000001', b'1.00000000000000000001', b'0.99999999999999999999',
+               b'18446744073709551615', b'18446744073709551617', b'1K', b'1k', b'1M', b'2G', b'1.5K', b'.5K', b'0K', b'1.K', b'1Q', b'1R', b'1024', b'1m', b'1 K', b'1,000', b'123456789012345678', b'123456789012345679', b'12345678901234567.8']
+    made['numbers.txt'] = b''.join(rng.choice([b'', b'', b' ', b'\t', b'-', b'-', b' -', b'+', b'--']) + rng.choice(numbers) + rng.choice([b'', b'', b'x', b' a']) + b'\n' for _ in range(700))
+    made['versions.txt'] = b''.join(random_text(rng, rng.randrange(8), b'ab.~019-_.\xe9') + rng.choice([b'', b'', b'.tar.gz', b'.c', b'.~1~', b'.7z']) + b'\n' for _ in range(900))
+    made['mixed.txt'] = b''.join(b' '.join(rng.choice([b'Jan', b' feb', b'MAR', b'a.b', b'A-B', b'\tx', b'', b'10', b'9', b'-3.5', b'2K', b'\x01z', b'v1.10', b'v1.9']) for _ in range(rng.randrange(1, 6))) + b'\n' for _ in range(500))
+    made['ordered.txt'] = b''.join(b'%06d word\n' % (i // 3 * 7) for i in range(3000))
+    made['stamps.txt'] = b''.join(b'2026-12-%02dT%02d:00:00.000000Z %s%s\n' % (rng.randrange(1, 4), rng.randrange(3), rng.choice([b'INFO service started', b'info service started', b'INFO service', b'INFO service\0', b'INFO service\0\0 x']), rng.choice([b'', b' ok', b'\0', b' %d' % rng.randrange(50)])) for _ in range(12000))
+    steps = [b'%07d %s\n' % (i, b'x' * (i * 7 % 23)) for i in range(400_000)]
+    made['steps.txt'] = b''.join(steps)
+    made['steps_late.txt'] = b''.join(steps[:390_000] + [b'0000009 late ' + b'y' * 90_000 + b'\n'] + steps[390_000:] + [b'0'])
+    made['steps_twice.txt'] = b''.join(steps[:300_000] + steps[299_999:300_100] + [b'\n'] + steps[300_100:])
+    made['dash0.txt'] = b'-\0plain.txt\0'
     made['log.jsonl'] = b'\n'.join([
         json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'Bash'}, {'type': 'text', 'text': 'tool_use'}]}}).encode(),
         json.dumps({'message': {'content': 'plain text'}}).encode(), b'{broken', b'[]', b'', b'{"message":null}',
@@ -42,7 +55,9 @@ def files():
 
 
 FILES = files()
-TEXT = [name for name in FILES if name != 'log.jsonl' and not name.startswith(('sections', 'patterns'))]
+# Only the tools they were made for use these.
+OWN = ('log.jsonl', 'sections', 'patterns', 'numbers', 'versions', 'mixed', 'ordered', 'stamps', 'steps', 'dash0')
+TEXT = [name for name in FILES if not name.startswith(OWN)]
 
 # These can destroy data or signal other processes, so they never run without the sandbox.
 RISKY = {'rm', 'rmdir', 'unlink', 'mv', 'cp', 'dd', 'ln', 'install', 'truncate', 'chmod', 'rsync', 'kill', 'pkill',

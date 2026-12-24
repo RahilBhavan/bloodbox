@@ -1,0 +1,506 @@
+/// Numbers, months and versions: how keys that aren't plain text are read and compared.
+///
+/// Each kind also has a 64-bit code that sorts the same way, so most comparisons never look at the
+/// text again. Equal codes mean equal values only where the code says that it is exact.
+namespace sort
+
+@derive(Copy)
+struct Code { bits: u64, exact: bool }
+
+const TOP: u64 = 0x8000000000000000
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// What separates fields and may come before a number. A line can hold a newline when it ends with a NUL.
+@inline
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' }
+
+fn upper(c: u8) -> u8 { if c >= 'a' && c <= 'z' { c - 32 } else { c } }
+
+/// Negative, zero or positive, like the order of two numbers.
+@inline
+fn sign(a: u64, b: u64) -> i32 { if a < b { -1 } else if a > b { 1 } else { 0 } }
+
+@inline
+fn compare_bytes(a: [u8], b: [u8]) -> i32 {
+    let n = std.num.min(a.len(), b.len())
+    let at: u64 = 0
+    while at + 8 <= n {
+        let x = std.bytes.load_u64_be(a, at)
+        let y = std.bytes.load_u64_be(b, at)
+        if x != y { return if x < y { -1 } else { 1 } }
+        at += 8
+    }
+    while at < n {
+        if a[at] != b[at] { return if a[at] < b[at] { -1 } else { 1 } }
+        at += 1
+    }
+    sign(a.len(), b.len())
+}
+
+/// A decimal number of any length: where its digits are, without zeros that change nothing.
+@derive(Copy)
+struct Decimal { negative: bool, whole: kit.Span, part: kit.Span, end: u64 }
+
+fn Decimal.is_zero(d: Decimal) -> bool { d.whole.from == d.whole.to && d.part.from == d.part.to }
+
+fn Decimal.read(t: [u8]) -> Decimal {
+    let at: u64 = 0
+    while at < t.len() && is_blank(t[at]) { at += 1 }
+    let negative = at < t.len() && t[at] == '-'
+    if negative { at += 1 }
+    while at < t.len() && t[at] == '0' { at += 1 }
+    let whole = kit.Span { from: at, to: at }
+    while at < t.len() && is_digit(t[at]) { at += 1 }
+    whole.to = at
+    let part = kit.Span { from: at, to: at }
+    if at < t.len() && t[at] == '.' {
+        at += 1
+        part = kit.Span { from: at, to: at }
+        while at < t.len() && is_digit(t[at]) {
+            if t[at] != '0' { part.to = at + 1 }
+            at += 1
+        }
+    }
+    let d = Decimal { negative, whole, part, end: at }
+    if d.is_zero() { d.negative = false }
+    d
+}
+
+fn compare_decimals(a: [u8], x: Decimal, b: [u8], y: Decimal) -> i32 {
+    if x.negative != y.negative { return if x.negative { -1 } else { 1 } }
+    let c = sign(x.whole.to - x.whole.from, y.whole.to - y.whole.from)
+    if c == 0 { c = compare_bytes(x.whole.of(a), y.whole.of(b)) }
+    if c == 0 { c = compare_bytes(x.part.of(a), y.part.of(b)) }
+    if x.negative { 0 - c } else { c }
+}
+
+/// The first `count` digits and how many digits stand before the point, up to `most`.
+fn leading(t: [u8], d: Decimal, count: u64, most: u64) -> (u64, u64, bool) {
+    let whole = d.whole.to - d.whole.from
+    if whole >= most { return (0, most, false) }
+    let n: u64 = 0
+    let used: u64 = 0
+    for k in d.whole.from..std.num.min(d.whole.to, d.whole.from + count) {
+        n = n * 10 + (t[k] - '0').to_u64()
+        used += 1
+    }
+    for k in d.part.from..std.num.min(d.part.to, d.part.from + count - used) {
+        n = n * 10 + (t[k] - '0').to_u64()
+        used += 1
+    }
+    let exact = used == whole + d.part.to - d.part.from
+    for _ in used..count { n = n * 10 }
+    (n, whole, exact)
+}
+
+fn signed(size: u64, negative: bool) -> u64 { if negative { TOP - 1 - size } else { TOP + size } }
+
+fn Decimal.code(d: Decimal, t: [u8]) -> Code {
+    let (n, whole, exact) = leading(t, d, 17, 63)
+    Code { bits: signed((whole << 57) + n, d.negative), exact }
+}
+
+/// The power of 1024 that the letter after a number stands for. Zero has none.
+fn scale(t: [u8], d: Decimal) -> u64 {
+    if d.is_zero() || d.end >= t.len() { return 0 }
+    match t[d.end] {
+        'k' | 'K' => 1,
+        'M' => 2,
+        'G' => 3,
+        'T' => 4,
+        'P' => 5,
+        'E' => 6,
+        'Z' => 7,
+        'Y' => 8,
+        'R' => 9,
+        'Q' => 10,
+        _ => 0,
+    }
+}
+
+fn compare_human(a: [u8], b: [u8]) -> i32 {
+    let x = Decimal.read(a)
+    let y = Decimal.read(b)
+    if x.negative == y.negative {
+        let c = sign(scale(a, x), scale(b, y))
+        if c != 0 { return if x.negative { 0 - c } else { c } }
+    }
+    compare_decimals(a, x, b, y)
+}
+
+fn human_code(t: [u8]) -> Code {
+    let d = Decimal.read(t)
+    let (n, whole, exact) = leading(t, d, 16, 31)
+    Code { bits: signed((scale(t, d) << 59) + (whole << 54) + n, d.negative), exact }
+}
+
+/// 1 to 12, or 0 for anything that isn't a month.
+fn month(t: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < t.len() && is_blank(t[at]) { at += 1 }
+    if at + 3 > t.len() { return 0 }
+    let names = std.bytes.of_str("JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC")
+    for k in 0..12u64 {
+        if upper(t[at]) == names[k * 3] && upper(t[at + 1]) == names[k * 3 + 1] && upper(t[at + 2]) == names[k * 3 + 2] { return k + 1 }
+    }
+    0
+}
+
+/// A floating-point number with the 64-bit fraction of the x87 format, as two words that compare
+/// like the numbers. Text that isn't a number comes first, then NaNs, then numbers.
+@derive(Copy)
+struct Real { high: u64, low: u64 }
+
+const NOT_A_NUMBER: Real = Real { high: 0, low: 0 }
+
+/// Rounds `m * 2^e` to that format. The top bit of `m` is set. `half` is the next bit, and `more`
+/// says whether anything other than zero follows it.
+@overflow(wrap)
+fn Real.round(negative: bool, m: u64, e: i64, half: bool, more: bool) -> Real {
+    let power = e + 63 + 16383
+    let n = m
+    let up = half
+    let rest = more
+    if power < 1 {
+        // Too small for the full fraction, so it loses its last bits.
+        for _ in power..1 {
+            rest = rest || up
+            up = n & 1 == 1
+            n = n >> 1
+            if n == 0 && !up { break }
+        }
+        power = 0
+    }
+    if up && (rest || n & 1 == 1) {
+        n += 1
+        if n == 0 {
+            n = TOP
+            power += 1
+        }
+    }
+    if power == 0 && n >= TOP { power = 1 }
+    if power >= 32767 { return Real.infinity(negative) }
+    if n == 0 { return Real.pack(false, 0, 0) }
+    Real.pack(negative, power.to_u64(), n)
+}
+
+fn Real.infinity(negative: bool) -> Real { Real.pack(negative, 32767, TOP) }
+
+fn Real.pack(negative: bool, power: u64, n: u64) -> Real {
+    let high = (power << 47) | (n >> 17)
+    let low = n & 0x1FFFF
+    if negative { Real { high: TOP - 1 - high, low: 0x1FFFF - low } } else { Real { high: TOP + high, low } }
+}
+
+/// Whether `t` goes on with `word` at `at`, in any case. `word` is in capitals.
+fn has_word(t: [u8], at: u64, word: str) -> bool {
+    if at + word.len() > t.len() { return false }
+    let w = std.bytes.of_str(word)
+    for k in 0..w.len() { if upper(t[at + k]) != w[k] { return false } }
+    true
+}
+
+/// Reads the exponent after `t[at]`, which is an `e` or `p`. 0 if no digits follow.
+fn exponent(t: [u8], at: u64) -> i64 {
+    let k = at + 1
+    let minus = k < t.len() && t[k] == '-'
+    if k < t.len() && (t[k] == '-' || t[k] == '+') { k += 1 }
+    let n: i64 = 0
+    while k < t.len() && is_digit(t[k]) {
+        if n < 1000000000000 { n = n * 10 + (t[k] - '0').to_i64() }
+        k += 1
+    }
+    if minus { 0 - n } else { n }
+}
+
+fn hex_digit(c: u8) -> u64 {
+    if is_digit(c) { return (c - '0').to_u64() }
+    let u = upper(c)
+    if u >= 'A' && u <= 'F' { (u - 'A').to_u64() + 10 } else { 16 }
+}
+
+fn Real.read(t: [u8]) -> Real {
+    let at: u64 = 0
+    while at < t.len() && (t[at] == ' ' || (t[at] >= 9 && t[at] <= 13)) { at += 1 }
+    let negative = at < t.len() && t[at] == '-'
+    if at < t.len() && (t[at] == '-' || t[at] == '+') { at += 1 }
+    if has_word(t, at, "INF") { return Real.infinity(negative) }
+    if has_word(t, at, "NAN") { return Real { high: if negative { 1 } else { 2 }, low: 0 } }
+    if has_word(t, at, "0X") {
+        let first = at + 2
+        if first < t.len() && t[first] == '.' { first += 1 }
+        if first < t.len() && hex_digit(t[first]) < 16 { return read_hex(t, at + 2, negative) }
+    }
+    let from = at
+    while at < t.len() && t[at] == '0' { at += 1 }
+    // Up to 19 digits fit in a word, which is nearly every number there is.
+    let n: u64 = 0
+    let count: u64 = 0
+    let power: i64 = 0
+    let start = at
+    let any = at > from
+    let point = false
+    while at < t.len() {
+        let c = t[at]
+        if c == '.' && !point {
+            point = true
+        } else if is_digit(c) {
+            any = true
+            if point { power -= 1 }
+            if count < 19 { n = n * 10 + (c - '0').to_u64() }
+            if count > 0 || c != '0' { count += 1 }
+        } else {
+            break
+        }
+        at += 1
+    }
+    if !any { return NOT_A_NUMBER }
+    if at < t.len() && (t[at] == 'e' || t[at] == 'E') { power += exponent(t, at) }
+    if count == 0 { return Real.pack(false, 0, 0) }
+    if count > 19 || power > 19 || power < -19 { return read_long(t[start..at], count, power, negative) }
+    let zeros = std.u64.leading_zeros(n)
+    let m = n << zeros
+    let e = 0 - zeros.to_i64()
+    if power == 0 { return Real.round(negative, m, e, false, false) }
+    let ten: u64 = 1
+    for _ in 0..(if power < 0 { 0 - power } else { power }) { ten = ten * 10 }
+    if power > 0 {
+        let w = std.u64.mul_wide(m, ten)
+        // The product has 127 bits or fewer, and `hi` isn't 0 because the top bit of `m` is set.
+        let shift = std.u64.leading_zeros(w.hi)
+        let high = if shift == 0 { w.hi } else { (w.hi << shift) | (w.lo >> (64 - shift)) }
+        let low = w.lo << shift
+        return Real.round(negative, high, e + 64 - shift.to_i64(), low >= TOP, low << 1 != 0)
+    }
+    divide(negative, m, e, ten)
+}
+
+/// `m * 2^e / by`, one bit after the other.
+@overflow(wrap)
+fn divide(negative: bool, m: u64, e: i64, by: u64) -> Real {
+    let shift = std.u64.leading_zeros(by)
+    let d = by << shift
+    let left = m
+    let power = e + shift.to_i64()
+    let carry = false
+    if left < d {
+        carry = left >= TOP
+        left = left << 1
+        power -= 1
+    }
+    // Now 1 <= left / d < 2. `carry` is the bit above `left`.
+    let q: u64 = 0
+    let half = false
+    for k in 0..65u64 {
+        let bit = carry || left >= d
+        if bit { left -= d }
+        if k < 64 { q = (q << 1) | (if bit { 1 } else { 0 }) } else { half = bit }
+        carry = left >= TOP
+        left = left << 1
+    }
+    Real.round(negative, q, power - 63, half, carry || left != 0)
+}
+
+fn read_hex(t: [u8], from: u64, negative: bool) -> Real {
+    let at = from
+    let m: u64 = 0
+    let e: i64 = 0
+    let half = false
+    let more = false
+    let point = false
+    let full = false
+    while at < t.len() {
+        let c = t[at]
+        if c == '.' && !point {
+            point = true
+        } else {
+            let x = hex_digit(c)
+            if x == 16 { break }
+            if point { e -= 4 }
+            for k in 0..4u64 {
+                let bit = (x >> (3 - k)) & 1
+                if m < TOP {
+                    m = (m << 1) | bit
+                } else {
+                    // One bit past the fraction decides how to round.
+                    if full { more = more || bit == 1 } else { half = bit == 1 }
+                    full = true
+                    e += 1
+                }
+            }
+        }
+        at += 1
+    }
+    if m == 0 { return Real.pack(false, 0, 0) }
+    if at < t.len() && upper(t[at]) == 'P' { e += exponent(t, at) }
+    let zeros = std.u64.leading_zeros(m)
+    Real.round(negative, m << zeros, e - zeros.to_i64(), half, more)
+}
+
+/// More digits than this can't change how a number is rounded, except by not being zero.
+const DIGITS: u64 = 12000
+
+/// The general case, with whole numbers of any size, lowest 32 bits first.
+@inline(never)
+fn read_long(t: [u8], count: u64, power: i64, negative: bool) -> Real {
+    if count.to_i64() + power > 5000 { return Real.infinity(negative) }
+    if count.to_i64() + power < -5000 { return Real.pack(false, 0, 0) }
+    let n: Vec<u32> = []
+    let used: u64 = 0
+    let more = false
+    for c in t {
+        if !is_digit(c) || (used == 0 && c == '0') { continue }
+        if used < DIGITS { times(mut n, 10, (c - '0').to_u32()) } else { more = more || c != '0' }
+        used += 1
+    }
+    let e10 = power
+    if used > DIGITS { e10 += (used - DIGITS).to_i64() }
+    if more {
+        times(mut n, 10, 1)
+        e10 -= 1
+    }
+    let d: Vec<u32> = [1]
+    if e10 >= 0 { for _ in 0..e10 { times(mut n, 10, 0) } } else { for _ in 0..(0 - e10) { times(mut d, 10, 0) } }
+    // Bring both to the same number of bits, then divide bit by bit.
+    let high = bits(n)
+    let low = bits(d)
+    let e = high.to_i64() - low.to_i64()
+    if high < low { shift_up(mut n, low - high) } else { shift_up(mut d, high - low) }
+    if compare_long(n, d) < 0 {
+        shift_up(mut n, 1)
+        e -= 1
+    }
+    let q: u64 = 0
+    let half = false
+    for k in 0..65u64 {
+        let bit = compare_long(n, d) >= 0
+        if bit { subtract(mut n, d) }
+        if k < 64 { q = (q << 1) | (if bit { 1 } else { 0 }) } else { half = bit }
+        shift_up(mut n, 1)
+    }
+    Real.round(negative, q, e - 63, half, !n.is_empty())
+}
+
+fn times(mut n: Vec<u32>, by: u64, plus: u32) {
+    let carry = plus.to_u64()
+    for k in 0..n.len() {
+        let x = n[k].to_u64() * by + carry
+        n[k] = (x & 0xFFFFFFFF).to_u32()
+        carry = x >> 32
+    }
+    if carry > 0 { n.push(carry.to_u32()) }
+}
+
+fn bits(n: Vec<u32>) -> u64 { n.len() * 32 - (std.u64.leading_zeros(n[n.len() - 1].to_u64()) - 32) }
+
+fn shift_up(mut n: Vec<u32>, by: u64) {
+    if n.is_empty() || by == 0 { return }
+    let part = by % 32
+    if part > 0 { times(mut n, 1u64 << part, 0) }
+    let whole = by / 32
+    if whole == 0 { return }
+    let old = n.len()
+    for _ in 0..whole { n.push(0) }
+    for k in 1..=old { n[old + whole - k] = n[old - k] }
+    for k in 0..whole { n[k] = 0 }
+}
+
+/// Both without zeros at the top.
+fn compare_long(a: Vec<u32>, b: Vec<u32>) -> i32 {
+    if a.len() != b.len() { return sign(a.len(), b.len()) }
+    for k in 1..=a.len() {
+        let x = a[a.len() - k]
+        let y = b[a.len() - k]
+        if x != y { return if x < y { -1 } else { 1 } }
+    }
+    0
+}
+
+/// `a - b`, where `b` isn't larger.
+fn subtract(mut a: Vec<u32>, b: Vec<u32>) {
+    let borrow: u64 = 0
+    for k in 0..a.len() {
+        let x = 0x100000000 + a[k].to_u64() - borrow - (if k < b.len() { b[k].to_u64() } else { 0 })
+        a[k] = (x & 0xFFFFFFFF).to_u32()
+        borrow = 1 - (x >> 32)
+    }
+    while !a.is_empty() && a[a.len() - 1] == 0 { a.truncate(a.len() - 1) }
+}
+
+/// Where a file name's endings such as `.tar.gz` begin. A name never consists of endings alone.
+fn endings(t: [u8]) -> u64 {
+    let from = t.len()
+    let at = t.len()
+    while at > 1 {
+        at -= 1
+        let c = t[at]
+        if c == '.' {
+            if at + 1 >= t.len() || !(is_letter(t[at + 1]) || t[at + 1] == '~') { break }
+            from = at
+        } else if !(is_letter(c) || is_digit(c) || c == '~') {
+            break
+        }
+    }
+    from
+}
+
+/// Names that begin with a dot come before all others.
+fn rank(t: [u8]) -> u64 {
+    if t.is_empty() { return 0 }
+    if t[0] != '.' { return 4 }
+    if t.len() == 1 { return 1 }
+    if t.len() == 2 && t[1] == '.' { return 2 }
+    3
+}
+
+/// The order of one character in the part before a number: `~`, the end or a digit, letters, the rest.
+fn weight(t: [u8], at: u64) -> u64 {
+    if at >= t.len() { return 1 }
+    let c = t[at]
+    if c == '~' { 0 } else if is_digit(c) { 1 } else if is_letter(c) { c.to_u64() } else { c.to_u64() + 256 }
+}
+
+fn compare_parts(a: [u8], b: [u8]) -> i32 {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        while (i < a.len() && !is_digit(a[i])) || (j < b.len() && !is_digit(b[j])) {
+            let c = sign(weight(a, i), weight(b, j))
+            if c != 0 { return c }
+            i += 1
+            j += 1
+        }
+        while i < a.len() && a[i] == '0' { i += 1 }
+        while j < b.len() && b[j] == '0' { j += 1 }
+        let x = i
+        let y = j
+        while i < a.len() && is_digit(a[i]) { i += 1 }
+        while j < b.len() && is_digit(b[j]) { j += 1 }
+        let c = sign(i - x, j - y)
+        if c == 0 { c = compare_bytes(a[x..i], b[y..j]) }
+        if c != 0 { return c }
+    }
+    0
+}
+
+fn compare_versions(a: [u8], b: [u8]) -> i32 {
+    let c = sign(rank(a), rank(b))
+    if c != 0 { return c }
+    c = compare_parts(a[..endings(a)], b[..endings(b)])
+    if c != 0 { c } else { compare_parts(a, b) }
+}
+
+test "numbers with many digits" {
+    let one = Real.read(b"1")
+    let near = Real.read(b"1.0000000000000000001")
+    assert near.high == one.high && near.low == one.low + 1
+    let same = Real.read(b"100000000000000000000000000e-26")
+    assert same.high == one.high && same.low == one.low
+    let half = Real.read(b"0x.8")
+    let other = Real.read(b"5e-1")
+    assert half.high == other.high && half.low == other.low
+    assert Real.read(b"-1").high < Real.read(b"0").high && Real.read(b"1e5000").high == Real.read(b"inf").high
+}

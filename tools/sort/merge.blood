@@ -1,0 +1,328 @@
+/// `-m`: merges files that are in order already, a block of each at a time. If they aren't in order,
+/// the result isn't either, but it is the same as the original's.
+namespace sort
+
+/// How much of each file is kept in memory, unless a line is longer.
+const BLOCK: u64 = 65536
+
+/// A file being merged. `head` is its next line, in `data`.
+struct Source { name: kit.Span, fd: i32, data: std.bytes.Bytes, have: u64, more: bool, head: Item, done: bool }
+
+/// Goes to the next line, which starts at `at`.
+fn Source.step(mut s: Source, at: u64, names: [u8], job: Job) needs { kit.Io } {
+    let from = at
+    let checked = at
+    loop {
+        let to = std.bytes.find_byte(s.data, checked, s.have, job.end)
+        if to < s.have {
+            s.head = Item.new(s.data, kit.Span { from, to }, job)
+            return
+        }
+        if !s.more {
+            if from == s.have {
+                s.done = true
+                return
+            }
+            s.data.set(s.have, job.end)
+            s.have += 1
+            continue
+        }
+        // Keep the unfinished line and read on.
+        if from > 0 {
+            s.data.copy_within(0, from, s.have - from)
+            s.have -= from
+            from = 0
+        }
+        checked = s.have
+        if s.have + 1 >= s.data.len() { s.data.resize(std.num.max(s.data.len() * 2, BLOCK), 0) }
+        try {
+            let top = s.data.len() - 1
+            let got = kit.read(s.fd, mut s.data.slice_mut(s.have, top))?
+            s.have += got
+            s.more = got > 0
+        } catch {
+            std.os.Errno { code } => quit_file("read failed: ", if s.name.from == s.name.to { b"-"[..] } else { s.name.of(names) }, code)
+        }
+    }
+}
+
+/// Whether the next line of file `a` goes before that of file `b`.
+@inline
+fn goes_first(sources: [Source], a: u64, b: u64, job: Job) -> bool {
+    if sources[a].done { return false }
+    if sources[b].done { return true }
+    let x = sources[a].head
+    let y = sources[b].head
+    if x.code != y.code { return x.code < y.code }
+    let c = compare_between(sources[a].data, x, sources[b].data, y, job)
+    if c != 0 { c < 0 } else { a < b }
+}
+
+const EMPTY: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// Lets file `k` compete again after its next line changed. `tree[0]` is the file whose line comes
+/// first, and the others are the losers of the comparisons on the way there.
+@inline
+fn seat(mut tree: [u64], sources: [Source], k: u64, job: Job) {
+    let best = k
+    let node = (k + tree.len()) / 2
+    while node > 0 {
+        let other = tree[node]
+        if other == EMPTY {
+            tree[node] = best
+            return
+        }
+        if goes_first(sources, other, best, job) {
+            tree[node] = best
+            best = other
+        }
+        node = node / 2
+    }
+    tree[0] = best
+}
+
+fn merge_files(names: [u8], files: [kit.Span], job: Job, threads: u64, target: Target, args: [u8]) needs { kit.Io, std.tasks.Tasks } {
+    if threads > 1 && !target.given && merge_wide(names, files, job, threads, target.sink) { return }
+    let sources: Vec<Source> = []
+    let tree: Vec<u64> = []
+    for at in files {
+        let name = if at.from == at.to { b"-"[..] } else { at.of(names) }
+        let s = Source { name: at, fd: open_input(name, "open failed: "), data: std.bytes.Bytes.new(), have: 0, more: true, head: Item { code: 0, place: 0 }, done: false }
+        s.step(0, names, job)
+        sources.push(move s)
+        tree.push(EMPTY)
+    }
+    // An output that is also an input has to wait until everything was read.
+    let held = std.bytes.Bytes.new()
+    let hold = target.given
+    if !hold { target.open(args, REPLACE) }
+    for k in 0..files.len() { seat(mut tree, sources, k, job) }
+    let out = std.bytes.Bytes.zeroed(BLOCK)
+    let used: u64 = 0
+    let short = true
+    // The last line written, for `-u`.
+    let last = std.bytes.Bytes.new()
+    let any = false
+    loop {
+        let k = tree[0]
+        if sources[k].done { break }
+        let line = sources[k].head.line(sources[k].data, job.end)
+        let drop = false
+        if job.unique {
+            let old = Item { code: 0, place: 0 }
+            if any { old = Item.new(last, kit.Span { from: 0, to: last.len() - 1 }, job) }
+            drop = any && old.code == sources[k].head.code && compare_between(last, old, sources[k].data, sources[k].head, job) == 0
+            if !drop {
+                last.clear()
+                last.push_bytes(sources[k].data.view_range(line.from, line.to + 1))
+                any = true
+            }
+        }
+        if !drop {
+            if hold { held.push_bytes(sources[k].data.view_range(line.from, line.to + 1)) } else { put_line(sources[k].data, line, mut out.slice_mut(0, out.len()), mut used, mut short, target.sink) }
+        }
+        sources[k].step(line.to + 1, names, job)
+        seat(mut tree, sources, k, job)
+    }
+    if hold {
+        target.open(args, REPLACE)
+        target.sink.put_short(held)
+    } else {
+        finish(out, used, short, target.sink)
+    }
+}
+
+/// About how many bytes of the result one thread merges at a time. Small, to stay near the original's memory.
+const SLICE: u64 = 65536
+
+/// One input of a wide merge. Its last line may lack a line end.
+@derive(Copy)
+struct Reel { fd: i32, size: u64 }
+
+/// Reads `fd` from `from` to `to` to the end of `into`.
+fn append(fd: i32, from: u64, to: u64, mut into: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
+    let start = into.len()
+    into.resize(start + to - from, 0)
+    let have: u64 = 0
+    while from + have < to {
+        let top = into.len()
+        let got = kit.read_at(fd, mut into.slice_mut(start + have, top), from + have)?
+        // The file got shorter.
+        if got == 0 { break }
+        have += got
+    }
+    into.truncate(start + have)
+}
+
+/// Finds the first line of `r` that starts at `at` or later, or exactly at `at` if `exact`. Puts it at
+/// the end of `into` with a line end, and returns where it starts in the file, and where the next one does.
+fn Reel.line(r: Reel, at: u64, exact: bool, end: u8, mut into: std.bytes.Bytes) -> kit.Span needs { std.os.Libc } fails { std.os.Errno } {
+    let base = into.len()
+    // The byte before tells whether a line starts here.
+    let from = if exact || at == 0 { at } else { at - 1 }
+    let have: u64 = 0
+    let step: u64 = 512
+    let start: Option<u64> = if exact || at == 0 { .Some(0) } else { .None }
+    loop {
+        let to = std.num.min(from + have + step, r.size)
+        append(r.fd, from + have, to, mut into)?
+        let old = have
+        have = into.len() - base
+        let text = into.view_range(base, base + have)
+        if start.is_none() {
+            let k = std.bytes.find_byte(text, old, have, end)
+            if k < have { start = .Some(k + 1) }
+        }
+        let over = from + have >= r.size || have == old
+        if start is .Some(s) {
+            let k = std.bytes.find_byte(text, std.num.max(s, if old > s { old } else { s }), have, end)
+            if k < have || over {
+                let size = k - s
+                into.copy_within(base, base + s, size)
+                into.truncate(base + size)
+                into.push_byte(end)
+                return kit.Span { from: from + s, to: std.num.min(from + k + 1, r.size) }
+            }
+        } else if over {
+            into.truncate(base)
+            return kit.Span { from: r.size, to: r.size }
+        }
+        step = step * 4
+    }
+}
+
+/// Where the first line of `r` starts that doesn't go before `cut`, a line of `pool`.
+fn Reel.search(r: Reel, pool: [u8], cut: Item, job: Job) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    // Lines before `low` go before the cut, and those from `high` on don't. Both are starts of lines.
+    let low: u64 = 0
+    let high = r.size
+    let text = std.bytes.Bytes.new()
+    while low < high {
+        text.clear()
+        let line = r.line((low + high) / 2, false, job.end, mut text)?
+        if line.from >= high {
+            text.clear()
+            line = r.line(low, true, job.end, mut text)?
+        }
+        let x = Item.new(text, kit.Span { from: 0, to: text.len() - 1 }, job)
+        let before = if x.code != cut.code { x.code < cut.code } else { compare_between(text, x, pool, cut, job) < 0 }
+        if before { low = line.to } else { high = line.from }
+    }
+    low
+}
+
+/// Merges large files on several threads, a slice of the result each, if every one of them is in
+/// order. Returns false without having written anything if that can't be done.
+fn merge_wide(names: [u8], files: [kit.Span], job: Job, threads: u64, sink: Sink) -> bool needs { kit.Io, std.tasks.Tasks } {
+    if files.len() > 64 { return false }
+    // More need more memory than the original.
+    let threads = std.num.min(threads, 6)
+    let reels: Vec<Reel> = []
+    let total: u64 = 0
+    for at in files {
+        if is_dash(at.of(names)) || at.from == at.to { return drop_reels(reels) }
+        let fd = open_input(at.of(names), "open failed: ")
+        let st = std.sys.stat_of(0, 0)
+        if (try std.os.Libc.fstat(fd, mut st)).is_err() || !kit.is_regular(st) {
+            let _ = kit.Sys.close(fd)
+            return drop_reels(reels)
+        }
+        let r = Reel { fd, size: std.sys.stat_size(st).to_u64() }
+        reels.push(r)
+        total += r.size
+    }
+    if total < kit.LARGE { return drop_reels(reels) }
+    let file: u64 = 0
+    try {
+        for k in 0..reels.len() {
+            file = k
+            if check_wide(reels[k].fd, 0, reels[k].size, job, false, threads)?.is_some() { return drop_reels(reels) }
+        }
+        let pieces = total / SLICE + 1
+        let pool = std.bytes.Bytes.new()
+        let lines: Vec<kit.Span> = []
+        for k in 0..reels.len() {
+            file = k
+            let count = reels[k].size / (SLICE / 2) + 1
+            for n in 0..count {
+                let from = pool.len()
+                let _ = reels[k].line(reels[k].size / count * n, false, job.end, mut pool)?
+                if pool.len() > from { lines.push(kit.Span { from, to: pool.len() - 1 }) }
+            }
+        }
+        let two = !Level.first().is_last(job)
+        let samples: Vec<Cut> = []
+        for line in lines { samples.push(Cut.new(pool, line, job, two)) }
+        let cuts = spread(pool, mut samples, pieces, job, two)
+        write_wide(pool, reels, cuts, job, threads, sink)?
+    } catch {
+        std.os.Errno { code } => quit_file("read failed: ", files[file].of(names), code)
+    }
+    true
+}
+
+fn drop_reels(reels: [Reel]) -> bool needs { kit.Io } {
+    for r in reels { let _ = kit.Sys.close(r.fd) }
+    false
+}
+
+fn write_wide(pool: [u8], reels: [Reel], cuts: [Cut], job: Job, threads: u64, sink: Sink) needs { kit.Io, std.tasks.Tasks } fails { std.os.Errno } {
+    let pieces = cuts.len() + 1
+    let claimed = std.sync.Atomic.new(0u64)
+    let turn = std.sync.Atomic.new(0u64)
+    // An error of reading, or of writing if negative.
+    let failed = std.sync.Atomic.new(0i32)
+    let done = std.tasks.run_workers(threads) { _ =>
+        let text = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.zeroed(SLICE + SLICE / 2)
+        let items: Vec<Item> = []
+        let spare: Vec<Item> = []
+        loop {
+            // Asked before taking a piece: others wait for the turn of every piece that was taken.
+            if failed.load(.Relaxed) != 0 { break }
+            let p = claimed.fetch_add(1, .Relaxed)
+            if p >= pieces { break }
+            let code = 0i32
+            text.clear()
+            items.clear()
+            try {
+                for r in reels {
+                    let from = if p == 0 { 0u64 } else { r.search(pool, cuts[p - 1].item, job)? }
+                    let to = if p + 1 == pieces { r.size } else { r.search(pool, cuts[p].item, job)? }
+                    if from < to {
+                        append(r.fd, from, to, mut text)?
+                        if !text.is_empty() && text.byte(text.len() - 1) != job.end { text.push_byte(job.end) }
+                    }
+                }
+            } catch {
+                std.os.Errno { code: c } => { code = c }
+            }
+            let at: u64 = 0
+            while at < text.len() {
+                let to = std.bytes.find_byte(text, at, text.len(), job.end)
+                items.push(Item.new(text, kit.Span { from: at, to }, job))
+                at = to + 1
+            }
+            while spare.len() < items.len() { spare.push(Item { code: 0, place: 0 }) }
+            sort_items(text, mut items, mut spare, job)
+            let used = copy_items(text, items, job, mut out)
+            kit.wait_for(turn, p)
+            if failed.load(.Relaxed) == 0 {
+                if code == 0 {
+                    try {
+                        kit.write_all(1, out.view_range(0, used))?
+                    } catch {
+                        std.os.Errno { code: c } => { code = 0 - c }
+                    }
+                }
+                failed.store(code, .Relaxed)
+            }
+            turn.store(p + 1, .Release)
+        }
+        0u8
+    }
+    let _ = done.len()
+    let code = failed.load(.Relaxed)
+    if code < 0 { give_up(sink, "write failed: ", 0 - code) }
+    if code > 0 { fail std.os.Errno { code } }
+}

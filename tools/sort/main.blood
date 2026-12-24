@@ -1,0 +1,538 @@
+/// `sort [OPTION]... [FILE]...`: writes the lines of all files in order.
+///
+/// Supports every option of the original except `--debug`, `--help` and `--version`: `-b -d -f -g -i
+/// -M -h -n -R -r -V` (also inside `-k`), `-c -C -k -m -o -s -S -t -T -u -z`, `--files0-from
+/// --random-source --sort --parallel --batch-size --compress-program`, their long names, and the old
+/// `+POS -POS` keys. Lines are held in memory and never in temporary files, so `-S`, `-T`,
+/// `--batch-size` and `--compress-program` are checked but change nothing. Text is read in the C
+/// locale: one byte is one character.
+namespace sort
+
+fn quit(message: [u8]) needs { kit.Io } {
+    kit.complain(message)
+    kit.Sys.exit(2)
+}
+
+fn quit_file(what: str, name: [u8], code: i32) needs { kit.Io } {
+    let m = kit.phrase_plain(what, kit.quote(name, false))
+    m.push_str(": ")
+    m.push_str(kit.reason(code))
+    quit(m)
+}
+
+fn is_dash(name: [u8]) -> bool { name.len() == 1 && name[0] == '-' }
+
+/// Reads digits at `at`, after blanks and a `+`. A number that is too large becomes the largest one.
+fn read_number(t: [u8], mut at: u64) -> Option<u64> {
+    let k = at
+    while k < t.len() && (t[k] == ' ' || (t[k] >= 9 && t[k] <= 13)) { k += 1 }
+    if k < t.len() && t[k] == '+' { k += 1 }
+    let from = k
+    let n: u64 = 0
+    while k < t.len() && is_digit(t[k]) {
+        let d = (t[k] - '0').to_u64()
+        n = if n > (std.u64.MAX - d) / 10 { std.u64.MAX } else { n * 10 + d }
+        k += 1
+    }
+    if k == from { return .None }
+    at = k
+    .Some(n)
+}
+
+fn field_number(t: [u8], mut at: u64, what: str) -> u64 needs { kit.Io } {
+    let from = at
+    if read_number(t, mut at) is .Some(n) { return n }
+    let m = std.bytes.Bytes.new()
+    m.push_str(what)
+    m.push_str(": invalid count at start of ")
+    m.push_bytes(kit.quote_value(t[from..]))
+    quit(m)
+    0
+}
+
+fn bad_field(what: str, spec: [u8]) needs { kit.Io } {
+    let m = std.bytes.Bytes.new()
+    m.push_str(what)
+    quit(kit.phrase_value(m.to_str() ?? "", spec, "", ""))
+}
+
+/// Sets what one letter asks for. `last` says whether it stands after the end of a key.
+fn Key.set(mut k: Key, c: u8, last: bool, both: bool) -> bool {
+    match c {
+        'b' => {
+            if both || !last { k.skip_first = true }
+            if both || last { k.skip_last = true }
+        }
+        'd' => { k.dictionary = true }
+        'f' => { k.fold = true }
+        'i' => { k.printable = true }
+        'r' => { k.reverse = true }
+        'g' => { k.kinds |= 1 }
+        'h' => { k.kinds |= 2 }
+        'M' => { k.kinds |= 4 }
+        'n' => { k.kinds |= 8 }
+        'R' => { k.kinds |= 16 }
+        'V' => { k.kinds |= 32 }
+        _ => return false,
+    }
+    true
+}
+
+fn read_letters(t: [u8], mut at: u64, mut k: Key, last: bool) { while at < t.len() && k.set(t[at], last, false) { at += 1 } }
+
+/// `-k FIRST[.CHAR][LETTERS][,LAST[.CHAR][LETTERS]]`
+fn read_key(t: [u8]) -> Key needs { kit.Io } {
+    let k = Key {}
+    let at: u64 = 0
+    k.first = field_number(t, mut at, "invalid number at field start")
+    if k.first == 0 { bad_field("field number is zero: invalid field specification ", t) }
+    if at < t.len() && t[at] == '.' {
+        at += 1
+        k.first_char = field_number(t, mut at, "invalid number after '.'")
+        if k.first_char == 0 { bad_field("character offset is zero: invalid field specification ", t) }
+    }
+    read_letters(t, mut at, mut k, false)
+    if at < t.len() && t[at] == ',' {
+        at += 1
+        k.last = field_number(t, mut at, "invalid number after ','")
+        if k.last == 0 { bad_field("field number is zero: invalid field specification ", t) }
+        if at < t.len() && t[at] == '.' {
+            at += 1
+            k.last_char = field_number(t, mut at, "invalid number after '.'")
+        }
+        read_letters(t, mut at, mut k, true)
+    }
+    if at < t.len() { bad_field("stray character in field spec: invalid field specification ", t) }
+    k
+}
+
+fn plus(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }
+
+/// The start of a key in its old form, `+FIELD[.CHAR][LETTERS]`, which counts from 0.
+fn read_old_start(t: [u8]) -> Option<Key> {
+    let k = Key {}
+    let at: u64 = 1
+    if t.len() < 2 || t[0] != '+' || !is_digit(t[1]) { return .None }
+    let field = read_number(t, mut at) ?? 0
+    k.first = plus(field, 1)
+    if at < t.len() && t[at] == '.' {
+        at += 1
+        if at >= t.len() || !is_digit(t[at]) { return .None }
+        k.first_char = plus(read_number(t, mut at) ?? 0, 1)
+    }
+    read_letters(t, mut at, mut k, false)
+    if at < t.len() { return .None }
+    // The largest number stands for the start of the line, whatever character follows it.
+    if field == std.u64.MAX {
+        k.first = 1
+        k.first_char = 1
+    }
+    .Some(k)
+}
+
+/// The end in its old form, `-FIELD[.CHAR][LETTERS]`: the first field or character left out.
+fn read_old_end(t: [u8], mut k: Key) needs { kit.Io } {
+    let at: u64 = 1
+    k.last = read_number(t, mut at) ?? 0
+    if at < t.len() && t[at] == '.' {
+        at += 1
+        k.last_char = field_number(t, mut at, "invalid number after '.'")
+    }
+    if k.last_char > 0 || k.last == 0 { k.last = plus(k.last, 1) }
+    read_letters(t, mut at, mut k, true)
+    if at < t.len() { bad_field("stray character in field spec: invalid field specification ", t) }
+}
+
+/// Complains about an option's value: `invalid`, `invalid suffix in` or `too large`.
+fn bad_size(option: str, value: [u8], what: u8) needs { kit.Io } {
+    let m = std.bytes.Bytes.new()
+    m.push_str(if what == 0 { "invalid " } else if what == 1 { "invalid suffix in " } else { "" })
+    m.push_str(option)
+    m.push_str(" argument ")
+    m.push_bytes(kit.quote_value(value))
+    if what == 2 { m.push_str(" too large") }
+    kit.complain(m)
+}
+
+/// Reads a plain count. On a mistake, complains and returns `None`.
+fn count_of(option: str, value: [u8]) -> Option<u64> needs { kit.Io } {
+    let at: u64 = 0
+    let n = read_number(value, mut at)
+    if n.is_none() {
+        bad_size(option, value, 0)
+    } else if at < value.len() {
+        bad_size(option, value, 1)
+        return .None
+    }
+    n
+}
+
+fn check_buffer(value: [u8]) needs { kit.Io } {
+    let at: u64 = 0
+    if read_number(value, mut at) is .Some(n) {
+        let rest = value[at..]
+        let power: u64 = 1
+        if rest.len() == 1 {
+            power = match rest[0] {
+                'b' | '%' => 0,
+                'k' | 'K' => 1,
+                'm' | 'M' => 2,
+                'g' | 'G' => 3,
+                't' | 'T' => 4,
+                'P' => 5,
+                'E' => 6,
+                'Z' => 7,
+                'Y' => 8,
+                'R' => 9,
+                'Q' => 10,
+                _ => 99,
+            }
+        }
+        if rest.len() > 1 || power == 99 {
+            bad_size("-S", value, 1)
+            kit.Sys.exit(2)
+        }
+        if n == std.u64.MAX || (n > 0 && (power > 6 || n > std.u64.MAX >> (10 * power))) {
+            bad_size("-S", value, 2)
+            kit.Sys.exit(2)
+        }
+        return
+    }
+    bad_size("-S", value, 0)
+    kit.Sys.exit(2)
+}
+
+fn check_batch(value: [u8]) needs { kit.Io } {
+    let most = [0u64; 2]
+    // How many files may be open. Three are taken already.
+    let _ = try kit.Sys.getrlimit(7, mut most)
+    let limit = most[0] - std.num.min(3, most[0])
+    if count_of("--batch-size", value) is .Some(n) {
+        if n >= 2 && n <= limit { return }
+        let m = std.bytes.Bytes.new()
+        if n < 2 {
+            bad_size("--batch-size", value, 0)
+            m.push_str("minimum --batch-size argument is '2'")
+        } else {
+            bad_size("--batch-size", value, 2)
+            m.push_str("maximum --batch-size argument with current rlimit is ")
+            m.push_u64(limit)
+        }
+        kit.complain(m)
+    }
+    kit.Sys.exit(2)
+}
+
+/// Complains about options that can't go together: `options '-gn' are incompatible`.
+fn clash(letters: [u8]) needs { kit.Io } {
+    let m = std.bytes.Bytes.new()
+    m.push_str("options '-")
+    m.push_bytes(letters)
+    m.push_str("' are incompatible")
+    quit(m)
+}
+
+/// Settles what a key compares, or complains if it asks for two things at once.
+fn Key.settle(mut k: Key) needs { kit.Io } {
+    let kinds = k.kinds
+    let numeric: u64 = 0
+    for bit in 0..4u8 { if kinds & (1u8 << bit) != 0 { numeric += 1 } }
+    if numeric + (if kinds & 48 != 0 || k.dictionary || k.printable { 1 } else { 0 }) > 1 {
+        let m = std.bytes.Bytes.new()
+        if k.dictionary { m.push_byte('d') }
+        if k.fold { m.push_byte('f') }
+        if kinds & 1 != 0 { m.push_byte('g') }
+        if kinds & 2 != 0 { m.push_byte('h') }
+        if k.printable && !k.dictionary { m.push_byte('i') }
+        if kinds & 4 != 0 { m.push_byte('M') }
+        if kinds & 8 != 0 { m.push_byte('n') }
+        if kinds & 16 != 0 { m.push_byte('R') }
+        if kinds & 32 != 0 { m.push_byte('V') }
+        clash(m)
+    }
+    k.kind = if kinds & 8 != 0 { .Number } else if kinds & 1 != 0 { .General } else if kinds & 2 != 0 { .Human } else if kinds & 4 != 0 { .Month } else if kinds & 16 != 0 { .Random } else if kinds & 32 != 0 { .Version } else { .Text }
+}
+
+/// The files to read, as places in `text`.
+struct Input { text: std.bytes.Bytes, names: kit.Few<kit.Span> }
+
+fn next_item(mut walk: kit.Walk, text: [u8]) -> kit.Item needs { kit.Io } {
+    walk.next(text, b"bcCdfghik:mMno:rRsS:t:T:uVy:z", [
+        kit.Long { name: "ignore-leading-blanks", takes: .Nothing, code: 'b' },
+        kit.Long { name: "check", takes: .Maybe, code: 1 },
+        kit.Long { name: "compress-program", takes: .Value, code: 2 },
+        kit.Long { name: "debug", takes: .Nothing, code: 3 },
+        kit.Long { name: "dictionary-order", takes: .Nothing, code: 'd' },
+        kit.Long { name: "ignore-case", takes: .Nothing, code: 'f' },
+        kit.Long { name: "files0-from", takes: .Value, code: 4 },
+        kit.Long { name: "general-numeric-sort", takes: .Nothing, code: 'g' },
+        kit.Long { name: "ignore-nonprinting", takes: .Nothing, code: 'i' },
+        kit.Long { name: "key", takes: .Value, code: 'k' },
+        kit.Long { name: "merge", takes: .Nothing, code: 'm' },
+        kit.Long { name: "month-sort", takes: .Nothing, code: 'M' },
+        kit.Long { name: "numeric-sort", takes: .Nothing, code: 'n' },
+        kit.Long { name: "human-numeric-sort", takes: .Nothing, code: 'h' },
+        kit.Long { name: "version-sort", takes: .Nothing, code: 'V' },
+        kit.Long { name: "random-sort", takes: .Nothing, code: 'R' },
+        kit.Long { name: "random-source", takes: .Value, code: 5 },
+        kit.Long { name: "sort", takes: .Value, code: 6 },
+        kit.Long { name: "output", takes: .Value, code: 'o' },
+        kit.Long { name: "reverse", takes: .Nothing, code: 'r' },
+        kit.Long { name: "stable", takes: .Nothing, code: 's' },
+        kit.Long { name: "batch-size", takes: .Value, code: 7 },
+        kit.Long { name: "buffer-size", takes: .Value, code: 'S' },
+        kit.Long { name: "field-separator", takes: .Value, code: 't' },
+        kit.Long { name: "temporary-directory", takes: .Value, code: 'T' },
+        kit.Long { name: "unique", takes: .Nothing, code: 'u' },
+        kit.Long { name: "zero-terminated", takes: .Nothing, code: 'z' },
+        kit.Long { name: "parallel", takes: .Value, code: 8 },
+        kit.Long { name: "help", takes: .Nothing, code: 9 },
+        kit.Long { name: "version", takes: .Nothing, code: 10 },
+    ], 2)
+}
+
+/// Remembers an option's value that may be given twice only if it stays the same.
+fn once(mut old: Option<kit.Span>, new: Option<kit.Span>, text: [u8], complaint: str) needs { kit.Io } {
+    if old is .Some(a) && new is .Some(b) && a.of(text) != b.of(text) { quit(std.bytes.of_str(complaint)) }
+    old = new
+}
+
+fn run() -> u8 needs { kit.Io, std.tasks.Tasks } {
+    let args = kit.Args.load()
+    let text = args.text()
+    let job = Job { keys: kit.Few.new(Key {}) }
+    let files = kit.Few.new(kit.Span { from: 0, to: 0 })
+    let shared = Key {}
+    let check: u8 = 0
+    let merge = false
+    let output: Option<kit.Span> = .None
+    let list: Option<kit.Span> = .None
+    let source: Option<kit.Span> = .None
+    let packer: Option<kit.Span> = .None
+    let threads: u64 = 8
+    // Then everything after the first file is a file.
+    let ordered = kit.has_env(b"POSIXLY_CORRECT\0")
+    let walk = kit.Walk.start(text)
+    loop {
+        match next_item(mut walk, text) {
+            .Operand { at } => {
+                let name = at.of(text)
+                if !walk.ended && !(ordered && files.len() > 0) && read_old_start(name) is .Some(old) {
+                    let key = old
+                    if walk.at + 1 < text.len() && text[walk.at] == '-' && is_digit(text[walk.at + 1]) {
+                        let to = std.bytes.find_byte(text, walk.at, text.len(), 0)
+                        read_old_end(text[walk.at..to], mut key)
+                        walk.at = to + 1
+                    }
+                    job.keys.push(key)
+                } else {
+                    files.push(at)
+                }
+            }
+            .End => break,
+            .Opt { code, value } => {
+                let v = if value is .Some(span) { span.of(text) } else { text[0..0] }
+                match code {
+                    1 | 'c' | 'C' => {
+                        let want: u8 = 'c'
+                        if code == 'C' { want = 'C' }
+                        if value.is_some() {
+                            if kit.choose(v, ["quiet", "silent", "diagnose-first"]) is .Some(k) {
+                                if k < 2 { want = 'C' }
+                            } else {
+                                kit.bad_choice(v, "--check", ["quiet', 'silent", "diagnose-first"], 1)
+                            }
+                        }
+                        if check != 0 && check != want { clash(b"cC") }
+                        check = want
+                    }
+                    2 => once(mut packer, value, text, "multiple compress programs specified"),
+                    3 => quit(b"this rebuild has no '--debug'"),
+                    4 => { list = value }
+                    5 => once(mut source, value, text, "multiple random sources specified"),
+                    6 => {
+                        let words = ["general-numeric", "human-numeric", "month", "numeric", "random", "version"]
+                        if kit.choose(v, words) is .Some(k) { let _ = shared.set(b"ghMnRV"[k], false, true) } else { kit.bad_choice(v, "--sort", words, 1) }
+                    }
+                    7 => check_batch(v),
+                    8 => {
+                        if count_of("--parallel", v) is .Some(n) {
+                            if n == 0 { quit(b"number in parallel must be nonzero") }
+                            threads = std.num.min(n, 8)
+                        } else {
+                            kit.Sys.exit(2)
+                        }
+                    }
+                    'k' => { job.keys.push(read_key(v)) }
+                    'm' => { merge = true }
+                    'o' => once(mut output, value, text, "multiple output files specified"),
+                    's' => { job.stable = true }
+                    'S' => check_buffer(v),
+                    't' => {
+                        if v.is_empty() { quit(b"empty tab") }
+                        let c = v[0].to_i32()
+                        if v.len() == 2 && v[0] == '\\' && v[1] == '0' { c = 0 } else if v.len() > 1 { quit(kit.phrase_value("multi-character tab ", v, "", "")) }
+                        if job.tab >= 0 && job.tab != c { quit(b"incompatible tabs") }
+                        job.tab = c
+                    }
+                    'u' => { job.unique = true }
+                    'y' => {
+                        // Old and without effect. Its value is optional: only a number in an argument of its own counts.
+                        let digits = true
+                        for c in v { digits = digits && is_digit(c) }
+                        if value is .Some(span) && !digits && text[span.from - 1] == 0 { walk.at = span.from }
+                    }
+                    'T' => {}
+                    'z' => { job.end = 0 }
+                    _ => { let _ = shared.set(code, false, true) }
+                }
+            }
+        }
+    }
+    let input = Input { text: std.bytes.Bytes.new(), names: kit.Few.new(kit.Span { from: 0, to: 0 }) }
+    let named = text
+    if list is .Some(at) {
+        if files.len() > 0 {
+            kit.complain(kit.phrase("extra operand ", files.at(0).of(text), "", ""))
+            let _ = try kit.write_all(2, b"file operands cannot be combined with --files0-from\n")
+            kit.advise(2)
+        }
+        read_names(at.of(text), mut input)
+        files = input.names
+        named = input.text
+    }
+    job.reverse = shared.reverse
+    let global = shared
+    global.reverse = false
+    if job.keys.len() == 0 && global.has_options() { job.keys.push(shared) }
+    let random = false
+    for k in 0..job.keys.len() {
+        let key = job.keys.at(k)
+        if !key.has_options() {
+            let own = key
+            key = shared
+            key.first = own.first
+            key.first_char = own.first_char
+            key.last = own.last
+            key.last_char = own.last_char
+        }
+        key.settle()
+        if key.kind == .Random { random = true }
+        job.keys.put(k, key)
+    }
+    if check != 0 {
+        if files.len() > 1 {
+            let m = kit.phrase("extra operand ", files.at(1).of(named), " not allowed with -", "")
+            m.push_byte(check)
+            quit(m)
+        }
+        if output.is_some() { clash(if check == 'c' { b"co"[..] } else { b"Co"[..] }) }
+    }
+    if random { read_salt(if source is .Some(at) { at.of(text) } else { b"/dev/urandom"[..] }, mut job.salt) }
+    if check != 0 { return check_order(if files.len() > 0 { files.at(0).of(named) } else { b"-"[..] }, job, check == 'c', threads) }
+    for name in files.all() {
+        if !is_dash(name.of(named)) {
+            let code = kit.unreadable(name.of(named))
+            if code != 0 { quit_file("cannot read: ", name.of(named), code) }
+        }
+    }
+    let sink = Sink { name: std.bytes.Bytes.new() }
+    if output is .Some(at) { sink.name = kit.quote(at.of(text), false) } else { sink.name.push_str("'standard output'") }
+    let to = Target { sink, file: if output is .Some(at) { at } else { kit.Span { from: 0, to: 0 } }, given: output.is_some() }
+    // Opened now to find out whether that works, but emptied only after reading, as it may be an input.
+    to.open(text, 0x41)
+    if files.len() == 0 { files.push(kit.Span { from: 0, to: 0 }) }
+    if merge {
+        merge_files(named, files.all(), job, threads, to, text)
+    } else if files.len() == 1 {
+        let name = files.at(0).of(named)
+        sort_one(if name.is_empty() { b"-"[..] } else { name }, job, threads, to, text)
+    } else {
+        sort_all(named, files.all(), job, threads, to, text)
+    }
+    0
+}
+
+/// Write only, create, empty.
+const REPLACE: i32 = 0x241
+
+/// Where the output goes: standard output, or a file that is opened once everything was read.
+struct Target { sink: Sink, file: kit.Span, given: bool }
+
+/// Makes the file standard output. `flags` are for opening it.
+fn Target.open(t: Target, text: [u8], flags: i32) needs { kit.Io } {
+    if !t.given { return }
+    try {
+        let fd = kit.open(t.file.of(text), flags)?
+        let _ = kit.Sys.dup2(fd, 1)?
+        let _ = kit.Sys.close(fd)
+    } catch {
+        std.os.Errno { code } => quit_file("open failed: ", t.file.of(text), code)
+    }
+}
+
+/// `--files0-from`: reads names that end with a NUL.
+fn read_names(name: [u8], mut input: Input) needs { kit.Io } {
+    try {
+        let fd = if is_dash(name) { 0i32 } else { kit.open(name, 0)? }
+        let have: u64 = 0
+        loop {
+            if input.text.len() < have + 4096 { input.text.resize(input.text.len() * 2 + 8192, 0) }
+            let top = input.text.len() - 1
+            let got = kit.read(fd, mut input.text.slice_mut(have, top))?
+            if got == 0 { break }
+            have += got
+        }
+        input.text.truncate(have)
+    } catch {
+        std.os.Errno { code } => {
+            // Only reading fails with this one.
+            if code == 21 { quit(kit.phrase("cannot read file names from ", name, "", "")) }
+            quit_file("open failed: ", name, code)
+        }
+    }
+    let at: u64 = 0
+    let number: u64 = 0
+    while at < input.text.len() {
+        let to = std.bytes.find_byte(input.text, at, input.text.len(), 0)
+        number += 1
+        if to == at {
+            let m = kit.quote(name, false)
+            m.push_byte(':')
+            m.push_u64(number)
+            m.push_str(": invalid zero-length file name")
+            quit(m)
+        }
+        if is_dash(input.text.view_range(at, to)) {
+            quit(kit.phrase("when reading file names from standard input, no file name of ", b"-", " allowed", ""))
+        }
+        input.names.push(kit.Span { from: at, to })
+        at = to + 1
+    }
+    if number == 0 { quit(kit.phrase("no input from ", name, "", "")) }
+}
+
+/// `-R` mixes 16 bytes of `--random-source`, or of the system's, into every hash.
+fn read_salt(name: [u8], mut salt: [u8]) needs { kit.Io } {
+    try {
+        let fd = kit.open(name, 0)?
+        let have: u64 = 0
+        while have < 16 {
+            let got = kit.read(fd, mut salt[have..16])?
+            if got == 0 { quit(kit.phrase("", name, ": end of file", "")) }
+            have += got
+        }
+    } catch {
+        std.os.Errno { code } => {
+            if code == 21 { quit(kit.phrase("", name, ": read error: ", kit.reason(code))) }
+            quit_file("open failed: ", name, code)
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys, std.tasks.PoolTasks } {
+        kit.finish(run())
+        0
+    }
+}

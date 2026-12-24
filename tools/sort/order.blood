@@ -1,0 +1,429 @@
+/// Putting lines in order. Large inputs are cut into pieces that follow each other in the result, so
+/// that every thread can sort and write its own.
+namespace sort
+
+/// Where the result goes. `name` is what messages call it.
+struct Sink { name: std.bytes.Bytes }
+
+fn give_up(s: Sink, what: str, code: i32) needs { kit.Io } {
+    let m = std.bytes.Bytes.new()
+    m.push_str(what)
+    m.push_bytes(s.name)
+    m.push_str(": ")
+    m.push_str(kit.reason(code))
+    kit.complain(m)
+    kit.complain(b"write error")
+    kit.Sys.exit(2)
+}
+
+/// Writes all of a short result. The original notices a failure there only when it closes its output.
+fn Sink.put_short(s: Sink, data: [u8]) needs { kit.Io } {
+    if data.len() > 4096 { return s.put(data) }
+    try {
+        kit.write_all(1, data)?
+    } catch {
+        std.os.Errno { code } => give_up(s, "fflush failed: ", code)
+    }
+}
+
+fn Sink.put(s: Sink, data: [u8]) needs { kit.Io } {
+    try {
+        kit.write_all(1, data)?
+    } catch {
+        std.os.Errno { code } => give_up(s, "write failed: ", code)
+    }
+}
+
+/// Copies `text[line]` and the line end after it to `out[used..]`.
+@inline
+fn copy_line(mut out: [u8], used: u64, text: [u8], line: kit.Span) -> u64 {
+    let size = line.to + 1 - line.from
+    if size <= 64 && line.from + 64 <= text.len() && used + 64 <= out.len() {
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(text, line.from), mut out, used)
+        if size > 32 { std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(text, line.from + 32), mut out, used + 32) }
+    } else {
+        let _ = std.slice.copy_bytes(mut out[used..used + size], text[line.from..line.to + 1])
+    }
+    used + size
+}
+
+/// What a code stands for: eight bytes of a key from `depth` on. Key number `keys.len()` is the whole line.
+@derive(Copy)
+struct Level { key: u64, depth: u64 = 0 }
+
+fn Level.first() -> Level { Level { key: 0 } }
+
+/// Whether nothing is left to compare after this level's key.
+fn Level.is_last(l: Level, job: Job) -> bool { l.key >= job.keys.len() || (l.key + 1 == job.keys.len() && (job.unique || job.stable)) }
+
+/// Whether longer keys of this level can be compared eight bytes at a time.
+fn Level.is_deep(l: Level, job: Job) -> bool { l.key == job.keys.len() || (job.keys.at(l.key).kind == .Text && job.keys.at(l.key).is_whole()) }
+
+/// What a line's whole key is at a level.
+@inline
+fn Level.part(l: Level, text: [u8], line: kit.Span, job: Job) -> kit.Span { if l.key == job.keys.len() { line } else { find(text, line, job.keys.at(l.key), job.tab) } }
+
+/// The code of a line at a level. `odd` says that the key ends there but with a NUL, which looks like its end.
+@inline
+fn Level.code(l: Level, text: [u8], line: kit.Span, job: Job, mut odd: bool) -> Code {
+    let whole = l.key == job.keys.len()
+    let key = if whole { Key { reverse: job.reverse } } else { job.keys.at(l.key) }
+    let part = l.part(text, line, job)
+    part.from = std.num.min(part.from + l.depth, part.to)
+    let c = code_of(part.of(text), key, job)
+    if !c.exact && part.to - part.from <= 8 { odd = true }
+    if key.reverse { c.bits = ~c.bits }
+    c
+}
+
+/// Takes the place of a line that `-u` drops.
+const DROPPED: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// Sorts by code. Items are dealt out by the highest bits in which their codes differ, through
+/// `spare`, until few are left. Without a large enough `spare` this takes longer.
+fn sort_codes(mut items: [Item], mut spare: [Item]) {
+    if items.len() <= 20 {
+        for k in 1..items.len() {
+            let x = items[k]
+            let j = k
+            while j > 0 && items[j - 1].code > x.code {
+                items[j] = items[j - 1]
+                j -= 1
+            }
+            items[j] = x
+        }
+        return
+    }
+    if spare.len() < items.len() {
+        items.sort_unstable_by(|a: Item, b: Item| -> std.Ordering { a.code.cmp(b.code) })
+        return
+    }
+    let first = items[0].code
+    let differ: u64 = 0
+    for x in items { differ |= x.code ^ first }
+    if differ == 0 { return }
+    let top = 64 - std.u64.leading_zeros(differ)
+    if items.len() < 1024 { deal_few(mut items, mut spare, top) } else { deal_many(mut items, mut spare, top) }
+}
+
+@inline(never)
+fn deal_few(mut items: [Item], mut spare: [Item], top: u64) {
+    let ends = [0u32; 65]
+    deal(mut items, mut spare, mut ends, std.num.min(top, 6), top)
+}
+
+@inline(never)
+fn deal_many(mut items: [Item], mut spare: [Item], top: u64) {
+    let ends = [0u32; 1025]
+    deal(mut items, mut spare, mut ends, std.num.min(top, 10), top)
+}
+
+/// Deals `items` out by the `bits` bits of their codes below bit `top`. `ends` has a place for each value and one more.
+@inline(always) @overflow(wrap)
+fn deal(mut items: [Item], mut spare: [Item], mut ends: [u32], bits: u64, top: u64) {
+    let shift = top - bits
+    let low = (1u64 << bits) - 1
+    for x in items { ends[((x.code >> shift) & low) + 1] += 1 }
+    for k in 0..low { ends[k + 1] += ends[k] }
+    // Now `ends[v]` is where the items with the value `v` start. Dealing moves it to where they end.
+    for x in items {
+        let v = (x.code >> shift) & low
+        spare[ends[v].to_u64()] = x
+        ends[v] += 1
+    }
+    for k in 0..items.len() { items[k] = spare[k] }
+    if shift == 0 { return }
+    let from: u64 = 0
+    for v in 0..=low {
+        let to = ends[v].to_u64()
+        if to - from > 1 { sort_codes(mut items[from..to], mut spare[from..to]) }
+        from = to
+    }
+}
+
+/// Sorts `items`, whose codes are those of `Item.new`. Afterwards the codes may be different, and
+/// with `-u` only one line of each kind still has its place.
+fn sort_items(text: [u8], mut items: [Item], mut spare: [Item], job: Job) { sort_level(text, mut items, mut spare, Level.first(), job) }
+
+fn sort_level(text: [u8], mut items: [Item], mut spare: [Item], level: Level, job: Job) {
+    sort_codes(mut items, mut spare)
+    let from: u64 = 0
+    while from < items.len() {
+        let to = from + 1
+        while to < items.len() && items[to].code == items[from].code { to += 1 }
+        if to - from > 1 { settle(text, mut items[from..to], mut spare, level, job) }
+        from = to
+    }
+}
+
+/// Sorts lines whose codes at `level` are equal.
+@inline(never)
+fn settle(text: [u8], mut items: [Item], mut spare: [Item], level: Level, job: Job) {
+    let deep = level.is_deep(job)
+    let exact: u64 = 0
+    for x in items { if x.is_exact() { exact += 1 } }
+    if exact < items.len() {
+        if !deep { return sort_fully(text, mut items, job) }
+        if exact > 0 {
+            // Keys that end here go before longer ones, or after them in reverse.
+            let last = if level.key == job.keys.len() { job.reverse } else { job.keys.at(level.key).reverse }
+            let k: u64 = 0
+            for i in 0..items.len() {
+                if items[i].is_exact() != last {
+                    items.swap(i, k)
+                    k += 1
+                }
+            }
+            settle(text, mut items[..k], mut spare, level, job)
+            return settle(text, mut items[k..], mut spare, level, job)
+        }
+    }
+    if items.len() < 2 { return }
+    let next = Level { key: level.key + 1 }
+    let equal = exact > 0
+    if !equal {
+        // Go on where the first difference between these keys is.
+        let first = level.part(text, items[0].line(text, job.end), job)
+        let depth = first.to - first.from
+        let longest = depth
+        // A key that ends within its code but isn't exact ends with a NUL, which looks like the end of a shorter one.
+        let odd = depth <= level.depth + 8
+        for x in items[1..] {
+            let part = level.part(text, x.line(text, job.end), job)
+            odd = odd || part.to - part.from <= level.depth + 8
+            longest = std.num.max(longest, part.to - part.from)
+            depth = shared_bytes(text, first.from, part.from, std.num.min(depth, part.to - part.from))
+        }
+        equal = depth == longest
+        if odd && !equal { return sort_fully(text, mut items, job) }
+        if !equal { next = Level { key: level.key, depth: std.num.max(depth, level.depth + 8) } }
+    }
+    if equal && level.is_last(job) {
+        if job.unique { return keep_first(mut items) }
+        // Equal whole lines need no order.
+        if level.key < job.keys.len() { items.sort_unstable_by(|a: Item, b: Item| -> std.Ordering { a.place.cmp(b.place) }) }
+        return
+    }
+    let odd = false
+    for k in 0..items.len() {
+        let c = next.code(text, items[k].line(text, job.end), job, mut odd)
+        items[k] = Item { code: c.bits, place: (items[k].place & ~1u64) | (if c.exact { 1 } else { 0 }) }
+    }
+    if odd && next.is_deep(job) { return sort_fully(text, mut items, job) }
+    sort_level(text, mut items, mut spare, next, job)
+}
+
+/// How many bytes from `a` and from `b` on are the same, up to `most`.
+@inline @overflow(wrap)
+fn shared_bytes(text: [u8], a: u64, b: u64, most: u64) -> u64 {
+    let n: u64 = 0
+    while n + 8 <= most {
+        let differ = std.bytes.load_u64_be(text, a + n) ^ std.bytes.load_u64_be(text, b + n)
+        if differ != 0 { return n + std.u64.leading_zeros(differ) / 8 }
+        n += 8
+    }
+    while n < most && text[a + n] == text[b + n] { n += 1 }
+    n
+}
+
+/// Drops all lines but the first of the input.
+fn keep_first(mut items: [Item]) {
+    let first: u64 = 0
+    for k in 1..items.len() {
+        if items[k].place < items[first].place { first = k }
+    }
+    for k in 0..items.len() { if k != first { items[k].place = DROPPED } }
+}
+
+/// Sorts lines by comparing all of their keys, whatever the codes are.
+fn sort_fully(text: [u8], mut items: [Item], job: Job) {
+    for k in 0..items.len() { items[k].place &= ~1u64 }
+    items.sort_unstable_by(|a: Item, b: Item| -> std.Ordering {
+        let c = compare_between(text, a, text, b, job)
+        if c == 0 { a.place.cmp(b.place) } else if c < 0 { .Less } else { .Greater }
+    })
+    if !job.unique { return }
+    let kept: u64 = 0
+    for k in 1..items.len() {
+        if compare_between(text, items[kept], text, items[k], job) == 0 { items[k].place = DROPPED } else { kept = k }
+    }
+}
+
+/// About how many bytes one thread puts in order before they are written.
+const PIECE: u64 = 262144
+
+/// The first line of a piece. `next` is its code at the level after the first key, for keys that are equal.
+@derive(Copy)
+struct Cut { item: Item, next: u64 }
+
+@inline
+fn Cut.new(text: [u8], line: kit.Span, job: Job, two: bool) -> Cut {
+    let item = Item.new(text, line, job)
+    let odd = false
+    Cut { item, next: if two && item.is_exact() { Level { key: 1 }.code(text, line, job, mut odd).bits } else { 0 } }
+}
+
+/// Whether `x` belongs before the piece that starts with `c`.
+@inline
+fn Cut.is_after(c: Cut, text: [u8], x: Cut, job: Job, two: bool) -> bool {
+    if x.item.code != c.item.code { return x.item.code < c.item.code }
+    if two && x.next != c.next && x.item.is_exact() && c.item.is_exact() { return x.next < c.next }
+    if job.unique { compare(text, x.item, c.item, job) < 0 } else { is_before(text, x.item, c.item, job) }
+}
+
+/// Samples lines from all over the text to find where `pieces` pieces of about the same size begin.
+fn choose_cuts(text: [u8], pieces: u64, job: Job) -> Vec<Cut> {
+    let two = !Level.first().is_last(job)
+    let samples: Vec<Cut> = []
+    let count = pieces * 8
+    for k in 0..count {
+        let from = std.bytes.find_byte(text, text.len() / count * k, text.len(), job.end) + 1
+        if from < text.len() { samples.push(Cut.new(text, kit.Span { from, to: std.bytes.find_byte(text, from, text.len(), job.end) }, job, two)) }
+    }
+    spread(text, mut samples, pieces, job, two)
+}
+
+/// Every so many samples in order, so that they cut the text into `pieces`.
+fn spread(text: [u8], mut samples: Vec<Cut>, pieces: u64, job: Job, two: bool) -> Vec<Cut> {
+    samples.sort_unstable_by(|a: Cut, b: Cut| -> std.Ordering {
+        // One line can be sampled twice.
+        if a.item.place == b.item.place { return .Equal }
+        if b.is_after(text, a, job, two) { .Less } else if a.is_after(text, b, job, two) { .Greater } else { .Equal }
+    })
+    let cuts: Vec<Cut> = []
+    if samples.is_empty() { return cuts }
+    for p in 1..pieces { cuts.push(samples[p * samples.len() / pieces]) }
+    cuts
+}
+
+/// The lines of one part of the text, sorted only by piece. Piece `p` is `items[from[p]..from[p + 1]]`.
+struct Share { items: Vec<Item>, from: Vec<u64> }
+
+@overflow(wrap)
+fn share_out(text: [u8], lines: kit.Span, cuts: [Cut], job: Job) -> Share {
+    let count = kit.count(text[lines.from..lines.to], job.end)
+    let items: Vec<Item> = Vec.with_capacity(count)
+    let piece: Vec<u16> = Vec.with_capacity(count)
+    let from: Vec<u64> = []
+    for _ in 0..cuts.len() + 2 { from.push(0) }
+    let two = !Level.first().is_last(job)
+    let at = lines.from
+    while at < lines.to {
+        let line = kit.Span { from: at, to: std.bytes.find_byte(text, at, lines.to, job.end) }
+        let x = Cut.new(text, line, job, two)
+        let low: u64 = 0
+        let size = cuts.len()
+        while size > 0 {
+            let half = size / 2
+            if cuts[low + half].is_after(text, x, job, two) {
+                size = half
+            } else {
+                low += half + 1
+                size -= half + 1
+            }
+        }
+        items.push(x.item)
+        piece.push(low.to_u16())
+        from[low + 1] += 1
+        at = line.to + 1
+    }
+    for p in 1..from.len() { from[p] += from[p - 1] }
+    // Move every line to its piece: whatever is in the way goes on to its own piece next.
+    let next: Vec<u64> = []
+    for p in 0..cuts.len() + 1 { next.push(from[p]) }
+    for p in 0..cuts.len() + 1 {
+        while next[p] < from[p + 1] {
+            let k = next[p]
+            let item = items[k]
+            let to = piece[k]
+            while to.to_u64() != p {
+                let j = next[to.to_u64()]
+                next[to.to_u64()] = j + 1
+                let other = items[j]
+                let there = piece[j]
+                items[j] = item
+                piece[j] = to
+                item = other
+                to = there
+            }
+            items[k] = item
+            next[p] = k + 1
+        }
+    }
+    Share { items, from }
+}
+
+/// Sorts `text`, whose lines are divided into `parts`, on several threads and writes the result.
+fn write_sorted(text: [u8], parts: [kit.Span], job: Job, threads: u64, sink: Sink) needs { kit.Io, std.tasks.Tasks } {
+    let cuts = choose_cuts(text, std.num.min(text.len() / PIECE + 1, 60000), job)
+    let shares = std.tasks.par_map(parts) { lines => share_out(text, lines, cuts, job) }
+    let pieces = cuts.len() + 1
+    let claimed = std.sync.Atomic.new(0u64)
+    let turn = std.sync.Atomic.new(0u64)
+    let failed = std.sync.Atomic.new(0i32)
+    let done = std.tasks.run_workers(threads) { _ =>
+        let out = std.bytes.Bytes.zeroed(PIECE + PIECE / 2)
+        let items: Vec<Item> = []
+        let spare: Vec<Item> = []
+        loop {
+            // Asked before taking a piece: others wait for the turn of every piece that was taken.
+            if failed.load(.Relaxed) != 0 { break }
+            let p = claimed.fetch_add(1, .Relaxed)
+            if p >= pieces { break }
+            items.clear()
+            for s in shares { for x in s.items[s.from[p]..s.from[p + 1]] { items.push(x) } }
+            while spare.len() < items.len() { spare.push(Item { code: 0, place: 0 }) }
+            sort_items(text, mut items, mut spare, job)
+            let used = copy_items(text, items, job, mut out)
+            kit.wait_for(turn, p)
+            if failed.load(.Relaxed) == 0 {
+                try {
+                    kit.write_all(1, out.view_range(0, used))?
+                } catch {
+                    std.os.Errno { code } => failed.store(code, .Relaxed)
+                }
+            }
+            turn.store(p + 1, .Release)
+        }
+        0u8
+    }
+    let _ = done.len()
+    let code = failed.load(.Relaxed)
+    if code != 0 { give_up(sink, "write failed: ", code) }
+}
+
+fn copy_items(text: [u8], items: [Item], job: Job, mut out: std.bytes.Bytes) -> u64 {
+    let used: u64 = 0
+    for item in items {
+        if item.place == DROPPED { continue }
+        let line = item.line(text, job.end)
+        let need = used + line.to + 65 - line.from
+        if need > out.len() { out.resize(std.num.max(need, out.len() * 2), 0) }
+        used = copy_line(mut out.slice_mut(0, out.len()), used, text, line)
+    }
+    used
+}
+
+/// Writes `items` in the order they are in, through `out`.
+fn write_items(text: [u8], items: [Item], job: Job, mut out: [u8], sink: Sink) needs { kit.Io } {
+    let used: u64 = 0
+    let short = true
+    for item in items {
+        if item.place == DROPPED { continue }
+        put_line(text, item.line(text, job.end), mut out, mut used, mut short, sink)
+    }
+    finish(out, used, short, sink)
+}
+
+/// Writes what is left in `out`. `short` says that nothing was written before.
+fn finish(out: [u8], used: u64, short: bool, sink: Sink) needs { kit.Io } { if short { sink.put_short(out[..used]) } else { sink.put(out[..used]) } }
+
+fn put_line(text: [u8], line: kit.Span, mut out: [u8], mut used: u64, mut short: bool, sink: Sink) needs { kit.Io } {
+    let size = line.to + 1 - line.from
+    if used + size > out.len() {
+        sink.put(out[..used])
+        used = 0
+        short = false
+    }
+    if size > out.len() { sink.put(text[line.from..line.to + 1]) } else { used = copy_line(mut out, used, text, line) }
+}

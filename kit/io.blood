@@ -14,6 +14,9 @@ pub shareable extern service Sys {
     fn sched_yield() -> i32 = "sched_yield";
     fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
     fn fcntl(fd: i32, command: i32, ...value: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn access(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "access";
+    /// Fills in the limit that applies now and the highest one allowed.
+    fn getrlimit(resource: i32, mut limits: [u64]) -> i32 fails { std.os.Errno } = "getrlimit";
     fn raise(signal: i32) -> i32 = "raise";
     /// Each entry is a `struct pollfd`: the descriptor, then what to wait for from bit 32, then what happened from bit 48.
     fn poll(mut entries: [u64], milliseconds: i32) -> i32 = "poll";
@@ -92,6 +95,18 @@ pub fn pass(fd: i32, count: u64) -> u64 needs { Io } {
         }
     }
     count - left
+}
+
+/// The error that keeps this program from reading `path`, or 0.
+pub fn unreadable(path: [u8]) -> i32 needs { Sys } {
+    let z: [u8; 4096] = [0; 4096]
+    if !terminated(path, mut z) { return 36 }
+    try {
+        let _ = Sys.access(z, 4)?
+        return 0
+    } catch {
+        std.os.Errno { code } => { return code }
+    }
 }
 
 pub fn write_all(fd: i32, data: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
