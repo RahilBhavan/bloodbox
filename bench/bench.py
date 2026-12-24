@@ -3,6 +3,9 @@ import datetime, json, os, platform, random, runpy, statistics, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = f'{ROOT}/.bench'
+# Output goes to memory. On a disk, its writeback would swamp the tools. It is a real file, because some
+# originals do less work when they notice /dev/null.
+SINK = f'/dev/shm/bloodbox-{os.getpid()}'
 GOALS = {'speed': 10.0, 'startup': 2.0, 'memory': 2.0}   # times better than the original
 ROUNDS = {'big': 15, 'small': 200}
 
@@ -28,7 +31,7 @@ def inputs():
 
 def launch(kind, rounds, commands):
     flat = [part for command in commands for part in ['--', *command]]
-    done = subprocess.run([f'{WORK}/measure', kind, str(rounds), f'{WORK}/out', *flat], capture_output=True, text=True,
+    done = subprocess.run([f'{WORK}/measure', kind, str(rounds), SINK, *flat], capture_output=True, text=True,
                           check=True, env={**os.environ, 'LC_ALL': 'C'})
     runs = [[int(x) for x in line.split()] for line in done.stdout.splitlines()]
     if any(run[4] for run in runs):
@@ -77,7 +80,7 @@ def main():
     cpu = next((line.split(':')[1].strip() for line in open('/proc/cpuinfo') if line.startswith('model name')), 'unknown')
     result = {'tool': name, 'date': datetime.date.today().isoformat(), 'original': version[0] if version else 'unknown',
               'blood': '0.0.21', 'cpu': cpu, 'kernel': platform.release(), 'load_before': round(os.getloadavg()[0], 1),
-              'input': 'synthetic, seed 20261223, 64 MB, warm cache', 'rounds': ROUNDS, 'launch_only': empty, 'binary_kb': os.path.getsize(binary) // 1024,
+              'input': 'synthetic, seed 20261223, 64 MB, warm cache; output to a file in memory', 'rounds': ROUNDS, 'launch_only': empty, 'binary_kb': os.path.getsize(binary) // 1024,
               'goals': GOALS, 'worst_case': worst, 'reached': {goal: worst[goal] >= GOALS[goal] for goal in GOALS}, 'cases': cases}
     with open(f'{ROOT}/bench/results/{name}.json', 'w') as out:
         json.dump(result, out, indent=2)
@@ -86,4 +89,8 @@ def main():
         print(f'{goal}: {worst[goal]}x of {GOALS[goal]}x', 'REACHED' if result['reached'][goal] else 'open')
 
 
-main()
+try:
+    main()
+finally:
+    if os.path.exists(SINK):
+        os.remove(SINK)

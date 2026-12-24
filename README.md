@@ -11,7 +11,7 @@ Each figure is how many times better bloodbox is than the original. **Below 1x m
 <!-- results -->
 | Tool | Speed (goal 10x) | Startup (goal 2x) | Memory (goal 2x) | CPU time | Goals reached |
 |---|---|---|---|---|---|
-| [`wc`](bench/results/wc.json) | 2.18x | 2.09x | 2.32x | 0.56x | 2 of 3 |
+| [`wc`](bench/results/wc.json) | 2.33x | 2.28x | 2.32x | 0.57x | 2 of 3 |
 <!-- /results -->
 
 Inputs are synthetic: 64 MB of text from a fixed seed, read from a warm cache. Each linked file has the machine, versions, options and raw medians. Speed is wall time. CPU time is listed next to it so that extra threads can't pass as efficiency.
@@ -29,7 +29,7 @@ Every tool is its own small Blood package in `tools/NAME`, on top of a shared pa
 
 ## Run it
 
-You need Linux on x86-64-v3, Podman, Python 3.10 or later, a C compiler with a static C library, and `curl`. Bubblewrap is needed to check tools that delete files or signal processes.
+You need Linux on x86-64-v3, Podman, Python 3.10 or later, a C compiler with a static C library, and `curl`. Bubblewrap is needed to check tools that delete files or signal processes. The originals must be the versions named in the results; `./dev originals` builds a container that has them, and `./dev pinned wc` checks there.
 
 ```sh
 git clone https://github.com/RahilBhavan/bloodbox && cd bloodbox

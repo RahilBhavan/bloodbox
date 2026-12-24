@@ -100,7 +100,8 @@ def main():
     failed = 0
     with tempfile.TemporaryDirectory() as folder:
         box = sandbox(folder)
-        if name in RISKY and not box:
+        contained = os.environ.get('BLOODBOX_CONTAINED') == '1'   # already in a throwaway container
+        if name in RISKY and not box and not contained:
             sys.exit(f'{name} is only checked inside bubblewrap, which does not work here.')
         os.mkdir(os.path.join(folder, 'folder'))
         for file, data in FILES.items():

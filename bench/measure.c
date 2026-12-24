@@ -3,8 +3,10 @@
  * `time` leaves the peak at 0. `peak` stops each command as it exits and reads its exact peak from
  * /proc, because the kernel's quick figure (ru_maxrss) can miss a few hundred KB per CPU and counts
  * this program's memory too. Stopping costs time, so the two are never measured together.
+ * Output goes to OUTFILE, which is emptied before the clock starts.
  * With one argument it does nothing, which gives the cost of launching any program. */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -65,6 +67,7 @@ int main(int argc, char **argv) {
             struct timespec a, b;
             struct rusage u;
             memset(&u, 0, sizeof u);
+            if (truncate(argv[3], 0) && errno != ENOENT) return 74;
             clock_gettime(CLOCK_MONOTONIC, &a);
             pid_t pid = traced ? fork() : vfork();
             if (pid < 0) return 71;

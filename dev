@@ -19,7 +19,13 @@ case $cmd in
          podman build -t "$image" -f toolchain/Containerfile .toolchain ;;  # the build verifies the SHA-256
   bench) need; python3 -I bench/bench.py "$name" ;;
   table) python3 -I bench/table.py ;;
-  all) for d in tools/*/; do n=$(basename "$d"); ./dev build "$n"; ./dev check "$n"; done ;;
+  originals) podman build -t bloodbox-originals -f toolchain/Originals toolchain ;;
+  # Checks in a throwaway container that holds pinned originals. It has no network and can only write to /tmp.
+  pinned) need; podman run --rm --network none --cap-drop=all --security-opt no-new-privileges --read-only --tmpfs /tmp \
+            -e BLOODBOX_CONTAINED=1 -v "$PWD:/repo:ro" bloodbox-originals python -I /repo/check.py "$name" "/repo/bin/$name" ;;
+  all) failed=0
+       for d in tools/*/; do n=$(basename "$d"); { ./dev build "$n" && ./dev pinned "$n"; } || { echo "$n failed"; failed=1; }; done
+       exit $failed ;;
   new) need; [ ! -e "tools/$name" ] || { echo "tools/$name exists"; exit 1; }
        mkdir -p "tools/$name"
        printf 'Package {\n    name: "%s"\n    deps: [Dep { name: "kit", allow_ffi: true, caps: [.Env] }]\n    ffi: Ffi {}\n}\n' "$name" > "tools/$name/package.blood"
@@ -30,5 +36,5 @@ case $cmd in
   lint) need; blood lint "tools/$name" kit ;;
   check) need; python3 -I check.py "$name" "bin/$name" "${@:3}" ;;
   guide) blood guide "${2:-list}" ;;
-  *) echo "usage: ./dev setup | new|build|test|lint|check|bench NAME | all | table | guide TOPIC" ;;
+  *) echo "usage: ./dev setup | new|build|test|lint|check|bench NAME | originals | pinned NAME | all | table | guide TOPIC" ;;
 esac
