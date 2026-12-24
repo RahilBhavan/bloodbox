@@ -1,0 +1,61 @@
+/// A list that stays off the heap while it is short.
+namespace kit
+
+const SHORT: u64 = 48
+
+pub struct Few<T> { short: [T; 48], size: u64, long: Vec<T> }
+
+/// `blank` fills the unused places.
+pub fn Few.new<T: std.Copy>(blank: T) -> Few<T> { Few { short: [blank; 48], size: 0, long: [] } }
+
+pub fn Few.len<T: std.Copy>(f: Few<T>) -> u64 { f.size }
+
+@inline
+pub fn Few.all<T: std.Copy>(f: Few<T>) -> [T] { if f.size <= SHORT { f.short[..f.size] } else { f.long.view_of() } }
+
+@inline
+pub fn Few.at<T: std.Copy>(f: Few<T>, k: u64) -> T { if f.size <= SHORT { f.short[k] } else { f.long[k] } }
+
+pub fn Few.put<T: std.Copy>(mut f: Few<T>, k: u64, x: T) { if f.size <= SHORT { f.short[k] = x } else { f.long[k] = x } }
+
+pub fn Few.push<T: std.Copy>(mut f: Few<T>, x: T) {
+    if f.size < SHORT {
+        f.short[f.size] = x
+    } else {
+        if f.size == SHORT {
+            f.long.clear()
+            for k in 0..SHORT { f.long.push(f.short[k].clone()) }
+        }
+        f.long.push(x.clone())
+    }
+    f.size += 1
+}
+
+/// Takes the last one off.
+pub fn Few.pop<T: std.Copy>(mut f: Few<T>) -> T {
+    let k = f.size - 1
+    let x = if f.size <= SHORT { f.short[k].clone() } else { f.long[k].clone() }
+    f.cut(f.size - 1)
+    x
+}
+
+/// Keeps the first `size`.
+pub fn Few.cut<T: std.Copy>(mut f: Few<T>, size: u64) {
+    if f.size > SHORT {
+        if size <= SHORT { for k in 0..size { f.short[k] = f.long[k] } } else { f.long.truncate(size) }
+    }
+    f.size = size
+}
+
+test "a short list that grows and shrinks" {
+    let f: Few<u32> = Few.new(0u32)
+    for k in 0..100u32 { f.push(k) }
+    assert f.len() == 100 && f.at(47) == 47 && f.at(99) == 99
+    f.put(60, 7)
+    assert f.all()[60] == 7
+    f.cut(49)
+    assert f.pop() == 48 && f.pop() == 47 && f.len() == 47
+    f.push(5)
+    f.push(6)
+    assert f.at(47) == 5 && f.at(48) == 6 && f.all().len() == 49
+}

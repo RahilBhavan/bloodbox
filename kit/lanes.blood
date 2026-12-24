@@ -52,11 +52,7 @@ pub fn lanes<W: Work + std.Shareable>(fd: i32, from: u64, to: u64, end: u8, work
             } catch {
                 std.os.Errno { code } => stop.store(code, .Relaxed)
             }
-            let tries: u64 = 0
-            while turn.load(.Acquire) != k {
-                tries += 1
-                if tries > 64 { let _ = Sys.sched_yield() }
-            }
+            wait_for(turn, k)
             if found && stop.load(.Relaxed) == 0 {
                 front.clear()
                 if shared.try_recv() is .Ok(held) {
@@ -78,6 +74,149 @@ pub fn lanes<W: Work + std.Shareable>(fd: i32, from: u64, to: u64, end: u8, work
     let _ = parts.len()
     if shared.try_recv() is .Ok(held) { carry = held }
     std.sync.Channel.release(move shared)
+    let code = stop.load(.Relaxed)
+    if code < 0 {
+        complain(phrase_plain("write error: ", reason(0 - code)))
+        Sys.exit(1)
+    }
+    code
+}
+
+priv fn wait_for(turn: std.sync.Atomic<u64>, k: u64) needs { Sys } {
+    let tries: u64 = 0
+    while turn.load(.Acquire) != k {
+        tries += 1
+        if tries > 64 { let _ = Sys.sched_yield() }
+    }
+}
+
+/// What numbering hands from piece to piece: the next number and the kind of section it is in.
+@derive(Copy)
+pub struct Baton { number: i64, kind: u8 }
+
+/// What a piece does to the numbering: how many lines it holds, how many get a number up to its
+/// last change of section and after it, and the section it ends in.
+@derive(Copy)
+pub struct Tally { lines: u64 = 0, before: u64 = 0, after: u64 = 0, changed: bool = false, kind: u8 }
+
+/// One thread's memory, kept from piece to piece.
+pub struct Desk { notes: std.bytes.Bytes, out: std.bytes.Bytes, matchers: Vec<Matcher> }
+
+pub fn Desk.new() -> Desk { Desk { notes: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), matchers: [] } }
+
+/// Work whose output depends on how many lines came before. Pieces are surveyed at the same time,
+/// pass the number on in order, and are written out at the same time again.
+pub trait Relay {
+    /// Counts what gets a number in `text[lines]` if the piece starts in a section of `kind`.
+    fn survey(w: Self, text: [u8], lines: Span, kind: u8, mut desk: Desk) -> Tally
+    fn advance(w: Self, baton: Baton, tally: Tally) -> Baton
+    /// Puts the result in `desk.out` and returns its size.
+    fn write(w: Self, text: [u8], lines: Span, baton: Baton, tally: Tally, mut desk: Desk) -> u64
+}
+
+/// Like `lanes`, for `Relay` work. `baton` holds the numbering before and after.
+pub fn relay<W: Relay + std.Shareable>(fd: i32, from: u64, to: u64, end: u8, work: W, mut baton: Baton) -> i32 needs { Io, std.tasks.Tasks } {
+    let claimed = std.sync.Atomic.new(0u64)
+    let passed = std.sync.Atomic.new(0u64)
+    let turn = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(0i32)
+    let number = std.sync.Atomic.new(baton.number)
+    let kind = std.sync.Atomic.new(baton.kind)
+    let steps = (to - from + STEP - 1) / STEP
+    let parts = std.tasks.run_workers(LANES) { _ =>
+        let text = std.bytes.Bytes.new()
+        let desk = Desk.new()
+        loop {
+            let k = claimed.fetch_add(1, .Relaxed)
+            if k >= steps || stop.load(.Relaxed) != 0 { break }
+            let lines = NOTHING
+            // Most files stay in one kind of section, so the latest one known is a good guess.
+            let guess = kind.load(.Relaxed)
+            let tally = Tally { kind: guess }
+            try {
+                lines = read_piece(fd, from, to, k, end, mut text)?.lines
+                if lines.from < lines.to { tally = work.survey(text, lines, guess, mut desk) }
+            } catch {
+                std.os.Errno { code } => stop.store(code, .Relaxed)
+            }
+            wait_for(passed, k)
+            let mine = Baton { number: number.load(.Relaxed), kind: kind.load(.Relaxed) }
+            if lines.from < lines.to {
+                if mine.kind != guess { tally = work.survey(text, lines, mine.kind, mut desk) }
+                let next = work.advance(mine, tally)
+                number.store(next.number, .Relaxed)
+                kind.store(next.kind, .Relaxed)
+            }
+            passed.store(k + 1, .Release)
+            let used: u64 = 0
+            if lines.from < lines.to && stop.load(.Relaxed) == 0 { used = work.write(text, lines, mine, tally, mut desk) }
+            wait_for(turn, k)
+            if used > 0 && stop.load(.Relaxed) == 0 {
+                try {
+                    write_all(1, desk.out.view_range(0, used))?
+                } catch {
+                    std.os.Errno { code } => stop.store(0 - code, .Relaxed)
+                }
+            }
+            turn.store(k + 1, .Release)
+        }
+        0u8
+    }
+    let _ = parts.len()
+    baton = Baton { number: number.load(.Relaxed), kind: kind.load(.Relaxed) }
+    let code = stop.load(.Relaxed)
+    if code < 0 {
+        complain(phrase_plain("write error: ", reason(0 - code)))
+        Sys.exit(1)
+    }
+    code
+}
+
+/// Work on bytes, whatever the lines are, that never makes the text longer.
+pub trait Flow {
+    /// Changes the first `size` bytes of `text` in place and returns how many are left.
+    fn change(w: Self, mut text: std.bytes.Bytes, size: u64) -> u64
+    /// Whether `c` is dropped from the start of a piece because the text before it ends with `c` too.
+    fn joins(w: Self, c: u8) -> bool
+}
+
+/// Runs `work` on `fd` from `from` to `to`, in pieces of any bytes. `before` is the last byte that was
+/// printed, or -1. Otherwise like `lanes`.
+pub fn flow<W: Flow + std.Shareable>(fd: i32, from: u64, to: u64, before: i32, work: W) -> i32 needs { Io, std.tasks.Tasks } {
+    let claimed = std.sync.Atomic.new(0u64)
+    let turn = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(0i32)
+    let last = std.sync.Atomic.new(before)
+    let steps = (to - from + STEP - 1) / STEP
+    let parts = std.tasks.run_workers(LANES) { _ =>
+        let text = std.bytes.Bytes.zeroed(STEP + 64)
+        loop {
+            let k = claimed.fetch_add(1, .Relaxed)
+            if k >= steps || stop.load(.Relaxed) != 0 { break }
+            let at = from + k * STEP
+            let size: u64 = 0
+            try {
+                size = fill(fd, mut text, 0, std.num.min(STEP, to - at), at)?
+            } catch {
+                std.os.Errno { code } => stop.store(code, .Relaxed)
+            }
+            if size > 0 { size = work.change(mut text, size) }
+            wait_for(turn, k)
+            if size > 0 && stop.load(.Relaxed) == 0 {
+                let first = text.byte(0)
+                let skip: u64 = if last.load(.Relaxed) == first.to_i32() && work.joins(first) { 1 } else { 0 }
+                last.store(text.byte(size - 1).to_i32(), .Relaxed)
+                try {
+                    write_all(1, text.view_range(skip, size))?
+                } catch {
+                    std.os.Errno { code } => stop.store(0 - code, .Relaxed)
+                }
+            }
+            turn.store(k + 1, .Release)
+        }
+        0u8
+    }
+    let _ = parts.len()
     let code = stop.load(.Relaxed)
     if code < 0 {
         complain(phrase_plain("write error: ", reason(0 - code)))

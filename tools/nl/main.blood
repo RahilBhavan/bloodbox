@@ -1,0 +1,695 @@
+/// `nl [OPTION]... [FILE]...`: prints files with their lines numbered.
+///
+/// Supports every option of the original except `--help` and `--version`: `-b -d -f -h -i -l -n -p
+/// -s -v -w` and their long names, with basic regular expressions for `-b p...`, `-f` and `-h`.
+/// Text is read in the C locale: one byte is one character.
+namespace nl
+
+@derive(Eq, Copy)
+enum Style { All, Text, None, Rule }
+
+@derive(Eq, Copy)
+enum Format { Left, Right, Zeros }
+
+/// The kinds of section, as they index `Job.styles`.
+const HEADER: u8 = 0
+const BODY: u8 = 1
+const FOOTER: u8 = 2
+
+@derive(Copy)
+struct Job {
+    styles: [Style; 3] = [.None, .Text, .None]
+    start: i64 = 1
+    step: i64 = 1
+    /// Of blank lines that follow each other, only every `join`th gets a number.
+    join: u64 = 1
+    width: u64 = 6
+    format: Format = .Right
+    keep: bool = false
+}
+
+/// Where the numbering stands.
+@derive(Copy)
+struct State { number: i64, kind: u8, blanks: u64 = 0, over: bool = false, failed: bool = false }
+
+/// A `Job` and the texts that go with it. `ruled` says that a style is a `Rule`.
+struct Plan { job: Job, gap: [u8; 32], gap_size: u64, mark: [u8; 32], mark_size: u64, long_gap: std.bytes.Bytes, long_mark: std.bytes.Bytes, ruled: bool }
+
+fn Plan.gap_text(p: Plan) -> [u8] { if p.gap_size <= 32 { p.gap[..p.gap_size] } else { p.long_gap.view_of() } }
+fn Plan.mark_text(p: Plan) -> [u8] { if p.mark_size <= 32 { p.mark[..p.mark_size] } else { p.long_mark.view_of() } }
+
+fn Plan.set_mark(mut p: Plan, mark: [u8]) {
+    p.mark_size = mark.len()
+    if mark.len() <= 32 {
+        let _ = std.slice.copy_bytes(mut p.mark[..mark.len()], mark)
+    } else {
+        p.long_mark = std.bytes.Bytes.new()
+        p.long_mark.push_bytes(mark)
+    }
+}
+
+fn Plan.start_mark(mut p: Plan, c: u8) { if p.mark_size <= 32 { p.mark[0] = c } else { p.long_mark.set(0, c) } }
+
+/// Whether the number and the separator fit in one 32-byte block, unless the number is wider than its field.
+fn Plan.narrow(p: Plan) -> bool { p.job.width <= 32 && p.job.width + p.gap_size <= 32 }
+
+/// What a line of `text` does to the section: the kind that starts there, if it is a mark.
+@inline
+fn section(text: [u8], line: kit.Span, mark: [u8]) -> Option<u8> {
+    let size = line.to - line.from
+    if size > 3 * mark.len() { return .None }
+    if size == 0 { return if mark.is_empty() { .Some(HEADER) } else { .None } }
+    if text[line.from] != mark[0] || size % mark.len() != 0 { return .None }
+    let at = line.from
+    while at < line.to {
+        if text[at..at + mark.len()] != mark { return .None }
+        at += mark.len()
+    }
+    .Some(3 - (size / mark.len()).to_u8())
+}
+
+/// The text before a line: the number in its field, and the separator.
+struct Pen { block: [u8; 64], size: u64, first: u64, last: u64, number: i64, ready: bool }
+
+fn Pen.new() -> Pen { Pen { block: [' '; 64], size: 0, first: 0, last: 0, number: 0, ready: false } }
+
+/// Writes `n` in decimal at the end of `digits` and returns where it starts, without its sign.
+fn decimal(mut digits: [u8; 20], n: i64) -> u64 {
+    let rest: u64 = if n < 0 { (0 - (n + 1)).to_u64() + 1 } else { n.to_u64() }
+    let at: u64 = 20
+    loop {
+        at -= 1
+        digits[at] = '0' + (rest % 10).to_u8()
+        rest = rest / 10
+        if rest == 0 { return at }
+    }
+}
+
+/// Makes the block for `n`, for a plan that is `narrow`.
+@inline(never)
+fn Pen.set(mut pen: Pen, plan: Plan, n: i64) {
+    let digits: [u8; 20] = [0; 20]
+    let from = decimal(mut digits, n)
+    let sign: u64 = if n < 0 { 1 } else { 0 }
+    let size = 20 - from + sign
+    let width = std.num.max(plan.job.width, size)
+    pen.block = [if plan.job.format == .Zeros { '0' } else { ' ' }; 64]
+    // Where the digits begin, and where the sign goes.
+    let at = if plan.job.format == .Left { sign } else { width - size + sign }
+    let minus = if plan.job.format == .Zeros { 0 } else { at - sign }
+    if sign == 1 { pen.block[minus] = '-' }
+    for k in from..20 { pen.block[at + k - from] = digits[k] }
+    pen.last = at + 19 - from
+    pen.first = if plan.job.format == .Left { at } else { 0 }
+    let gap = plan.gap_text()
+    for k in 0..gap.len() { pen.block[width + k] = gap[k] }
+    pen.size = width + gap.len()
+    pen.number = n
+    pen.ready = true
+}
+
+/// Goes from `pen.number` to the number after it by changing digits in place, if the field has room.
+@inline @overflow(wrap)
+fn Pen.up(mut pen: Pen) {
+    pen.number += 1
+    let at = pen.last
+    if pen.block[at] < '9' {
+        pen.block[at] += 1
+        return
+    }
+    while pen.block[at] == '9' {
+        pen.block[at] = '0'
+        if at == pen.first {
+            pen.ready = false
+            return
+        }
+        at -= 1
+    }
+    pen.block[at] = if pen.block[at] == ' ' { '1' } else { pen.block[at] + 1 }
+}
+
+/// Writes the number, or only spaces, for a plan that is not `narrow`.
+fn wide(mut out: [u8], mut used: u64, plan: Plan, number: Option<i64>) {
+    let width = plan.job.width
+    let gap = plan.gap_text()
+    let .Some(n) = number else {
+        std.slice.fill(mut out[used..used + width + gap.len()], ' ')
+        used += width + gap.len()
+        return
+    }
+    let digits: [u8; 20] = [0; 20]
+    let from = decimal(mut digits, n)
+    let size = 20 - from
+    let sign: u64 = if n < 0 { 1 } else { 0 }
+    let pad = if width > size + sign { width - size - sign } else { 0 }
+    if plan.job.format == .Right { std.slice.fill(mut out[used..used + pad], ' ') }
+    let at = if plan.job.format == .Right { used + pad } else { used }
+    if sign == 1 { out[at] = '-' }
+    at += sign
+    if plan.job.format == .Zeros {
+        std.slice.fill(mut out[at..at + pad], '0')
+        at += pad
+    }
+    let _ = std.slice.copy_bytes(mut out[at..at + size], digits[from..])
+    at += size
+    if plan.job.format == .Left {
+        std.slice.fill(mut out[at..at + pad], ' ')
+        at += pad
+    }
+    let _ = std.slice.copy_bytes(mut out[at..at + gap.len()], gap)
+    used = at + gap.len()
+}
+
+/// The room a line needs in the output besides its own length.
+fn extra(plan: Plan) -> u64 { std.num.max(plan.job.width, 20) + plan.gap_size + 128 }
+
+/// Whether the rule for sections of `kind` matches a line.
+@inline(never)
+fn matches(rules: [kit.Regex], kind: u8, line: [u8], mut matchers: [kit.Matcher]) -> bool {
+    matchers[kind.to_u64()].matches(rules[kind.to_u64()], line)
+}
+
+@inline @overflow(wrap)
+fn ends_at(text: [u8], at: u64, to: u64) -> u64 {
+    if at + 64 <= text.len() { return kit.mask(text, at, '\n') }
+    let m: u64 = 0
+    for k in at..std.num.min(text.len(), to) { if text[k] == '\n' { m |= 1u64 << (k - at) } }
+    m
+}
+
+/// Prints the lines of `text[lines]` until the end or until `out` has no room for another one, and
+/// returns where it stopped. If `notes` isn't empty, its bits tell which lines get a number.
+@overflow(wrap)
+fn step(text: [u8], lines: kit.Span, plan: Plan, rules: [kit.Regex], notes: [u8], mut matchers: [kit.Matcher], mut s: State, mut pen: Pen, mut out: [u8], mut used: u64) -> u64 {
+    let job = plan.job
+    let mark = plan.mark_text()
+    let narrow = plan.narrow()
+    let room = extra(plan)
+    let blank = job.width + plan.gap_size
+    let style = job.styles[s.kind.to_u64()]
+    let at = lines.from
+    let nth: u64 = 0
+    // The line ends in the 64 bytes from `block`.
+    let block = at
+    let ends = ends_at(text, block, lines.to)
+    while at < lines.to {
+        while ends == 0 {
+            block += 64
+            ends = ends_at(text, block, lines.to)
+        }
+        let line = kit.Span { from: at, to: block + std.u64.trailing_zeros(ends) }
+        let size = line.to - line.from
+        if used + size + room > out.len() { return at }
+        ends &= ends - 1
+        at = line.to + 1
+        if section(text, line, mark) is .Some(kind) {
+            s.kind = kind
+            style = job.styles[kind.to_u64()]
+            if !job.keep {
+                s.number = job.start
+                s.over = false
+            }
+            out[used] = '\n'
+            used += 1
+            nth += 1
+            continue
+        }
+        let numbered = match style {
+            .Text => size > 0,
+            .None => false,
+            .All => {
+                if job.join <= 1 {
+                    true
+                } else if size > 0 {
+                    s.blanks = 0
+                    true
+                } else {
+                    s.blanks += 1
+                    if s.blanks == job.join {
+                        s.blanks = 0
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            .Rule => {
+                if notes.len() > 0 {
+                    notes[nth / 8] & (1u8 << (nth % 8).to_u8()) != 0
+                } else {
+                    matches(rules, s.kind, text[line.from..line.to], mut matchers)
+                }
+            }
+        }
+        nth += 1
+        if numbered {
+            if s.over {
+                s.failed = true
+                return at
+            }
+            if narrow {
+                if !pen.ready || pen.number != s.number { pen.set(plan, s.number) }
+                std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(pen.block, 0), mut out, used)
+                if pen.size > 32 { std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(pen.block, 32), mut out, used + 32) }
+                used += pen.size
+            } else {
+                wide(mut out, mut used, plan, .Some(s.number))
+            }
+            let next = s.number + job.step
+            if (job.step > 0 && next < s.number) || (job.step < 0 && next > s.number) {
+                s.over = true
+                pen.ready = false
+            } else {
+                if job.step == 1 && s.number > 0 && narrow { pen.up() }
+                s.number = next
+            }
+        } else if narrow {
+            std.simd.u8x32.store_slice(std.simd.u8x32.splat(' '), mut out, used)
+            used += blank
+        } else {
+            wide(mut out, mut used, plan, .None)
+        }
+        // A line is copied in blocks of 32 bytes. `room` covers what the last one writes too much.
+        if size <= 128 && line.from + 128 <= text.len() {
+            let k: u64 = 0
+            while k < size {
+                std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(text, line.from + k), mut out, used + k)
+                k += 32
+            }
+        } else {
+            let _ = std.slice.copy_bytes(mut out[used..used + size], text[line.from..line.to])
+        }
+        used += size
+        out[used] = '\n'
+        used += 1
+    }
+    at
+}
+
+/// A `Plan` for several threads.
+struct Team { plan: Plan, rules: Vec<kit.Regex> }
+
+impl kit.Relay for Team {
+    @overflow(wrap)
+    fn survey(w: Team, text: [u8], lines: kit.Span, kind: u8, mut desk: kit.Desk) -> kit.Tally {
+        let mark = w.plan.mark_text()
+        let t = kit.Tally { kind }
+        let style = w.plan.job.styles[kind.to_u64()]
+        let count: u64 = 0
+        let at = lines.from
+        let block = at
+        let ends = ends_at(text, block, lines.to)
+        desk.notes.clear()
+        let bits: u8 = 0
+        let ruled = w.plan.ruled
+        if ruled && desk.matchers.is_empty() { for _ in 0..3 { desk.matchers.push(kit.Matcher.new()) } }
+        while at < lines.to {
+            while ends == 0 {
+                block += 64
+                ends = ends_at(text, block, lines.to)
+            }
+            let line = kit.Span { from: at, to: block + std.u64.trailing_zeros(ends) }
+            ends &= ends - 1
+            at = line.to + 1
+            if section(text, line, mark) is .Some(next) {
+                if !t.changed { t.before = count } else if w.plan.job.keep { t.before += count }
+                count = 0
+                t.changed = true
+                t.kind = next
+                style = w.plan.job.styles[next.to_u64()]
+            } else {
+                let numbered = match style {
+                    .Text => line.to > line.from,
+                    .None => false,
+                    .All => true,
+                    .Rule => matches(w.rules, t.kind, text[line.from..line.to], mut desk.matchers),
+                }
+                if numbered {
+                    count += 1
+                    if ruled { bits |= 1u8 << (t.lines % 8).to_u8() }
+                }
+            }
+            t.lines += 1
+            if ruled && t.lines % 8 == 0 {
+                desk.notes.push_byte(bits)
+                bits = 0
+            }
+        }
+        if ruled { desk.notes.push_byte(bits) }
+        if t.changed { t.after = count } else { t.before = count }
+        t
+    }
+
+    fn advance(w: Team, baton: kit.Baton, tally: kit.Tally) -> kit.Baton {
+        let from = if tally.changed && !w.plan.job.keep { w.plan.job.start } else { baton.number + tally.before.to_i64() * w.plan.job.step }
+        kit.Baton { number: from + tally.after.to_i64() * w.plan.job.step, kind: tally.kind }
+    }
+
+    fn write(w: Team, text: [u8], lines: kit.Span, baton: kit.Baton, tally: kit.Tally, mut desk: kit.Desk) -> u64 {
+        // The widest number in this piece is the first or the last one of a section.
+        let reach = tally.lines.to_i64() * w.plan.job.step
+        let width = w.plan.job.width
+        for n in [baton.number, baton.number + reach, w.plan.job.start, w.plan.job.start + reach] {
+            let digits: [u8; 20] = [0; 20]
+            width = std.num.max(width, 21 - decimal(mut digits, n))
+        }
+        let most = lines.to - lines.from + tally.lines * (width + w.plan.gap_size) + extra(w.plan)
+        if desk.out.len() < most { desk.out.resize(std.num.max(most, 90112), 0) }
+        let s = State { number: baton.number, kind: baton.kind }
+        let pen = Pen.new()
+        let used: u64 = 0
+        let _ = step(text, lines, w.plan, w.rules, desk.notes, mut desk.matchers, mut s, mut pen, mut desk.out.slice_mut(0, desk.out.len()), mut used)
+        used
+    }
+}
+
+/// Ends the program because there is no next number. What came before was printed.
+/// `left` bytes that were read were not used, and are given back.
+fn overflow(fd: i32, left: u64) needs { kit.Io } {
+    try { let _ = std.os.FdAtSys.lseek(fd, 0 - left.to_i64(), 1)? } catch { std.os.Errno { .. } => () }
+    kit.complain(b"line number overflow")
+    kit.Sys.exit(1)
+}
+
+fn work(fd: i32, plan: Plan, rules: [kit.Regex], mut matchers: [kit.Matcher], mut s: State) needs { kit.Io, std.tasks.Tasks } fails { std.os.Errno } {
+    // Small input stays on the stack, because the first heap use costs as much as the rest.
+    let page: [u8; 4097] = [0; 4097]
+    let have: u64 = 0
+    while have < 4096 {
+        let got = kit.read(fd, mut page[have..4096])?
+        if got == 0 { break }
+        have += got
+    }
+    if have == 0 { return }
+    if have == 4096 || !plan.narrow() { return work_large(fd, page[..have], plan, rules, mut matchers, mut s)? }
+    let got_all = have
+    if page[have - 1] != '\n' {
+        page[have] = '\n'
+        have += 1
+    }
+    let out: [u8; 8320] = [0; 8320]
+    let pen = Pen.new()
+    let at: u64 = 0
+    while at < have {
+        let used: u64 = 0
+        at = step(page, kit.Span { from: at, to: have }, plan, rules, std.bytes.of_str(""), mut matchers, mut s, mut pen, mut out, mut used)
+        kit.emit(out[..used])
+        if s.failed { overflow(fd, std.num.max(got_all, at) - at) }
+    }
+}
+
+/// Whether numbering `lines` more lines can't pass the largest or smallest number.
+fn fits(job: Job, s: State, lines: u64) -> bool {
+    let most = 1i64 << 60
+    let small = 1i64 << 20
+    !s.over && lines < 1u64 << 40 && job.step < small && job.step > -small && s.number < most && s.number > -most && job.start < most && job.start > -most
+}
+
+@inline(never)
+fn work_large(fd: i32, start: [u8], plan: Plan, rules: [kit.Regex], mut matchers: [kit.Matcher], mut s: State) needs { kit.Io, std.tasks.Tasks } fails { std.os.Errno } {
+    let st = std.sys.stat_of(0, 0)
+    let _ = std.os.Libc.fstat(fd, mut st)?
+    let size = std.sys.stat_size(st).to_u64()
+    // Joined blank lines can't be counted apart from what came before.
+    if kit.is_regular(st) && size > kit.LARGE && plan.narrow() && plan.job.join <= 1 && fits(plan.job, s, size) {
+        let from = std.os.FdAtSys.lseek(fd, 0, 1)?.to_u64() - start.len()
+        if from + kit.LARGE < size {
+            let baton = kit.Baton { number: s.number, kind: s.kind }
+            let team = Team { plan: plan.clone(), rules: [] }
+            for rule in rules { team.rules.push(rule.clone()) }
+            let code = kit.relay(fd, from, size, '\n', team, mut baton)
+            if code != 0 { fail std.os.Errno { code } }
+            s.number = baton.number
+            s.kind = baton.kind
+            let _ = std.os.FdAtSys.lseek(fd, size.to_i64(), 0)?
+            return
+        }
+    }
+    let data = std.bytes.Bytes.zeroed(131072)
+    let out = std.bytes.Bytes.zeroed(std.num.max(196608, 2 * extra(plan)))
+    data.copy_from_slice(0, start, 0, start.len())
+    let have = start.len()
+    // The first `checked` bytes hold no line end.
+    let checked: u64 = 0
+    let used: u64 = 0
+    let pen = Pen.new()
+    let more = true
+    while more {
+        // Room for one more line end.
+        if have + 1 >= data.len() { data.resize(data.len() * 2, 0) }
+        let top = data.len() - 1
+        let got: u64 = 0
+        try {
+            got = kit.read(fd, mut data.slice_mut(have, top))?
+        } catch {
+            std.os.Errno { code } => {
+                kit.emit(out.view_range(0, used))
+                fail std.os.Errno { code }
+            }
+        }
+        have += got
+        more = got > 0
+        let real = have
+        let whole: u64 = 0
+        if more {
+            if std.bytes.rfind_byte(data.view_range(checked, have), '\n') is .Some(k) { whole = checked + k + 1 }
+        } else if have > 0 {
+            if data.byte(have - 1) != '\n' {
+                data.set(have, '\n')
+                have += 1
+            }
+            whole = have
+        }
+        checked = have
+        let at: u64 = 0
+        while at < whole {
+            at = step(data, kit.Span { from: at, to: whole }, plan, rules, std.bytes.of_str(""), mut matchers, mut s, mut pen, mut out.slice_mut(0, out.len()), mut used)
+            if at < whole || s.failed {
+                if used > 0 { kit.emit(out.view_range(0, used)) } else if !s.failed { out.resize(out.len() * 2, 0) }
+                used = 0
+            }
+            if s.failed { overflow(fd, std.num.max(real, at) - at) }
+        }
+        if whole > 0 {
+            data.copy_within(0, whole, have - whole)
+            have -= whole
+            checked = have
+        }
+    }
+    kit.emit(out.view_range(0, used))
+}
+
+fn next_item(mut walk: kit.Walk, text: [u8]) -> kit.Item needs { kit.Io } {
+    walk.next(text, b"h:b:f:v:i:pl:s:w:n:d:", [
+        kit.Long { name: "header-numbering", takes: .Value, code: 'h' },
+        kit.Long { name: "body-numbering", takes: .Value, code: 'b' },
+        kit.Long { name: "footer-numbering", takes: .Value, code: 'f' },
+        kit.Long { name: "starting-line-number", takes: .Value, code: 'v' },
+        kit.Long { name: "line-increment", takes: .Value, code: 'i' },
+        kit.Long { name: "no-renumber", takes: .Nothing, code: 'p' },
+        kit.Long { name: "join-blank-lines", takes: .Value, code: 'l' },
+        kit.Long { name: "number-separator", takes: .Value, code: 's' },
+        kit.Long { name: "number-width", takes: .Value, code: 'w' },
+        kit.Long { name: "number-format", takes: .Value, code: 'n' },
+        kit.Long { name: "section-delimiter", takes: .Value, code: 'd' },
+        kit.Long { name: "help", takes: .Nothing, code: 'H' },
+        kit.Long { name: "version", takes: .Nothing, code: 'V' },
+    ], 1)
+}
+
+const RANGE: i32 = 34
+const OVERFLOW: i32 = 75
+
+/// Reads a whole number, or ends the program. Past the ends of `min..=max` it is refused, and `cut`
+/// accepts anything above `max` as `max`.
+fn number_of(value: [u8], what: str, min: i64, max: i64, cut: bool) -> i64 needs { kit.Io } {
+    let at: u64 = 0
+    while at < value.len() && (value[at] == ' ' || (value[at] >= 9 && value[at] <= 13)) { at += 1 }
+    let minus = at < value.len() && value[at] == '-'
+    if minus || (at < value.len() && value[at] == '+') { at += 1 }
+    // Counted downwards, because there is one more number below zero than above.
+    let n: i64 = 0
+    let huge = false
+    let good = at < value.len()
+    while at < value.len() {
+        let c = value[at]
+        if c < '0' || c > '9' {
+            good = false
+            break
+        }
+        let digit = (c - '0').to_i64()
+        if n < (std.i64.MIN + digit) / 10 { huge = true } else { n = n * 10 - digit }
+        at += 1
+    }
+    if !minus {
+        if n == std.i64.MIN { huge = true } else { n = 0 - n }
+    }
+    if !good { refuse(value, what, 0) }
+    if cut && !minus && (huge || n > max) { return max }
+    // The original words an impossible value differently from one that is only too large.
+    if huge { refuse(value, what, if minus && min > std.i64.MIN { RANGE } else { OVERFLOW }) }
+    if n < min { refuse(value, what, RANGE) }
+    if n > max { refuse(value, what, OVERFLOW) }
+    n
+}
+
+fn refuse(value: [u8], what: str, code: i32) needs { kit.Io } {
+    kit.complain(kit.phrase_value(what, value, if code == 0 { "" } else { ": " }, if code == 0 { "" } else { kit.reason(code) }))
+    kit.Sys.exit(1)
+}
+
+/// Reads a style for sections of `kind`. False if there is no such style.
+fn style_of(value: [u8], mut plan: Plan, mut rules: [kit.Regex], kind: u8) -> bool needs { kit.Io } {
+    let k = kind.to_u64()
+    let c = if value.is_empty() { 0 } else { value[0] }
+    match c {
+        'a' => { plan.job.styles[k] = .All }
+        't' => { plan.job.styles[k] = .Text }
+        'n' => { plan.job.styles[k] = .None }
+        'p' => add_rule(value[1..], mut plan, mut rules, k),
+        _ => {
+            kit.complain(kit.phrase_value(if kind == HEADER { "invalid header numbering style: " } else if kind == BODY { "invalid body numbering style: " } else { "invalid footer numbering style: " }, value, "", ""))
+            return false
+        }
+    }
+    true
+}
+
+@inline(never)
+fn add_rule(pattern: [u8], mut plan: Plan, mut rules: [kit.Regex], k: u64) needs { kit.Io } {
+    try {
+        rules[k] = kit.Regex.basic(pattern)?
+    } catch {
+        kit.BadPattern { why } => {
+            kit.complain(why)
+            kit.Sys.exit(1)
+        }
+    }
+    plan.job.styles[k] = .Rule
+    plan.ruled = true
+}
+
+fn is_dash(name: [u8]) -> bool { name.len() == 1 && name[0] == '-' }
+
+/// Numbers one file. False if it could not be read.
+fn file(name: [u8], plan: Plan, rules: [kit.Regex], mut matchers: [kit.Matcher], mut s: State) -> bool needs { kit.Io, std.tasks.Tasks } {
+    try {
+        let fd = if is_dash(name) { 0i32 } else { kit.open(name, 0)? }
+        work(fd, plan, rules, mut matchers, mut s)?
+        if fd != 0 { let _ = kit.Sys.close(fd) }
+        true
+    } catch {
+        std.os.Errno { code } => {
+            kit.complain_file(name, code)
+            false
+        }
+    }
+}
+
+/// Whether the arguments may ask for a pattern: a `p` that could begin a style.
+fn may_match(text: [u8]) -> bool {
+    for k in 1..text.len() {
+        if text[k] == 'p' && (text[k - 1] == 0 || text[k - 1] == '=' || text[k - 1] == 'b' || text[k - 1] == 'f' || text[k - 1] == 'h') { return true }
+    }
+    false
+}
+
+/// Patterns take so much memory that clearing it shows in the time to start.
+@inline(never)
+fn run_with_rules(text: [u8]) -> u8 needs { kit.Io, std.tasks.Tasks } {
+    let rules = [kit.Regex.none(), kit.Regex.none(), kit.Regex.none()]
+    let matchers = [kit.Matcher.new(), kit.Matcher.new(), kit.Matcher.new()]
+    run(text, mut rules, mut matchers)
+}
+
+fn run(text: [u8], mut rules: [kit.Regex], mut matchers: [kit.Matcher]) -> u8 needs { kit.Io, std.tasks.Tasks } {
+    let plan = Plan { job: Job {}, gap: [0; 32], gap_size: 1, mark: [0; 32], mark_size: 2, long_gap: std.bytes.Bytes.new(), long_mark: std.bytes.Bytes.new(), ruled: false }
+    plan.gap[0] = '\t'
+    plan.mark[0] = '\\'
+    plan.mark[1] = ':'
+    let empty_at: u64 = 0
+    let good = true
+    let files: u64 = 0
+    let walk = kit.Walk.start(text)
+    let begin = walk
+    loop {
+        match next_item(mut walk, text) {
+            .Operand { .. } => { files += 1 }
+            .End => break,
+            .Opt { code, value } => {
+                let v = if value is .Some(span) { span.of(text) } else { text[0..0] }
+                match code {
+                    'h' => { if !style_of(v, mut plan, mut rules, HEADER) { good = false } }
+                    'b' => { if !style_of(v, mut plan, mut rules, BODY) { good = false } }
+                    'f' => { if !style_of(v, mut plan, mut rules, FOOTER) { good = false } }
+                    'v' => { plan.job.start = number_of(v, "invalid starting line number: ", std.i64.MIN, std.i64.MAX, false) }
+                    'i' => { plan.job.step = number_of(v, "invalid line number increment: ", std.i64.MIN, std.i64.MAX, false) }
+                    'p' => { plan.job.keep = true }
+                    'l' => { plan.job.join = number_of(v, "invalid line number of blank lines: ", 0, std.i64.MAX, true).to_u64() }
+                    'w' => { plan.job.width = number_of(v, "invalid line number field width: ", 1, 2147483647, false).to_u64() }
+                    's' => {
+                        plan.gap_size = v.len()
+                        if v.len() <= 32 {
+                            let _ = std.slice.copy_bytes(mut plan.gap[..v.len()], v)
+                        } else {
+                            plan.long_gap = std.bytes.Bytes.new()
+                            plan.long_gap.push_bytes(v)
+                        }
+                    }
+                    'd' => {
+                        // One byte replaces only the first one of the mark so far. If that is empty, the
+                        // original overwrites its end, and the argument after it becomes part of the mark.
+                        if v.len() != 1 {
+                            plan.set_mark(v)
+                            if value is .Some(span) { empty_at = span.to }
+                        } else if plan.mark_size == 0 {
+                            let next = std.bytes.find_byte(text, empty_at + 1, text.len(), 0)
+                            plan.set_mark(text[empty_at..next])
+                            plan.start_mark(v[0])
+                        } else {
+                            plan.start_mark(v[0])
+                        }
+                    }
+                    'n' => {
+                        if v == b"ln"[..] {
+                            plan.job.format = .Left
+                        } else if v == b"rn"[..] {
+                            plan.job.format = .Right
+                        } else if v == b"rz"[..] {
+                            plan.job.format = .Zeros
+                        } else {
+                            kit.complain(kit.phrase_value("invalid line numbering format: ", v, "", ""))
+                            good = false
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+    if !good { kit.advise(1) }
+    let s = State { number: plan.job.start, kind: BODY }
+    if files == 0 { return if file(b"-", plan, rules, mut matchers, mut s) { 0 } else { 1 } }
+    let status: u8 = 0
+    walk = begin
+    loop {
+        match next_item(mut walk, text) {
+            .Operand { at } => { if !file(at.of(text), plan, rules, mut matchers, mut s) { status = 1 } }
+            .End => break,
+            .Opt { .. } => (),
+        }
+    }
+    status
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys, std.tasks.PoolTasks } {
+        let args = kit.Args.load()
+        let text = args.text()
+        if may_match(text) { kit.finish(run_with_rules(text)) }
+        let no_rules: [kit.Regex; 0] = []
+        let no_matchers: [kit.Matcher; 0] = []
+        kit.finish(run(text, mut no_rules, mut no_matchers))
+        0
+    }
+}
