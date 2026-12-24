@@ -1,0 +1,84 @@
+/// Shell quoting for names in messages, the way the originals print them.
+namespace kit
+
+priv fn is_plain(c: u8, first: bool) -> bool {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { return true }
+    match c {
+        '%' | '+' | ',' | '-' | '.' | '/' | '@' | ']' | '_' | '{' | '}' => true,
+        '#' | '~' => !first,
+        _ => false,
+    }
+}
+
+/// Whether a name with an apostrophe can go in double quotes when it also holds `c`.
+priv fn fits_double(c: u8, first: bool) -> bool {
+    match c {
+        ' ' | '\'' | ':' => true,
+        '#' | '~' => first,
+        '{' | '}' => false,
+        _ => is_plain(c, first),
+    }
+}
+
+/// `name` as a shell would accept it: bare when safe, else in quotes, with `$'\n'` for control bytes.
+/// `always` quotes safe names too.
+pub fn quote(name: [u8], always: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 2)
+    let plain = !always && !name.is_empty()
+    let quotes = false
+    let double_ok = true
+    for i in 0..name.len() {
+        let c = name[i]
+        if c == '\'' { quotes = true }
+        if !fits_double(c, i == 0) { double_ok = false }
+        if !is_plain(c, i == 0) { plain = false }
+    }
+    if name.len() == 1 && (name[0] == '{' || name[0] == '}') { plain = false }
+    if plain {
+        out.push_bytes(name)
+        return out
+    }
+    if quotes && double_ok {
+        out.push_byte('"')
+        out.push_bytes(name)
+        out.push_byte('"')
+        return out
+    }
+    out.push_byte('\'')
+    let escaping = false
+    for i in 0..name.len() {
+        let c = name[i]
+        if c < ' ' || c > '~' {
+            if !escaping { out.push_str("'$$'") }
+            escaping = true
+            out.push_byte('\\')
+            match c {
+                7 => out.push_byte('a'),
+                8 => out.push_byte('b'),
+                9 => out.push_byte('t'),
+                10 => out.push_byte('n'),
+                11 => out.push_byte('v'),
+                12 => out.push_byte('f'),
+                13 => out.push_byte('r'),
+                _ => {
+                    out.push_byte('0' + (c >> 6))
+                    out.push_byte('0' + ((c >> 3) & 7))
+                    out.push_byte('0' + (c & 7))
+                }
+            }
+        } else {
+            if escaping && c != '\'' { out.push_str("''") }
+            escaping = false
+            if c == '\'' { out.push_str("'\\''") } else { out.push_byte(c) }
+        }
+    }
+    out.push_byte('\'')
+    out
+}
+
+test "quotes names like a shell" {
+    assert quote(b"plain.txt", false).to_str()? == "plain.txt"
+    assert quote(b"a b", false).to_str()? == "'a b'"
+    assert quote(b"it's", false).to_str()? == "\"it's\""
+    assert quote(b"a\nb", false).to_str()? == "'a'$$'\\n''b'"
+}

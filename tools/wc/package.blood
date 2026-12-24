@@ -1,5 +1,5 @@
 Package {
     name: "wc"
-    toolchain: "0.0.21"
-    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "kit", allow_ffi: true, caps: [.Env] }]
+    ffi: Ffi {}
 }

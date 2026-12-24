@@ -1,0 +1,4 @@
+Package {
+    name: "kit"
+    ffi: Ffi { symbols: ["open", "stat", "getenv", "close", "_exit"] }
+}

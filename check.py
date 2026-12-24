@@ -1,32 +1,42 @@
-"""Compare a tool with the original on synthetic inputs: check.py NAME BINARY.
+"""Compare a tool with the original on synthetic inputs: check.py NAME BINARY [SEED [ROUNDS]].
 
-Where bubblewrap works, both run with only their temporary folder writable and no network.
+Cases live in cases/NAME.py. Exit code, output and error text must all match. Where bubblewrap
+works, both programs run with only their temporary folder writable and no network.
 """
-import json, os, subprocess, sys, tempfile, time
+import json, os, random, runpy, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FILES = {
-    'plain.txt': b'one two\nthree\n\nfour  five\tsix\n', 'empty.txt': b'', 'no_newline.txt': b'a b\nlast line',
-    'only_newlines.txt': b'\n\n\n', 'long.txt': b'x' * 200_000 + b'\nend\n',
-    'fields.txt': b'a:b:c\nno fields\n::\nx:y\n', 'repeat.txt': b'a\na\nb\na\n',
-    'many.txt': b''.join(b'line %d\n' % i for i in range(50_000)),
-    'log.jsonl': b'\n'.join([
+
+
+def random_text(rng, size, alphabet):
+    return bytes(rng.choices(alphabet, k=size))
+
+
+def files():
+    """Every input, by name. The same bytes every time."""
+    rng = random.Random(1)
+    letters, spaced = b'abcXYZ019', b'ab c\t\n\r\v\f.:,\xa0'
+    made = {
+        'plain.txt': b'one two\nthree\n\nfour  five\tsix\n', 'empty.txt': b'', 'no_newline.txt': b'a b\nlast line',
+        'only_newlines.txt': b'\n\n\n', 'one_newline.txt': b'\n', 'long.txt': b'x' * 200_000 + b'\nend\n',
+        'fields.txt': b'a:b:c\nno fields\n::\nx:y\n:\n:lead\ntrail:\n', 'repeat.txt': b'a\na\nb\na\n\n\nb\nB\nb \n b\n',
+        'many.txt': b''.join(b'line %d\n' % i for i in range(50_000)),
+        'nul.txt': b'a\0b\0\nc\0\0d\n\0', 'names0.txt': b'plain.txt\0empty.txt\0with space.txt\0', 'crlf.txt': b'one\r\ntwo\r\n\r\nthree',
+        'bad_utf8.txt': b'ok\n\xff\xfe\x80 \xc3\n\xe2\x82\n\xed\xa0\x80\nend\xf0', 'utf8.txt': 'naïve café\n日本語 テキスト\n🙂 ok\n'.encode(),
+        'every_byte.bin': bytes(range(256)) * 3, 'random.bin': rng.randbytes(70_000), 'page.txt': b'0123456\n' * 512,
+        'spaces.txt': random_text(rng, 20_000, spaced), 'letters.txt': random_text(rng, 9_000, letters + b'\n\n'),
+        'with space.txt': b'spaced name\n', 'new\nline.txt': b'odd name\n', "quote's.txt": b"it's\n", '-dash.txt': b'dash\n',
+        'large.txt': b''.join(b'%d word%d  tail\n' % (rng.randrange(10 ** 9), i) for i in range(400_000)) + b'no end',
+    }
+    made['log.jsonl'] = b'\n'.join([
         json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'Bash'}, {'type': 'text', 'text': 'tool_use'}]}}).encode(),
         json.dumps({'message': {'content': 'plain text'}}).encode(), b'{broken', b'[]', b'', b'{"message":null}',
-        json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'Read'}, {'type': 'tool_use', 'name': 'Bash'}]}}).encode()]) + b'\n',
-}
-TEXT = [f for f in FILES if f.endswith('.txt')]
-CASES = {
-    'wc': [[flag, f] for flag in ('-l', '-w', '-c') for f in TEXT],
-    'head': [['-n', n, f] for n in ('0', '1', '3') for f in TEXT],
-    'tail': [['-n', n, f] for n in ('0', '1', '3') for f in TEXT],
-    'cut': [['-d:', '-f' + n, f] for n in ('1', '2', '1,3') for f in TEXT],
-    'uniq': [a + [f] for a in ([], ['-c'], ['-d']) for f in TEXT],
-    'sort': [a + [f] for a in ([], ['-r'], ['-u']) for f in TEXT],
-    'grep': [a + ['-F', 'a', f] for a in ([], ['-c'], ['-v'], ['-n']) for f in TEXT],
-    'logs': [['log.jsonl'], ['log.jsonl', 'log.jsonl'], ['empty.txt']],
-}
+        json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'Read'}, {'type': 'tool_use', 'name': 'Bash'}]}}).encode()]) + b'\n'
+    return made
 
+
+FILES = files()
+TEXT = [name for name in FILES if name != 'log.jsonl']
 
 # These can destroy data or signal other processes, so they never run without the sandbox.
 RISKY = {'rm', 'rmdir', 'unlink', 'mv', 'cp', 'dd', 'ln', 'install', 'truncate', 'chmod', 'rsync', 'kill', 'pkill',
@@ -43,37 +53,70 @@ def sandbox(folder):
     return box if works else []
 
 
-def run(command, cwd):
-    start = time.perf_counter()
+def run(command, case, folder):
+    """Runs one case. `<name` in the arguments is standard input from a file, `|name` from a pipe,
+    `>full` writes to a full device, and `NAME=value` before the first other argument sets a variable."""
+    args, env = [], {**os.environ, 'LC_ALL': 'C'}
+    source, piped, out = subprocess.DEVNULL, None, subprocess.PIPE
+    for part in case:
+        if part.startswith('<') and part[1:] in FILES:
+            source = open(os.path.join(folder, part[1:]), 'rb')
+        elif part.startswith('|') and part[1:] in FILES:
+            source, piped = None, FILES[part[1:]]
+        elif part == '>full':
+            out = open('/dev/full', 'wb')
+        elif not args and part.split('=')[0].isupper() and '=' in part:
+            env.update([part.split('=', 1)])
+        else:
+            args.append(part)
     try:
-        done = subprocess.run(command, cwd=cwd, capture_output=True, timeout=10, env={**os.environ, 'LC_ALL': 'C'})
+        done = subprocess.run(command + args, cwd=folder, stdout=out, stderr=subprocess.PIPE, timeout=20, env=env,
+                              **({'input': piped} if piped is not None else {'stdin': source}))
     except subprocess.TimeoutExpired:
-        return 'timeout', b'', 10.0
-    return done.returncode, done.stdout, time.perf_counter() - start
+        return 'timeout', b'', b''
+    finally:
+        for handle in (source, out):
+            if hasattr(handle, 'close'):
+                handle.close()
+    return done.returncode, done.stdout or b'', done.stderr
 
 
 def main():
     name, mine = sys.argv[1], os.path.abspath(sys.argv[2])
-    if name not in CASES:
-        sys.exit(f'No cases for {name} yet. Add them to CASES in check.py.')
+    seed, rounds = (int(x) for x in (sys.argv[3:] + ['1', '300'][len(sys.argv) - 3:]))
+    path = f'{HERE}/cases/{name}.py'
+    if not os.path.exists(path):
+        sys.exit(f'No cases for {name} yet. Add cases/{name}.py.')
     if not os.path.exists(mine):
         sys.exit(f'{mine} is missing. Run ./dev build {name} first.')
+    spec = runpy.run_path(path, {'TEXT': TEXT, 'FILES': FILES})
+    cases = list(spec['CHECKS'])
+    if 'random_case' in spec:
+        rng = random.Random(seed)
+        cases += [spec['random_case'](rng) for _ in range(rounds)]
     original = [sys.executable, '-I', f'{HERE}/oracles/logs.py'] if name == 'logs' else [f'/usr/bin/{name}']
+    # The original names itself as it was started, and some print the whole path in one message.
+    own, theirs = mine.encode(), f'/usr/bin/{name}'.encode()
     failed = 0
     with tempfile.TemporaryDirectory() as folder:
         box = sandbox(folder)
         if name in RISKY and not box:
             sys.exit(f'{name} is only checked inside bubblewrap, which does not work here.')
+        os.mkdir(os.path.join(folder, 'folder'))
         for file, data in FILES.items():
             with open(os.path.join(folder, file), 'wb') as handle:
                 handle.write(data)
-        for args in CASES[name]:
-            want, got = run(box + original + args, folder), run(box + [mine] + args, folder)
-            if want[:2] != got[:2]:
+        for case in cases:
+            want, got = run(box + original, case, folder), run(box + [mine], case, folder)
+            want = (*want[:2], want[2].replace(theirs, name.encode()))
+            got = (*got[:2], got[2].replace(own, name.encode()))
+            if want != got:
                 failed += 1
                 if failed <= 5:
-                    print(f'FAIL {name} {" ".join(args)}\n  want exit {want[0]} {want[1][:80]!r}\n  got  exit {got[0]} {got[1][:80]!r}')
-    print(f'{len(CASES[name]) - failed} of {len(CASES[name])} match')
+                    print(f'FAIL {name} {case}')
+                    for label, (code, out, err) in (('want', want), ('got ', got)):
+                        print(f'  {label} exit {code} {out[-300:]!r} {err[:300]!r}')
+    print(f'{len(cases) - failed} of {len(cases)} match')
     sys.exit(failed > 0)
 
 

@@ -1,42 +1,528 @@
-/// `wc -l|-w|-c FILE`: counts newlines, words or bytes in one file, in the C locale.
+/// `wc [OPTION]... [FILE]...` or `wc [OPTION]... --files0-from=F`: line, word and byte counts.
+///
+/// Supports every option of the original except `--debug`, `--help` and `--version`:
+/// `-c -m -l -w -L`, their long names, `--files0-from=F` and `--total=WHEN`.
+/// Text is read in the C locale: one byte is one character.
 namespace wc
 
-fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+@derive(Copy)
+struct Counts { lines: u64 = 0, words: u64 = 0, bytes: u64 = 0, longest: u64 = 0 }
 
-fn count_lines(data: [u8]) -> u64 {
+/// Which columns to print. `count` is how many are on.
+@derive(Copy)
+struct Show { lines: bool = false, words: bool = false, chars: bool = false, bytes: bool = false, longest: bool = false }
+
+fn Show.count(s: Show) -> u64 {
     let n: u64 = 0
-    for b in data { if b == '\n' { n += 1 } }
+    for on in [s.lines, s.words, s.chars, s.bytes, s.longest] { if on { n += 1 } }
     n
 }
 
-fn count_words(data: [u8]) -> u64 {
-    let n: u64 = 0
-    let inside = false
-    for b in data {
-        let space = is_space(b)
-        if !space && !inside { n += 1 }
-        inside = !space
-    }
-    n
+/// What carries over from one block to the next: `gap` is 1 after a space, `column` is the width so far.
+@derive(Copy)
+struct Carry { gap: u64 = 1, column: u64 = 0 }
+
+const BLOCK: u64 = 64
+const PAGE: u64 = 4096
+const BUFFER: u64 = 131072
+
+@inline(always)
+fn mask_of(a: simd<bool, 32>, b: simd<bool, 32>) -> u64 {
+    std.simd.boolx32.bitmask(a).to_u64() | (std.simd.boolx32.bitmask(b).to_u64() << 32)
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let a = std.os.args()
-    if a.len() != 2 {
-        std.sys.Stdio.eprintln("usage: wc -l|-w|-c FILE")
-        return 1
+@inline(always)
+fn is_byte(a: simd<u8, 32>, b: simd<u8, 32>, c: u8) -> u64 {
+    let x = std.simd.u8x32.splat(c)
+    mask_of(a == x, b == x)
+}
+
+/// One bit for each space in the block. Byte 160 is a no-break space unless POSIXLY_CORRECT is set.
+@inline(always)
+fn spaces(a: simd<u8, 32>, b: simd<u8, 32>, nbsp: u8) -> u64 {
+    let s = std.simd.u8x32.splat(' ')
+    let n = std.simd.u8x32.splat(nbsp)
+    let nine = std.simd.u8x32.splat(9)
+    let four = std.simd.u8x32.splat(4)
+    let x = std.simd.u8x32.wrapping_sub(a, nine)
+    let y = std.simd.u8x32.wrapping_sub(b, nine)
+    mask_of((a == s) | (a == n) | (x <= four), (b == s) | (b == n) | (y <= four))
+}
+
+/// Counts the lines and words of one block whose spaces are `gaps`.
+@inline(always)
+@overflow(wrap)
+fn add_words(mut n: Counts, mut c: Carry, gaps: u64, valid: u64, last: u64) {
+    n.words += std.u64.popcount(~gaps & ((gaps << 1) | c.gap) & valid)
+    c.gap = (gaps >> last) & 1
+}
+
+/// Moves the display column over one block. Newline, return and form feed start again at column 0.
+@inline(always)
+@overflow(wrap)
+fn add_width(mut n: Counts, mut c: Carry, a: simd<u8, 32>, b: simd<u8, 32>, valid: u64) {
+    let lo = std.simd.u8x32.splat(' ')
+    let hi = std.simd.u8x32.splat('~')
+    let shown = mask_of((a >= lo) & (a <= hi), (b >= lo) & (b <= hi)) & valid
+    let tabs = is_byte(a, b, '\t') & valid
+    let ends = (is_byte(a, b, '\n') | is_byte(a, b, '\r') | is_byte(a, b, 12)) & valid
+    let stops = tabs | ends
+    let rest = shown
+    while stops != 0 {
+        let below = (stops & (~stops + 1)) - 1
+        c.column += std.u64.popcount(rest & below)
+        rest &= ~below
+        if (ends & (below + 1)) != 0 {
+            if c.column > n.longest { n.longest = c.column }
+            c.column = 0
+        } else {
+            c.column += 8 - (c.column & 7)
+        }
+        stops &= stops - 1
     }
+    c.column += std.u64.popcount(rest)
+}
+
+@overflow(wrap)
+fn scan(data: [u8], mut n: Counts, mut c: Carry, words: bool, width: bool, nbsp: u8) {
+    let at: u64 = 0
+    let len = data.len()
+    while at + BLOCK <= len {
+        let a = std.simd.u8x32.load_slice(data, at)
+        let b = std.simd.u8x32.load_slice(data, at + 32)
+        n.lines += std.u64.popcount(is_byte(a, b, '\n'))
+        if words { add_words(mut n, mut c, spaces(a, b, nbsp), ~0u64, 63) }
+        if width { add_width(mut n, mut c, a, b, ~0u64) }
+        at += BLOCK
+    }
+    if at < len {
+        let left = len - at
+        let valid = (1u64 << left) - 1
+        let tail: [u8; 64] = [0; 64]
+        for i in 0..left { tail[i] = data[at + i] }
+        let a = std.simd.u8x32.load_slice(tail, 0)
+        let b = std.simd.u8x32.load_slice(tail, 32)
+        n.lines += std.u64.popcount(is_byte(a, b, '\n') & valid)
+        if words { add_words(mut n, mut c, spaces(a, b, nbsp), valid, left - 1) }
+        if width { add_width(mut n, mut c, a, b, valid) }
+    }
+}
+
+@derive(Eq, Copy)
+enum Total { Auto, Always, Only, Never }
+
+/// Everything one run needs. `nbsp` is the no-break space byte, or a plain space when that is off.
+struct Job { show: Show, nbsp: u8, total: Total, width: u64 = 1, status: u8 = 0, sum: Counts, files: u64 = 0, out: kit.Out }
+
+fn Job.fail(mut job: Job) needs { kit.Io } {
+    job.out.flush()
+    job.status = 1
+}
+
+/// Finds the size of an open file by asking for it. Files in /proc and /sys claim no size or a full
+/// page, so the end of those is read.
+fn measure(fd: i32, mut n: Counts) needs { kit.Io } fails { std.os.Errno } {
+    let st = std.sys.stat_of(0, 0)
+    let _ = std.os.Libc.fstat(fd, mut st)?
+    let size = std.sys.stat_size(st).to_u64()
+    if kit.is_regular(st) && size > 0 {
+        let here = try { std.os.FdAtSys.lseek(fd, 0, 1)?.to_u64() } catch { std.os.Errno { .. } => size }
+        let whole = size % PAGE != 0
+        let skip = if whole { size } else { size - PAGE }
+        if skip > here {
+            let _ = std.os.FdAtSys.lseek(fd, skip.to_i64(), 0)?
+            n.bytes = skip - here
+        }
+        if whole { return }
+    }
+    let page: [u8; 4096] = [0; 4096]
+    loop {
+        let got = kit.read(fd, mut page)?
+        if got == 0 { return }
+        n.bytes += got
+    }
+}
+
+fn take(data: [u8], job: Job, mut n: Counts, mut c: Carry) {
+    n.bytes += data.len()
+    if job.show.longest {
+        scan(data, mut n, mut c, job.show.words, true, job.nbsp)
+    } else if job.show.words {
+        scan(data, mut n, mut c, true, false, job.nbsp)
+    } else {
+        scan(data, mut n, mut c, false, false, job.nbsp)
+    }
+}
+
+/// The rest of a file that filled one page. Apart, so that small files never pay for the big buffer.
+@inline(never)
+fn read_rest(fd: i32, job: Job, mut n: Counts, mut c: Carry) needs { kit.Io } fails { std.os.Errno } {
+    let buffer: [u8; 131072] = [0; 131072]
+    loop {
+        let got = kit.read(fd, mut buffer)?
+        if got == 0 { return }
+        take(buffer[..got], job, mut n, mut c)
+    }
+}
+
+/// Below this size, starting threads costs more than it saves.
+const WORTH_SPLITTING: u64 = 8388608
+const WORKERS: u64 = 8
+
+/// Counts one share of a file. Reading at a position leaves the descriptor's own offset alone.
+priv fn count_part(fd: i32, from: u64, to: u64, words: bool, nbsp: u8) -> Counts needs { std.os.Libc } {
+    let n = Counts {}
+    let c = Carry {}
+    let buffer: [u8; 16384] = [0; 16384]
+    let at = from
     try {
-        let data = std.sys.Fs.read(a[1])?
-        let n = if a[0] == "-l" { count_lines(data) } else if a[0] == "-w" { count_words(data) } else { data.len() }
-        std.sys.Stdio.write_out("$n ${a[1]}\n")?
+        if words && from > 0 {
+            // A word already under way belongs to the share before this one.
+            if std.os.Libc.pread(fd, mut buffer[0..1], (from - 1).to_i64())? == 1 { scan(buffer[0..1], mut n, mut c, true, false, nbsp) }
+            n = Counts {}
+        }
+        while at < to {
+            let want = std.num.min(to - at, 16384)
+            let got = std.os.Libc.pread(fd, mut buffer[0..want], at.to_i64())?.to_u64()
+            if got == 0 { break }
+            scan(buffer[..got], mut n, mut c, words, false, nbsp)
+            n.bytes += got
+            at += got
+        }
+    } catch {
+        // The caller sees too few bytes and starts again, which reports the error.
+        std.os.Errno { .. } => return n,
+    }
+    n
+}
+
+/// Counts bytes `from..to` of a large regular file on several threads. False if any share came up
+/// short, in which case the caller reads the file the plain way.
+@inline(never)
+fn count_split(fd: i32, from: u64, to: u64, job: Job, mut n: Counts) -> bool needs { kit.Io, std.tasks.Tasks } {
+    let share = (to - from) / WORKERS / PAGE * PAGE
+    let (words, nbsp) = (job.show.words, job.nbsp)
+    let parts = std.tasks.run_workers(WORKERS) { k =>
+        count_part(fd, from + k * share, if k + 1 == WORKERS { to } else { from + (k + 1) * share }, words, nbsp)
+    }
+    let sum = Counts {}
+    for p in parts {
+        sum.lines += p.lines
+        sum.words += p.words
+        sum.bytes += p.bytes
+    }
+    if sum.bytes != to - from { return false }
+    n = sum
+    true
+}
+
+/// Counts everything `show` asks for in an open file. `n` keeps what was counted before an error.
+fn count(fd: i32, job: Job, mut n: Counts) needs { kit.Io, std.tasks.Tasks } fails { std.os.Errno } {
+    if !job.show.lines && !job.show.words && !job.show.longest { return measure(fd, mut n)? }
+    if !job.show.longest {
+        let st = std.sys.stat_of(0, 0)
+        let _ = std.os.Libc.fstat(fd, mut st)?
+        let size = std.sys.stat_size(st).to_u64()
+        if kit.is_regular(st) && size >= WORTH_SPLITTING {
+            let here = std.os.FdAtSys.lseek(fd, 0, 1)?.to_u64()
+            if here < size && count_split(fd, here, size, job, mut n) {
+                let _ = std.os.FdAtSys.lseek(fd, size.to_i64(), 0)?
+                return
+            }
+        }
+    }
+    let c = Carry {}
+    defer { if c.column > n.longest { n.longest = c.column } }
+    let page: [u8; 4096] = [0; 4096]
+    loop {
+        let got = kit.read(fd, mut page)?
+        if got == 0 { return }
+        take(page[..got], job, mut n, mut c)
+        if got == PAGE { return read_rest(fd, job, mut n, mut c)? }
+    }
+}
+
+fn print_counts(mut job: Job, n: Counts, name: [u8]) needs { kit.Io } {
+    let s = job.show
+    let columns = [(s.lines, n.lines), (s.words, n.words), (s.chars, n.bytes), (s.bytes, n.bytes), (s.longest, n.longest)]
+    let first = true
+    for i in 0..5u64 {
+        let (on, value) = columns[i]
+        if on {
+            if !first { job.out.push_byte(' ') }
+            first = false
+            job.out.push_padded(value, job.width)
+        }
+    }
+    if !name.is_empty() {
+        job.out.push_byte(' ')
+        if std.bytes.find_byte(name, 0, name.len(), '\n') < name.len() {
+            job.out.push(kit.quote(name, false))
+        } else {
+            job.out.push(name)
+        }
+    }
+    job.out.push_byte('\n')
+}
+
+/// Counts one file and prints its line under `label`. `-` is standard input.
+fn one_file(mut job: Job, name: [u8], label: [u8]) needs { kit.Io, std.tasks.Tasks } {
+    job.files += 1
+    let stdin = name.len() == 1 && name[0] == '-'
+    let fd = 0i32
+    if !stdin {
+        try {
+            fd = kit.open(name, 0)?
+        } catch {
+            std.os.Errno { code } => {
+                job.fail()
+                kit.complain_file(name, code)
+                return
+            }
+        }
+    }
+    let n = Counts {}
+    let problem = try { count(fd, job, mut n)?; 0i32 } catch { std.os.Errno { code } => code }
+    if job.total != .Only { print_counts(mut job, n, label) }
+    if problem != 0 {
+        job.fail()
+        kit.complain_file(name, problem)
+    }
+    if !stdin { let _ = kit.Sys.close(fd) }
+    job.sum.lines += n.lines
+    job.sum.words += n.words
+    job.sum.bytes += n.bytes
+    job.sum.longest = std.num.max(job.sum.longest, n.longest)
+}
+
+/// The names to count: the operands in the arguments, or a NUL-separated list.
+@derive(Copy)
+struct Names { walk: kit.Walk, listed: bool, at: u64 = 0 }
+
+fn Names.next(mut names: Names, text: [u8]) -> Option<kit.Span> needs { kit.Io, std.tasks.Tasks } {
+    if names.listed {
+        if names.at >= text.len() { return .None }
+        let from = names.at
+        let to = std.bytes.find_byte(text, from, text.len(), 0)
+        names.at = to + 1
+        return .Some(kit.Span { from, to })
+    }
+    loop {
+        match next_item(mut names.walk, text) {
+            .Operand { at } => return .Some(at),
+            .End => return .None,
+            .Opt { .. } => (),
+        }
+    }
+}
+
+/// Column width: enough for the total size of the regular files, and at least 7 with any other kind.
+fn width_for(names: Names, text: [u8], operands: bool) -> u64 needs { kit.Io, std.tasks.Tasks } {
+    let least: u64 = 1
+    let sum: u64 = 0
+    let st = std.sys.stat_of(0, 0)
+    let rest = names
+    let any = false
+    loop {
+        let ok = if rest.next(text) is .Some(at) {
+            any = true
+            let name = at.of(text)
+            if name.len() == 1 && name[0] == '-' { (try std.os.Libc.fstat(0, mut st)).is_ok() } else { kit.stat(name, mut st) }
+        } else if operands && !any {
+            any = true
+            (try std.os.Libc.fstat(0, mut st)).is_ok()
+        } else {
+            break
+        }
+        if ok {
+            if kit.is_regular(st) { sum += std.sys.stat_size(st).to_u64() } else { least = 7 }
+        }
+    }
+    let digits: u64 = 1
+    while sum >= 10 {
+        sum = sum / 10
+        digits += 1
+    }
+    std.num.max(digits, least)
+}
+
+fn quoted(before: str, name: [u8], after: str) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    m.push_str(before)
+    m.push_bytes(kit.quote(name, true))
+    m.push_str(after)
+    m
+}
+
+fn total_when(word: [u8]) -> Total needs { kit.Io } {
+    let all = ["auto", "always", "only", "never"]
+    let found = kit.choose(word, all)
+    if found is .Some(k) { return [Total.Auto, Total.Always, Total.Only, Total.Never][k] }
+    let clash = word.is_empty() || std.bytes.starts_with("always", word) || std.bytes.starts_with("auto", word)
+    kit.complain(quoted(if clash { "ambiguous argument " } else { "invalid argument " }, word, " for '--total'"))
+    kit.bad_choice(all, 1)
+    .Auto
+}
+
+/// Reads the whole NUL-separated list named by `--files0-from`.
+fn read_list(from: [u8], mut into: std.bytes.Bytes) -> i32 needs { kit.Io } {
+    let stdin = from.len() == 1 && from[0] == '-'
+    try {
+        let fd = if stdin { 0i32 } else { kit.open(from, 0)? }
+        let block = std.bytes.Bytes.zeroed(65536)
+        loop {
+            let got = try { kit.read(fd, mut block.slice_mut(0, 65536))? } catch {
+                std.os.Errno { code } => {
+                    let m = kit.quote(from, false)
+                    m.push_str(": read error: ")
+                    m.push_str(kit.reason(code))
+                    kit.complain(m)
+                    return 1
+                }
+            }
+            if got == 0 { break }
+            into.push_bytes(block.view_range(0, got))
+        }
         0
     } catch {
-        std.sys.IoError { .. } => 1,
+        std.os.Errno { code } => {
+            let m = quoted("cannot open ", from, " for reading: ")
+            m.push_str(kit.reason(code))
+            kit.complain(m)
+            kit.Sys.exit(1)
+            1
+        }
     }
 }
 
-test "counts words across every kind of space" {
-    assert count_words(std.bytes.of_str(" one\ttwo\n\nthree ")) == 3
-    assert count_lines(std.bytes.of_str("a\nb")) == 1
+fn next_item(mut walk: kit.Walk, text: [u8]) -> kit.Item needs { kit.Io } {
+    walk.next(text, b"clLmw", [
+        kit.Long { name: "bytes", takes: .Nothing, code: 'c' },
+        kit.Long { name: "chars", takes: .Nothing, code: 'm' },
+        kit.Long { name: "lines", takes: .Nothing, code: 'l' },
+        kit.Long { name: "words", takes: .Nothing, code: 'w' },
+        kit.Long { name: "max-line-length", takes: .Nothing, code: 'L' },
+        kit.Long { name: "files0-from", takes: .Value, code: 'F' },
+        kit.Long { name: "total", takes: .Value, code: 'T' },
+    ], 1)
+}
+
+/// Counts every name in the list that `--files0-from` gave as `from`.
+fn count_list(mut job: Job, from: [u8]) needs { kit.Io, std.tasks.Tasks } {
+    let data = std.bytes.Bytes.new()
+    if read_list(from, mut data) != 0 { job.status = 1 }
+    let text = data.view_of()
+    let names = Names { walk: kit.Walk { at: 0 }, listed: true }
+    let from_stdin = from.len() == 1 && from[0] == '-'
+    let st = std.sys.stat_of(0, 0)
+    let sized = !from_stdin || ((try std.os.Libc.fstat(0, mut st)).is_ok() && kit.is_regular(st))
+    let single = std.bytes.find_byte(text, 0, text.len(), 0) + 1 >= text.len()
+    if job.total != .Only && sized && !(single && job.show.count() == 1) { job.width = width_for(names, text, false) }
+    while names.next(text) is .Some(at) {
+        let name = at.of(text)
+        if name.is_empty() {
+            job.files += 1
+            job.fail()
+            let m = kit.quote(from, false)
+            m.push_byte(':')
+            m.push_u64(job.files)
+            m.push_str(": invalid zero-length file name")
+            kit.complain(m)
+        } else if from_stdin && name.len() == 1 && name[0] == '-' {
+            job.files += 1
+            job.fail()
+            kit.complain("when reading file names from standard input, no file name of '-' allowed")
+        } else {
+            one_file(mut job, name, name)
+        }
+    }
+}
+
+fn run() -> u8 needs { kit.Io, std.tasks.Tasks } {
+    let args = kit.Args.load()
+    let text = args.text()
+    let job = Job { show: Show {}, nbsp: 160, total: .Auto, sum: Counts {}, out: kit.Out.new() }
+    let list: Option<kit.Span> = .None
+    let operands: u64 = 0
+    let first = kit.Span { from: 0, to: 0 }
+    let walk = kit.Walk.start(text)
+    loop {
+        match next_item(mut walk, text) {
+            .Operand { at } => {
+                if operands == 0 { first = at }
+                operands += 1
+            }
+            .End => break,
+            .Opt { code, value } => match code {
+                'c' => { job.show.bytes = true }
+                'm' => { job.show.chars = true }
+                'l' => { job.show.lines = true }
+                'w' => { job.show.words = true }
+                'L' => { job.show.longest = true }
+                'F' => { list = value }
+                _ => { if value is .Some(v) { job.total = total_when(v.of(text)) } }
+            }
+        }
+    }
+    if job.show.count() == 0 { job.show = Show { lines: true, words: true, bytes: true } }
+    if kit.has_env(b"POSIXLY_CORRECT\0") { job.nbsp = ' ' }
+    if list is .Some(from) {
+        if operands > 0 {
+            kit.complain(quoted("extra operand ", first.of(text), "\nfile operands cannot be combined with --files0-from"))
+            kit.advise(1)
+        }
+        count_list(mut job, from.of(text))
+    } else {
+        let names = Names { walk: kit.Walk.start(text), listed: false }
+        if job.total != .Only && !(operands <= 1 && job.show.count() == 1) { job.width = width_for(names, text, true) }
+        if operands == 0 { one_file(mut job, b"-", b"") }
+        while names.next(text) is .Some(at) {
+            let name = at.of(text)
+            if name.is_empty() {
+                job.files += 1
+                job.fail()
+                kit.complain("invalid zero-length file name")
+            } else {
+                one_file(mut job, name, name)
+            }
+        }
+    }
+    if job.total == .Always || job.total == .Only || (job.total == .Auto && job.files > 1) {
+        let sum = job.sum
+        print_counts(mut job, sum, if job.total == .Only { "" } else { "total" })
+    }
+    job.out.flush()
+    job.status
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys, std.tasks.PoolTasks } {
+        let status = run()
+        kit.Sys.exit(status.to_i32())
+        status
+    }
+}
+
+/// Counts `text` in pieces of `step` bytes, so that carried state is tested at every offset.
+priv fn counted(text: [u8], step: u64) -> Counts {
+    let n = Counts {}
+    let c = Carry {}
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + step, text.len())
+        scan(text[at..end], mut n, mut c, true, true, 160)
+        at = end
+    }
+    if c.column > n.longest { n.longest = c.column }
+    n
+}
+
+test "pieces of any size give the same counts" {
+    let text = std.bytes.of_str(" one\ttwo\n\nthree and a line that is longer than sixty-four bytes, to cross a block\r\nx")
+    for step in 1..=90u64 {
+        let n = counted(text, step)
+        assert n.lines == 3
+        assert n.words == 17
+        assert n.longest == 71
+    }
 }

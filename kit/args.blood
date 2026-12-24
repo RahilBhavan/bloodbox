@@ -1,0 +1,185 @@
+/// Command-line arguments and options, read without touching the heap.
+///
+/// Blood's allocator reads the whole environment the first time it is used, which costs about half
+/// as much as starting the process. Tools that stay off the heap skip that, so arguments are kept
+/// as one block of NUL-terminated text and passed around as positions in it.
+namespace kit
+
+/// A range of bytes in a text that the caller knows.
+@derive(Copy)
+pub struct Span { from: u64, to: u64 }
+
+pub fn Span.of(s: Span, text: [u8]) -> [u8] from { text } { text[s.from..s.to] }
+
+const SMALL: u64 = 4096
+
+/// The arguments, joined as `NAME\0ARG\0ARG\0`. `large` is used only when they don't fit in `small`.
+pub struct Args { small: [u8; 4096], size: u64, large: std.bytes.Bytes }
+
+pub fn Args.load() -> Args needs { Io } {
+    let a = Args { small: [0; 4096], size: 0, large: std.bytes.Bytes.new() }
+    try {
+        let fd = open(b"/proc/self/cmdline", 0)?
+        a.size = read(fd, mut a.small)?
+        let _ = Sys.close(fd)
+    } catch {
+        std.os.Errno { .. } => { a.size = 0 }
+    }
+    if a.size == 0 || a.size == SMALL {
+        a.large.push_byte(0)
+        for arg in std.os.args_bytes() {
+            a.large.push_bytes(arg)
+            a.large.push_byte(0)
+        }
+    }
+    a
+}
+
+pub fn Args.text(a: Args) -> [u8] {
+    if a.large.is_empty() { a.small[..a.size] } else { a.large.view_of() }
+}
+
+@derive(Eq, Copy)
+pub enum Takes { Nothing, Value, Maybe }
+
+/// A long option. `code` is what the parser reports; a short option reports its own letter.
+pub struct Long { name: str, takes: Takes, code: u8 }
+
+@derive(Copy)
+pub enum Item { Opt { code: u8, value: Option<Span> }, Operand { at: Span }, End }
+
+/// A position in the arguments. Walking twice gives the same items twice.
+@derive(Copy)
+pub struct Walk { at: u64, letter: u64 = 0, operands_only: bool = false }
+
+pub fn Walk.start(text: [u8]) -> Walk { Walk { at: std.bytes.find_byte(text, 0, text.len(), 0) + 1 } }
+
+pub fn has_env(name: [u8]) -> bool needs { Sys } { Sys.getenv(name).is_some() }
+
+priv fn reject(before: str, name: [u8], after: str, status: i32) needs { Io } {
+    let m = std.bytes.Bytes.new()
+    m.push_str(before)
+    m.push_bytes(name)
+    m.push_str(after)
+    usage(m, status)
+}
+
+/// The next option or operand, with the usual rules: grouped letters, `--name=value`, unique
+/// prefixes of long names, operands in any order. `short` lists the letters, each followed by `:` if it takes a value.
+/// A mistake prints the usual message and ends the program with `status`.
+pub fn Walk.next(mut w: Walk, text: [u8], short: [u8], long: [Long], status: i32) -> Item needs { Io } {
+    if w.letter == 0 {
+        if w.at >= text.len() { return .End }
+        let end = std.bytes.find_byte(text, w.at, text.len(), 0)
+        let here = Span { from: w.at, to: end }
+        let n = end - w.at
+        if w.operands_only || n < 2 || text[w.at] != '-' {
+            w.at = end + 1
+            if !w.operands_only && has_env(b"POSIXLY_CORRECT\0") { w.operands_only = true }
+            return .Operand { at: here }
+        }
+        if text[w.at + 1] == '-' {
+            w.at = end + 1
+            if n == 2 {
+                w.operands_only = true
+                return w.next(text, short, long, status)
+            }
+            return long_option(mut w, text, here, long, status)
+        }
+        w.letter = w.at + 1
+    }
+    let c = text[w.letter]
+    let next = w.letter + 1
+    let last = text[next] == 0
+    let where = std.bytes.find_byte(short, 0, short.len(), c)
+    if where == short.len() || c == ':' { reject("invalid option -- '", text[w.letter..next], "'", status) }
+    if where + 1 < short.len() && short[where + 1] == ':' {
+        let from = if last { next + 1 } else { next }
+        if from >= text.len() { reject("option requires an argument -- '", text[w.letter..next], "'", status) }
+        let to = std.bytes.find_byte(text, from, text.len(), 0)
+        w.at = to + 1
+        w.letter = 0
+        return .Opt { code: c, value: .Some(Span { from, to }) }
+    }
+    if last {
+        w.at = next + 1
+        w.letter = 0
+    } else {
+        w.letter = next
+    }
+    .Opt { code: c, value: .None }
+}
+
+priv fn long_option(mut w: Walk, text: [u8], arg: Span, long: [Long], status: i32) -> Item needs { Io } {
+    let eq = std.bytes.find_byte(text, arg.from, arg.to, '=')
+    let name = text[arg.from + 2..eq]
+    let found = long.len()
+    let exact = false
+    let clash = false
+    for k in 0..long.len() {
+        let l = long[k]
+        if !exact && std.bytes.starts_with(l.name, name) {
+            if l.name.len() == name.len() {
+                exact = true
+                found = k
+            } else if found < long.len() {
+                if long[found].code != l.code || long[found].takes != l.takes { clash = true }
+            } else {
+                found = k
+            }
+        }
+    }
+    if found == long.len() { reject("unrecognized option '", text[arg.from..eq], "'", status) }
+    if clash && !exact {
+        let m = std.bytes.Bytes.new()
+        m.push_str("option '")
+        m.push_bytes(text[arg.from..arg.to])
+        m.push_str("' is ambiguous; possibilities:")
+        for l in long {
+            if std.bytes.starts_with(l.name, name) {
+                m.push_str(" '--")
+                m.push_str(l.name)
+                m.push_str("'")
+            }
+        }
+        usage(m, status)
+    }
+    let l = long[found]
+    if eq < arg.to {
+        if l.takes == .Nothing { reject("option '--", l.name, "' doesn't allow an argument", status) }
+        return .Opt { code: l.code, value: .Some(Span { from: eq + 1, to: arg.to }) }
+    }
+    if l.takes != .Value { return .Opt { code: l.code, value: .None } }
+    if w.at >= text.len() { reject("option '--", l.name, "' requires an argument", status) }
+    let to = std.bytes.find_byte(text, w.at, text.len(), 0)
+    let value = Span { from: w.at, to }
+    w.at = to + 1
+    .Opt { code: l.code, value: .Some(value) }
+}
+
+/// The index in `all` that `word` names in full or by a unique prefix.
+pub fn choose(word: [u8], all: [str]) -> Option<u64> {
+    let found: Option<u64> = .None
+    let many = false
+    for k in 0..all.len() {
+        if std.bytes.starts_with(all[k], word) {
+            if all[k].len() == word.len() { return .Some(k) }
+            if found.is_some() { many = true }
+            found = .Some(k)
+        }
+    }
+    if many { .None } else { found }
+}
+
+/// Lists the words an option accepts and ends the program with `status`.
+pub fn bad_choice(all: [str], status: i32) needs { Io } {
+    let m = std.bytes.Bytes.new()
+    m.push_str("Valid arguments are:\n")
+    for word in all {
+        m.push_str("  - '")
+        m.push_str(word)
+        m.push_str("'\n")
+    }
+    let _ = try write_all(2, m)
+    advise(status)
+}

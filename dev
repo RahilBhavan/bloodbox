@@ -6,8 +6,10 @@ image=bloodbox:0.0.21
 cmd=${1:-help}; name=${2:-}
 need() { [[ $name =~ ^[a-z][a-z0-9_]*$ ]] || { echo "usage: ./dev $cmd NAME"; exit 64; }; }
 blood() {
+  mkdir -p .blood
   podman run --rm --network none --cap-drop=all --security-opt no-new-privileges --memory 4g --cpus 6 \
-    -e BLOOD_OFFLINE=1 -v "$PWD/tools/$name:/work" -v "$PWD/bin:/out" "$image" blood "$@"
+    -e BLOOD_OFFLINE=1 -v "$PWD/workspace.blood:/work/workspace.blood:ro" -v "$PWD/kit:/work/kit:ro" \
+    -v "$PWD/tools:/work/tools:ro" -v "$PWD/.blood:/work/.blood" -v "$PWD/bin:/out" "$image" blood "$@"
 }
 mkdir -p bin
 case $cmd in
@@ -20,12 +22,13 @@ case $cmd in
   all) for d in tools/*/; do n=$(basename "$d"); ./dev build "$n"; ./dev check "$n"; done ;;
   new) need; [ ! -e "tools/$name" ] || { echo "tools/$name exists"; exit 1; }
        mkdir -p "tools/$name"
-       printf 'Package {\n    name: "%s"\n    toolchain: "0.0.21"\n    caps: [.Env, .Fs, .Stdio]\n}\n' "$name" > "tools/$name/package.blood"
-       printf '/// TODO: say what this tool does.\nnamespace %s\n\npub fn main() -> u8 needs { std.sys.Stdio } {\n    std.sys.Stdio.eprintln("%s: not written yet")\n    1\n}\n' "$name" "$name" > "tools/$name/main.blood" ;;
-  build) need; blood build "$name.main" -o "/out/$name" ;;
-  test) need; blood test ;;
-  lint) need; blood lint ;;
-  check) need; python3 -I check.py "$name" "bin/$name" ;;
-  guide) name=wc; blood guide "${2:-list}" ;;
+       printf 'Package {\n    name: "%s"\n    deps: [Dep { name: "kit", allow_ffi: true, caps: [.Env] }]\n    ffi: Ffi {}\n}\n' "$name" > "tools/$name/package.blood"
+       printf '/// TODO: say what this tool does and which options it supports.\nnamespace %s\n\npub fn main() -> u8 needs { std.sys.Stdio } {\n    std.sys.Stdio.eprintln("%s: not written yet")\n    1\n}\n' "$name" "$name" > "tools/$name/main.blood" ;;
+  # musl links statically, so nothing is loaded at start.
+  build) need; blood build "$name.main" --target x86_64-unknown-linux-musl -o "/out/$name" ;;
+  test) need; blood test "tools/$name" kit ;;
+  lint) need; blood lint "tools/$name" kit ;;
+  check) need; python3 -I check.py "$name" "bin/$name" "${@:3}" ;;
+  guide) blood guide "${2:-list}" ;;
   *) echo "usage: ./dev setup | new|build|test|lint|check|bench NAME | all | table | guide TOPIC" ;;
 esac

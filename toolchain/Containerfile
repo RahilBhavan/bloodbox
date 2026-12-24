@@ -1,5 +1,5 @@
 FROM docker.io/library/ubuntu:24.04
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates clang-18 lld-18 llvm-18 libc6-dev python3 git && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates clang-18 lld-18 llvm-18 libc6-dev musl-dev python3 git && rm -rf /var/lib/apt/lists/* \
  && for t in clang clang++ ld.lld llc opt llvm-ar; do ln -sf /usr/bin/$t-18 /usr/local/bin/$t; done && useradd -m -u 1001 dev
 ARG BLOOD_SHA256=d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c
 COPY blood-0.0.21-linux-x86_64.tar.gz /tmp/blood.tar.gz

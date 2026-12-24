@@ -1,0 +1,191 @@
+/// Descriptors, buffered output and error messages, shared by every tool.
+namespace kit
+
+/// System calls that Blood's own bindings leave private.
+pub shareable extern service Sys {
+    fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    fn stat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat";
+    fn getenv(@ptr name: [u8]) -> Option<std.ffi.Ptr<u8>> = "getenv";
+    fn close(fd: i32) -> i32 = "close";
+    fn exit(code: i32) = "_exit";
+}
+
+const INTERRUPTED: i32 = 4
+
+pub bundle Io = { Sys, std.os.Libc, std.os.FdAtSys, std.sys.Env }
+
+/// `path` with a NUL after it, on the stack: Linux refuses longer paths anyway.
+@inline
+priv fn terminated(path: [u8], mut into: [u8]) -> bool {
+    if path.len() >= into.len() { return false }
+    let _ = std.slice.copy_bytes(mut into[0..path.len()], path)
+    into[path.len()] = 0
+    true
+}
+
+/// Opens `path`, which may hold any bytes except NUL, with the `O_*` bits in `flags`.
+pub fn open(path: [u8], flags: i32) -> i32 needs { Sys } fails { std.os.Errno } {
+    let z: [u8; 4096] = [0; 4096]
+    if !terminated(path, mut z) { fail std.os.Errno { code: 36 } }
+    Sys.open(z, flags, 438)?
+}
+
+/// Reads once into `buf`, retrying an interrupted call. 0 means end of file.
+pub fn read(fd: i32, mut buf: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    loop {
+        try {
+            return std.os.Libc.read(fd, mut buf)?.to_u64()
+        } catch {
+            std.os.Errno { code } => { if code != INTERRUPTED { fail std.os.Errno { code } } }
+        }
+    }
+}
+
+pub fn write_all(fd: i32, data: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < data.len() {
+        try {
+            at += std.os.Libc.write(fd, data[at..])?.to_u64()
+        } catch {
+            std.os.Errno { code } => { if code != INTERRUPTED { fail std.os.Errno { code } } }
+        }
+    }
+}
+
+/// The name this program was started with, without its folder.
+pub fn program() -> std.bytes.Bytes needs { std.sys.Env } {
+    let full = std.os.argv0_bytes() ?? std.bytes.Bytes.new()
+    let from = if std.bytes.rfind_byte(full, '/') is .Some(at) { at + 1 } else { 0 }
+    let name = std.bytes.Bytes.new()
+    name.push_bytes(full.view_of()[from..])
+    name
+}
+
+/// Writes `NAME: ` and `message` to standard error as one line.
+pub fn complain(message: [u8]) needs { Io } {
+    let line = program()
+    line.push_str(": ")
+    line.push_bytes(message)
+    line.push_byte('\n')
+    let _ = try write_all(2, line)
+}
+
+/// Complains about a file: `NAME: FILE: reason`.
+pub fn complain_file(file: [u8], code: i32) needs { Io } {
+    let m = quote(file, false)
+    m.push_str(": ")
+    m.push_str(reason(code))
+    complain(m)
+}
+
+/// Complains, points at `--help`, and ends the program with `status`.
+pub fn usage(message: [u8], status: i32) needs { Io } {
+    complain(message)
+    advise(status)
+}
+
+/// Points at `--help` and ends the program with `status`.
+pub fn advise(status: i32) needs { Io } {
+    let line = std.bytes.Bytes.new()
+    line.push_str("Try '")
+    line.push_bytes(program())
+    line.push_str(" --help' for more information.\n")
+    let _ = try write_all(2, line)
+    Sys.exit(status)
+}
+
+/// Standard output, collected so that small writes share one system call.
+pub struct Out { data: [u8; 4096], used: u64 }
+
+pub fn Out.new() -> Out { Out { data: [0; 4096], used: 0 } }
+
+/// Writes to standard output. A failure ends the program with a message, as the originals do.
+pub fn emit(data: [u8]) needs { Io } {
+    try {
+        write_all(1, data)?
+    } catch {
+        std.os.Errno { code } => {
+            let m = std.bytes.Bytes.new()
+            m.push_str("write error: ")
+            m.push_str(reason(code))
+            complain(m)
+            Sys.exit(1)
+        }
+    }
+}
+
+pub fn Out.flush(mut o: Out) needs { Io } {
+    if o.used > 0 { emit(o.data[..o.used]) }
+    o.used = 0
+}
+
+pub fn Out.push(mut o: Out, d: [u8]) needs { Io } {
+    if d.len() > o.data.len() - o.used { o.flush() }
+    if d.len() > o.data.len() {
+        emit(d)
+        return
+    }
+    let end = o.used + d.len()
+    let _ = std.slice.copy_bytes(mut o.data[o.used..end], d)
+    o.used = end
+}
+
+pub fn Out.push_byte(mut o: Out, b: u8) needs { Io } {
+    if o.used == o.data.len() { o.flush() }
+    o.data[o.used] = b
+    o.used += 1
+}
+
+/// Appends `x`, right-aligned with spaces in `width` columns.
+pub fn Out.push_padded(mut o: Out, x: u64, width: u64) needs { Io } {
+    let digits: [u8; 20] = [0; 20]
+    let from: u64 = 20
+    let rest = x
+    loop {
+        from -= 1
+        digits[from] = '0' + (rest % 10).to_u8()
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    for _ in (20 - from)..std.num.max(width, 20 - from) { o.push_byte(' ') }
+    o.push(digits[from..])
+}
+
+pub fn is_regular(st: std.sys.CStat) -> bool { (std.sys.stat_mode(st) & 0xF000) == 0x8000 }
+
+/// Fills `st` for `path`, following links. False if that failed.
+pub fn stat(path: [u8], mut st: std.sys.CStat) -> bool needs { Sys } {
+    let z: [u8; 4096] = [0; 4096]
+    terminated(path, mut z) && (try Sys.stat(z, mut st)).is_ok()
+}
+
+/// The C library's text for the errors these tools meet.
+pub fn reason(code: i32) -> str {
+    match code {
+        1 => "Operation not permitted",
+        2 => "No such file or directory",
+        3 => "No such process",
+        5 => "Input/output error",
+        6 => "No such device or address",
+        9 => "Bad file descriptor",
+        12 => "Cannot allocate memory",
+        13 => "Permission denied",
+        16 => "Device or resource busy",
+        17 => "File exists",
+        18 => "Invalid cross-device link",
+        20 => "Not a directory",
+        21 => "Is a directory",
+        22 => "Invalid argument",
+        24 => "Too many open files",
+        26 => "Text file busy",
+        27 => "File too large",
+        28 => "No space left on device",
+        29 => "Illegal seek",
+        30 => "Read-only file system",
+        32 => "Broken pipe",
+        36 => "File name too long",
+        39 => "Directory not empty",
+        40 => "Too many levels of symbolic links",
+        _ => "Unknown error $code",
+    }
+}

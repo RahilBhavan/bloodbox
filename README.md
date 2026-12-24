@@ -11,7 +11,7 @@ Each figure is how many times better bloodbox is than the original. **Below 1x m
 <!-- results -->
 | Tool | Speed (goal 10x) | Startup (goal 2x) | Memory (goal 2x) | CPU time | Goals reached |
 |---|---|---|---|---|---|
-| [`wc`](bench/results/wc.json) | 0.02x | 0.94x | 0.04x | 0.02x | 0 of 3 |
+| [`wc`](bench/results/wc.json) | 2.18x | 2.09x | 2.32x | 0.56x | 2 of 3 |
 <!-- /results -->
 
 Inputs are synthetic: 64 MB of text from a fixed seed, read from a warm cache. Each linked file has the machine, versions, options and raw medians. Speed is wall time. CPU time is listed next to it so that extra threads can't pass as efficiency.
@@ -25,7 +25,7 @@ Inputs are synthetic: 64 MB of text from a fixed seed, read from a warm cache. E
 
 ## How it works
 
-Every tool is its own small Blood package in `tools/NAME`. `./dev` compiles it with a pinned compiler in a container that has no network. `check.py` runs the tool and the original on the same files. `bench/bench.py` alternates the two and records time, CPU and peak memory through a small C program.
+Every tool is its own small Blood package in `tools/NAME`, on top of a shared package, `kit/`, for arguments, files and error messages. `./dev` compiles it to a static program with a pinned compiler in a container that has no network. `check.py` runs the tool and the original on the same files, with fixed cases and seeded random ones from `cases/NAME.py`. `bench/bench.py` alternates the two and records time, CPU and peak memory through a small C program.
 
 ## Run it
 
@@ -42,6 +42,8 @@ git clone https://github.com/RahilBhavan/bloodbox && cd bloodbox
 ## Repository layout
 
 - `tools/`: one folder per tool
+- `kit/`: code the tools share
+- `cases/`: what to check and benchmark for each tool
 - `bench/`: the benchmark, its C timer and saved results
 - `oracles/`: reference programs for tools that have no standard original
 - `docs/`: goals and benchmark rules

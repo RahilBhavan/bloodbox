@@ -1,18 +1,10 @@
 """Benchmark a tool against the original: bench.py NAME. Inputs are synthetic, from a fixed seed."""
-import datetime, json, os, platform, random, statistics, subprocess, sys
+import datetime, json, os, platform, random, runpy, statistics, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = f'{ROOT}/.bench'
 GOALS = {'speed': 10.0, 'startup': 2.0, 'memory': 2.0}   # times better than the original
 ROUNDS = {'big': 15, 'small': 200}
-# Each tool lists the argument sets to time; the slowest ratio counts, so one easy flag can't win the goal.
-CASES = {
-    'wc': [['-l', '{text}'], ['-w', '{text}'], ['-c', '{text}']],
-    'head': [['-n', '1000000', '{text}']], 'tail': [['-n', '1000000', '{text}']],
-    'cut': [['-d ', '-f2', '{text}']], 'uniq': [['-c', '{text}']], 'nl': [['{text}']], 'cat': [['{text}']],
-    'sort': [['{text}']], 'grep': [['-F', 'needle', '{text}'], ['-c', '-F', 'needle', '{text}']], 'logs': [['{logs}']],
-}
-
 
 def inputs():
     os.makedirs(WORK, exist_ok=True)
@@ -56,8 +48,11 @@ def measure(rounds, commands):
 
 def main():
     name = sys.argv[1]
-    if name not in CASES:
-        sys.exit(f'No benchmark for {name} yet. Add it to CASES in bench/bench.py.')
+    path = f'{ROOT}/cases/{name}.py'
+    if not os.path.exists(path):
+        sys.exit(f'No benchmark for {name} yet. Add BENCH to cases/{name}.py.')
+    # Every argument set is timed; the slowest ratio counts, so one easy option can't win the goal.
+    bench = runpy.run_path(path, {'TEXT': [], 'FILES': {}})['BENCH']
     binary = f'{ROOT}/bin/{name}'
     if subprocess.run([sys.executable, '-I', f'{ROOT}/check.py', name, binary]).returncode:
         sys.exit('Output differs from the original, so speed does not count yet.')
@@ -66,7 +61,7 @@ def main():
     subprocess.run(['cc', '-O2', '-static', '-o', f'{WORK}/measure', f'{ROOT}/bench/measure.c'], check=True)
     empty = measure(ROUNDS['small'], [[f'{WORK}/measure', 'nothing']])[0]
     cases = []
-    for args in CASES[name]:
+    for args in bench:
         entry = {'args': ' '.join(args)}
         for size in ('big', 'small'):
             filled = [part.format(**files[size]) for part in args]
