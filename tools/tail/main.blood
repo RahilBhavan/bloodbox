@@ -1,0 +1,654 @@
+/// `tail [OPTION]... [FILE]...`: the last lines or bytes of each file, and what is added to it later.
+///
+/// Supports every option of the original except `--help` and `--version`: `-c -f -F -n -q -s -v -z`,
+/// `--follow --retry --pid --max-unchanged-stats --debug`, their long names, counts from the start
+/// with `+`, size suffixes, and the old `-NUM[bcl][f]` and `+NUM[bcl][f]` forms.
+/// Seconds and process numbers must be decimal.
+namespace tail
+
+@derive(Eq, Copy)
+enum Follow { No, Descriptor, Name }
+
+/// What to print. With `from_start`, `count` is what to skip instead of what to keep.
+@derive(Copy)
+struct Job {
+    lines: bool = true
+    count: u64 = 10
+    from_start: bool = false
+    end: u8 = '\n'
+    headers: Option<bool> = .None
+    follow: Follow = .No
+    retry: bool = false
+    debug: bool = false
+    pause: i32 = 1000
+    printed: bool = false
+    status: u8 = 0
+}
+
+/// Prints whatever `fd` still holds. Only input that fills a page gets the big buffer.
+fn copy_rest(fd: i32) needs { kit.Io } fails { std.os.Errno } {
+    let page: [u8; 4096] = [0; 4096]
+    loop {
+        let got = kit.read(fd, mut page)?
+        if got == 0 { return }
+        kit.emit_block(page[..got])
+        if got == 4096 { return copy_large(fd)? }
+    }
+}
+
+@inline(never)
+fn copy_large(fd: i32) needs { kit.Io } fails { std.os.Errno } {
+    let _ = kit.pass(fd, std.u64.MAX)
+    let buffer: [u8; 131072] = [0; 131072]
+    loop {
+        let got = kit.read(fd, mut buffer)?
+        if got == 0 { return }
+        kit.emit_block(buffer[..got])
+    }
+}
+
+/// Where the last `count` lines or bytes of `data` start. A last line without an end is a line too.
+fn cut(data: [u8], job: Job) -> u64 {
+    if !job.lines { return data.len() - std.num.min(data.len(), job.count) }
+    if job.count == 0 || data.is_empty() { return data.len() }
+    let left = if data[data.len() - 1] == job.end && job.count < std.u64.MAX { job.count + 1 } else { job.count }
+    kit.skip_back(data, job.end, mut left)
+}
+
+/// The end of input whose size isn't known. Small input stays in one page on the stack.
+fn hold(fd: i32, job: Job) needs { kit.Io } fails { std.os.Errno } {
+    let page: [u8; 4096] = [0; 4096]
+    let used: u64 = 0
+    loop {
+        let got = kit.read(fd, mut page[used..4096])?
+        used += got
+        if got == 0 {
+            kit.emit_block(page[cut(page[..used], job)..used])
+            return
+        }
+        if used == 4096 { return hold_large(fd, page, job)? }
+    }
+}
+
+@inline(never)
+fn hold_large(fd: i32, start: [u8], job: Job) needs { kit.Io } fails { std.os.Errno } {
+    let held = std.bytes.Bytes.new()
+    held.push_bytes(start)
+    let block: [u8; 65536] = [0; 65536]
+    let limit: u64 = 131072
+    loop {
+        let got = kit.read(fd, mut block)?
+        if got == 0 { break }
+        held.push_bytes(block[..got])
+        // Dropping what can't be part of the end each time the text doubles keeps the work in proportion.
+        if held.len() >= limit {
+            held.consume(cut(held, job))
+            limit = std.num.max(131072, held.len() * 2)
+        }
+    }
+    kit.emit_block(held.view_range(cut(held, job), held.len()))
+}
+
+/// The last lines of a regular file that is `size` bytes long and read up to `here`.
+fn last_lines(fd: i32, here: u64, size: u64, job: Job) needs { kit.Io } fails { std.os.Errno } {
+    let page: [u8; 4096] = [0; 4096]
+    let from = std.num.max(here, (size - 1) / 4096 * 4096)
+    let got = kit.read_at(fd, mut page[0..size - from], from)?
+    if got < size - from { return hold(fd, job)? }
+    let left = if page[got - 1] == job.end && job.count < std.u64.MAX { job.count + 1 } else { job.count }
+    let at = kit.skip_back(page[..got], job.end, mut left)
+    if left > 0 && from > here { return last_lines_far(fd, here, mut from, job.end, mut left)? }
+    kit.emit_block(page[at..got])
+    let _ = std.os.FdAtSys.lseek(fd, size.to_i64(), 0)?
+    copy_rest(fd)?
+}
+
+/// Looks further back from `to` for the `left` line ends still missing, then prints from there.
+@inline(never)
+fn last_lines_far(fd: i32, here: u64, mut to: u64, end: u8, mut left: u64) needs { kit.Io } fails { std.os.Errno } {
+    let buffer: [u8; 65536] = [0; 65536]
+    while to > here && left > 0 {
+        // Reads end on a multiple of the buffer size, so each one is a whole number of pages.
+        let from = std.num.max(here, (to - 1) / 65536 * 65536)
+        let got = kit.read_at(fd, mut buffer[0..to - from], from)?
+        if got == 0 { break }
+        to = from + kit.skip_back(buffer[..got], end, mut left)
+    }
+    let _ = std.os.FdAtSys.lseek(fd, to.to_i64(), 0)?
+    copy_large(fd)?
+}
+
+/// Everything after the first `count` lines.
+fn skip_lines(fd: i32, job: Job) needs { kit.Io } fails { std.os.Errno } {
+    let left = job.count
+    let page: [u8; 4096] = [0; 4096]
+    while left > 0 {
+        let got = kit.read(fd, mut page)?
+        if got == 0 { return }
+        let at = kit.skip(page[..got], job.end, mut left)
+        if left == 0 { kit.emit_block(page[at..got]) }
+        if got == 4096 && left > 0 { return skip_many_lines(fd, job.end, mut left)? }
+    }
+    copy_rest(fd)?
+}
+
+@inline(never)
+fn skip_many_lines(fd: i32, end: u8, mut left: u64) needs { kit.Io } fails { std.os.Errno } {
+    let buffer: [u8; 65536] = [0; 65536]
+    while left > 0 {
+        let got = kit.read(fd, mut buffer)?
+        if got == 0 { return }
+        let at = kit.skip(buffer[..got], end, mut left)
+        if left == 0 { kit.emit_block(buffer[at..got]) }
+    }
+    copy_large(fd)?
+}
+
+fn skip_bytes(fd: i32, count: u64) needs { kit.Io } fails { std.os.Errno } {
+    let left = count
+    let page: [u8; 4096] = [0; 4096]
+    while left > 0 {
+        let got = kit.read(fd, mut page[0..std.num.min(left, 4096)])?
+        if got == 0 { return }
+        left -= got
+    }
+    copy_rest(fd)?
+}
+
+fn copy(fd: i32, job: Job) needs { kit.Io } fails { std.os.Errno } {
+    if job.from_start && job.lines { return skip_lines(fd, job)? }
+    let st = std.sys.stat_of(0, 0)
+    let _ = std.os.Libc.fstat(fd, mut st)?
+    let size = std.sys.stat_size(st).to_u64()
+    // Files in /proc and /sys claim no size or a full page.
+    let sized = kit.is_regular(st) && size > 4096
+    if job.from_start {
+        if job.count == 0 { return copy_rest(fd)? }
+        if kit.is_regular(st) && job.count < 0x7fffffffffffffff && (try std.os.FdAtSys.lseek(fd, job.count.to_i64(), 1)).is_ok() { return copy_rest(fd)? }
+        return skip_bytes(fd, job.count)?
+    }
+    if !sized { return hold(fd, job)? }
+    let here = std.os.FdAtSys.lseek(fd, 0, 1)?.to_u64()
+    if here >= size { return hold(fd, job)? }
+    if job.count == 0 {
+        let _ = std.os.FdAtSys.lseek(fd, size.to_i64(), 0)?
+        return
+    }
+    if job.lines { return last_lines(fd, here, size, job)? }
+    if size - here > job.count { let _ = std.os.FdAtSys.lseek(fd, (size - job.count).to_i64(), 0)? }
+    copy_rest(fd)?
+}
+
+fn header(mut job: Job, name: [u8]) needs { kit.Io } {
+    let out = kit.Out.new()
+    out.push(if job.printed { "\n==> " } else { "==> " })
+    out.push(if is_stdin(name) { kit.quote("standard input", false) } else { kit.quote(name, false) })
+    out.push(" <==\n")
+    out.flush()
+    job.printed = true
+}
+
+fn is_stdin(name: [u8]) -> bool { name.len() == 1 && name[0] == '-' }
+
+const NONE: i32 = -1
+
+/// A file being followed. `fd` is NONE while it can't be read, for the reason in `code`.
+@derive(Copy)
+struct File { name: kit.Span, fd: i32 = NONE, code: i32 = 0, dev: u64 = 0, ino: u64 = 0, regular: bool = false, untailable: bool = false, unwatched: bool = false }
+
+/// Prints one file. Returns it for following, or nothing if it is given up.
+fn one_file(mut job: Job, text: [u8], at: kit.Span, headers: bool) -> Option<File> needs { kit.Io } {
+    let name = at.of(text)
+    let stdin = is_stdin(name)
+    let file = File { name: at, fd: 0 }
+    if !stdin {
+        try {
+            file.fd = kit.open(name, 0)?
+        } catch {
+            std.os.Errno { code } => {
+                job.status = 1
+                kit.complain(kit.phrase("cannot open ", name, " for reading: ", kit.reason(code)))
+                file.fd = NONE
+                file.code = code
+                return if job.retry { .Some(file) } else { .None }
+            }
+        }
+    }
+    if headers { header(mut job, name) }
+    let failed = false
+    try {
+        copy(file.fd, job)?
+    } catch {
+        std.os.Errno { code } => {
+            job.status = 1
+            failed = true
+            kit.complain(kit.phrase("error reading ", if stdin { "standard input" } else { name }, ": ", kit.reason(code)))
+            // The original gives up on the files after this one too if it had found its place and was printing.
+            // Some file systems find a place in a folder as well.
+            let sized = !job.lines && !job.from_start && (try std.os.FdAtSys.lseek(file.fd, 0, 2)).is_ok()
+            if sized || (job.from_start && (!job.lines || job.count == 0)) { kit.Sys.exit(1) }
+        }
+    }
+    if job.follow == .No {
+        if !stdin { let _ = kit.Sys.close(file.fd) }
+        return .None
+    }
+    if !identify(mut file) {
+        let m = kit.quote(name, false)
+        m.push_str(": cannot follow end of this type of file")
+        if !job.retry { m.push_str("; giving up on this name") }
+        kit.complain(m)
+        drop_file(mut file, 0)
+        file.untailable = true
+        return if job.retry { .Some(file) } else { .None }
+    }
+    if failed && !job.retry { .None } else { .Some(file) }
+}
+
+/// Notes which file `f` has open. False if nothing can be added to that kind of file.
+fn identify(mut f: File) -> bool needs { kit.Io } {
+    let st = std.sys.stat_of(0, 0)
+    if (try std.os.Libc.fstat(f.fd, mut st)).is_err() { return false }
+    f.dev = std.sys.stat_dev(st)
+    f.ino = std.sys.stat_ino(st)
+    f.regular = kit.is_regular(st)
+    let kind = std.sys.stat_mode(st) & 0xF000
+    f.regular || kind == 0x1000 || kind == 0x2000 || kind == 0xC000
+}
+
+fn drop_file(mut f: File, code: i32) needs { kit.Io } {
+    if f.fd > 0 { let _ = kit.Sys.close(f.fd) }
+    f.fd = NONE
+    f.code = code
+    f.unwatched = false
+}
+
+/// Prints what was added to `f` since the last look.
+fn read_more(mut job: Job, mut f: File, text: [u8], headers: bool, mut last: u64) needs { kit.Io } {
+    let name = f.name.of(text)
+    try {
+        if f.regular {
+            let st = std.sys.stat_of(0, 0)
+            let _ = std.os.Libc.fstat(f.fd, mut st)?
+            let at = std.os.FdAtSys.lseek(f.fd, 0, 1)?
+            if std.sys.stat_size(st) == at { return }
+            if std.sys.stat_size(st) < at {
+                let m = kit.quote(name, false)
+                m.push_str(": file truncated")
+                kit.complain(m)
+                let _ = std.os.FdAtSys.lseek(f.fd, 0, 0)?
+            }
+        }
+        let block: [u8; 16384] = [0; 16384]
+        loop {
+            let got = kit.read(f.fd, mut block)?
+            if got == 0 { return }
+            if headers && last != f.name.from { header(mut job, name) }
+            last = f.name.from
+            kit.emit_block(block[..got])
+        }
+    } catch {
+        std.os.Errno { code } => {
+            if code == 11 { return }
+            job.status = 1
+            kit.complain(kit.phrase("error reading ", name, ": ", kit.reason(code)))
+            drop_file(mut f, code)
+        }
+    }
+}
+
+/// Looks at which file the name belongs to now, and switches if it is another one.
+fn reopen(job: Job, mut f: File, text: [u8]) needs { kit.Io } {
+    let name = f.name.of(text)
+    let st = std.sys.stat_of(0, 0)
+    if f.fd >= 0 && kit.stat(name, mut st) && std.sys.stat_ino(st) == f.ino && std.sys.stat_dev(st) == f.dev { return }
+    let next = File { name: f.name }
+    try {
+        // Without waiting, in case the name is a pipe that nothing writes to yet.
+        next.fd = kit.open(name, 2048)?
+    } catch {
+        std.os.Errno { code } => {
+            if f.fd >= 0 { kit.complain(kit.phrase("", name, " has become inaccessible: ", kit.reason(code))) }
+            drop_file(mut f, code)
+            f.untailable = false
+            return
+        }
+    }
+    if !identify(mut next) {
+        if !f.untailable {
+            kit.complain(kit.phrase("", name, " has been replaced with an untailable file", if job.retry { "" } else { "; giving up on this name" }))
+        }
+        drop_file(mut next, 0)
+        drop_file(mut f, 0)
+        f.untailable = true
+        return
+    }
+    kit.complain(kit.phrase("", name, if f.fd >= 0 {
+        " has been replaced;  following new file"
+    } else if f.code == 2 || f.untailable {
+        " has appeared;  following new file"
+    } else {
+        " has become accessible"
+    }, ""))
+    drop_file(mut f, 0)
+    f = next
+}
+
+/// Asks the kernel to report changes to `f`, and to the folder that its name is in.
+/// If that folder can't be watched at the start, following goes on without the kernel's help.
+fn watch(mut events: i32, first: bool, mut f: File, text: [u8], by_name: bool) needs { kit.Io } {
+    let name = f.name.of(text)
+    if f.fd >= 0 {
+        let path = std.bytes.Bytes.new()
+        path.push_str("/proc/self/fd/")
+        path.push_u64(f.fd.to_u64())
+        path.push_byte(0)
+        try {
+            // Modified, attributes changed (which includes deleted), moved.
+            let _ = kit.Sys.inotify_add_watch(events, path, 0x806)?
+            f.unwatched = false
+        } catch {
+            std.os.Errno { code } => {
+                if !f.unwatched && f.regular { kit.complain(kit.phrase("cannot watch ", name, ": ", kit.reason(code))) }
+                f.unwatched = true
+            }
+        }
+    }
+    if by_name {
+        let folder = std.bytes.Bytes.new()
+        if std.bytes.rfind_byte(name, '/') is .Some(slash) { folder.push_bytes(name[..slash + 1]) } else { folder.push_byte('.') }
+        folder.push_byte(0)
+        // Attributes, moved from and to, created, deleted.
+        try {
+            let _ = kit.Sys.inotify_add_watch(events, folder, 0x3C4)?
+        } catch {
+            std.os.Errno { code } => {
+                if first {
+                    kit.complain(kit.phrase("cannot watch parent directory of ", name, ": ", kit.reason(code)))
+                    kit.complain("inotify cannot be used, reverting to polling")
+                    let _ = kit.Sys.close(events)
+                    events = NONE
+                }
+            }
+        }
+    }
+}
+
+fn alive(pids: [i32]) -> bool needs { kit.Io } {
+    for pid in pids {
+        try {
+            let _ = kit.Sys.kill(pid, 0)?
+            return true
+        } catch {
+            std.os.Errno { code } => { if code != 3 { return true } }
+        }
+    }
+    false
+}
+
+/// Prints additions as they come, until every process in `pids` has ended or no file is left.
+/// The kernel reports most changes at once. Looking again after each pause catches the others.
+@inline(never)
+fn follow(mut job: Job, mut files: Vec<File>, text: [u8], pids: [i32], headers: bool) needs { kit.Io } {
+    let events = (try kit.Sys.inotify_init1(2048)).unwrap_or(NONE)
+    let last = files[files.len() - 1].name.from
+    if files.len() > 1 || !pids.is_empty() || job.follow == .Name {
+        for f in files { if f.fd >= 0 && !f.regular { let _ = try std.os.Libc.fcntl(f.fd, 4, 2048) } }
+    }
+    let first = true
+    let ending = false
+    loop {
+        let open: u64 = 0
+        for k in 0..files.len() {
+            let f = files[k]
+            // A descriptor that was opened stays the same, whatever happens to its name.
+            let by_name = job.follow == .Name || f.fd < 0
+            if events >= 0 && (first || by_name) { watch(mut events, first, mut f, text, by_name) }
+            if f.fd >= 0 { read_more(mut job, mut f, text, headers, mut last) }
+            if by_name && (job.follow == .Name || job.retry) {
+                let before = f.fd
+                let ino = f.ino
+                reopen(job, mut f, text)
+                if f.fd >= 0 && (before < 0 || f.ino != ino) {
+                    if events >= 0 { watch(mut events, first, mut f, text, by_name) }
+                    read_more(mut job, mut f, text, headers, mut last)
+                }
+            }
+            if f.fd >= 0 { open += 1 }
+            files[k] = f
+        }
+        first = false
+        if open == 0 && !job.retry {
+            kit.complain("no files remaining")
+            job.status = 1
+            return
+        }
+        if ending { return }
+        if !pids.is_empty() && !alive(pids) {
+            ending = true
+            continue
+        }
+        // Standard output is only here to notice that nobody reads it any more.
+        let wait: [u64; 2] = [1, (events.to_i64().to_u64() & 0xFFFFFFFF) | (1u64 << 32)]
+        let _ = kit.Sys.poll(mut wait, job.pause)
+        if (wait[0] >> 48) & 8 != 0 {
+            let _ = kit.Sys.raise(13)
+            kit.Sys.exit(1)
+        }
+        if events >= 0 {
+            let seen: [u8; 4096] = [0; 4096]
+            while (try kit.read(events, mut seen)).unwrap_or(0) > 0 {}
+        }
+    }
+}
+
+fn next_item(mut walk: kit.Walk, text: [u8]) -> kit.Item needs { kit.Io } {
+    let item = walk.next(text, b"c:n:fFqs:vz0123456789", [
+        kit.Long { name: "bytes", takes: .Value, code: 'c' },
+        kit.Long { name: "follow", takes: .Maybe, code: 'f' },
+        kit.Long { name: "lines", takes: .Value, code: 'n' },
+        kit.Long { name: "max-unchanged-stats", takes: .Value, code: 'u' },
+        kit.Long { name: "pid", takes: .Value, code: 'p' },
+        kit.Long { name: "quiet", takes: .Nothing, code: 'q' },
+        kit.Long { name: "retry", takes: .Nothing, code: 'r' },
+        kit.Long { name: "silent", takes: .Nothing, code: 'q' },
+        kit.Long { name: "sleep-interval", takes: .Value, code: 's' },
+        kit.Long { name: "verbose", takes: .Nothing, code: 'v' },
+        kit.Long { name: "zero-terminated", takes: .Nothing, code: 'z' },
+        kit.Long { name: "debug", takes: .Nothing, code: 'd' },
+        kit.Long { name: "help", takes: .Nothing, code: 'H' },
+        kit.Long { name: "version", takes: .Nothing, code: 'V' },
+    ], 1)
+    if item is .Opt { code, .. } {
+        if code >= '0' && code <= '9' {
+            let m = std.bytes.of_str("option used in invalid context -- ")
+            m.push(code)
+            quit(m)
+        }
+    }
+    item
+}
+
+fn quit(message: [u8]) needs { kit.Io } {
+    kit.complain(message)
+    kit.Sys.exit(1)
+}
+
+/// Sets the count from the value of `-n` or `-c`.
+fn set_count(mut job: Job, value: [u8], lines: bool) needs { kit.Io } {
+    job.lines = lines
+    job.from_start = !value.is_empty() && value[0] == '+'
+    let number = if !value.is_empty() && value[0] == '-' { value[1..] } else { value }
+    // A second `-` makes a negative number, which is out of range unless it is 0.
+    let negative = number.len() > 1 && number[0] == '-' && number[1] >= '0' && number[1] <= '9'
+    let n = kit.parse_count(if negative { number[1..] } else { number })
+    if n.is_none() || (negative && n != .Some(0)) {
+        quit(kit.phrase(if lines { "invalid number of lines: " } else { "invalid number of bytes: " }, number,
+            if negative && n.is_some() { ": " } else { "" }, if negative && n.is_some() { kit.reason(75) } else { "" }))
+    }
+    job.count = n ?? 0
+    if job.from_start && job.count > 0 { job.count -= 1 }
+}
+
+/// A whole number of at most `most`, or a message that starts with `what`.
+fn whole(value: [u8], most: u64, what: str) -> u64 needs { kit.Io } {
+    let digits = !value.is_empty()
+    for c in value { if c < '0' || c > '9' { digits = false } }
+    if digits {
+        if kit.parse_count(value) is .Some(n) {
+            if n <= most { return n }
+        }
+    }
+    quit(kit.phrase(what, value, if digits { ": " } else { "" }, if digits { kit.reason(75) } else { "" }))
+    0
+}
+
+fn set_pause(mut job: Job, value: [u8]) needs { kit.Io } {
+    let from: u64 = 0
+    while from < value.len() && value[from] == ' ' { from += 1 }
+    let seconds = (try std.num.parse_f64_bytes(value[from..])).unwrap_or(0.0 - 1.0)
+    if !(seconds >= 0.0) { quit(kit.phrase("invalid number of seconds: ", value, "", "")) }
+    job.pause = if seconds > 2000000.0 { 2000000000 } else { (seconds * 1000.0).to_i32() }
+}
+
+/// Reads the old form, `-NUM` or `+NUM` and letters, if `arg` is that.
+fn old_form(mut job: Job, arg: [u8]) -> bool needs { kit.Io } {
+    let at: u64 = 1
+    while at < arg.len() && arg[at] >= '0' && arg[at] <= '9' { at += 1 }
+    let digits = at
+    let lines = true
+    let unit: u64 = 1
+    if at < arg.len() && (arg[at] == 'b' || arg[at] == 'c' || arg[at] == 'l') {
+        lines = arg[at] == 'l'
+        if arg[at] == 'b' { unit = 512 }
+        at += 1
+    }
+    let follow = at < arg.len() && arg[at] == 'f'
+    if follow { at += 1 }
+    // `-`, `-c` and `-f` have their usual meaning.
+    if at != arg.len() || (arg[0] == '-' && digits == 1 && (arg.len() == 1 || arg[1] == 'c' || arg[1] == 'f')) { return false }
+    job.lines = lines
+    job.from_start = arg[0] == '+'
+    if follow { job.follow = .Descriptor }
+    let n = if digits == 1 { 10 } else { kit.parse_count(arg[1..digits]) ?? 0 }
+    n = if n > std.u64.MAX / unit { std.u64.MAX } else { n * unit }
+    job.count = if job.from_start && n > 0 { n - 1 } else { n }
+    true
+}
+
+/// The old form counts only as the first argument, with at most one file after it.
+fn old_form_allowed(text: [u8], first: u64) -> bool {
+    if first + 1 >= text.len() || (text[first] != '-' && text[first] != '+') { return false }
+    let second = std.bytes.find_byte(text, first, text.len(), 0) + 1
+    if second >= text.len() { return true }
+    let third = std.bytes.find_byte(text, second, text.len(), 0) + 1
+    if third == second + 3 && text[second] == '-' && text[second + 1] == '-' {
+        return third >= text.len() || std.bytes.find_byte(text, third, text.len(), 0) + 1 >= text.len()
+    }
+    third >= text.len() && !(third > second + 2 && text[second] == '-')
+}
+
+fn run() -> u8 needs { kit.Io } {
+    let args = kit.Args.load()
+    let text = args.text()
+    let job = Job {}
+    let start = kit.Walk.start(text)
+    if old_form_allowed(text, start.at) {
+        let end = std.bytes.find_byte(text, start.at, text.len(), 0)
+        if old_form(mut job, text[start.at..end]) { start.at = end + 1 }
+    }
+    let count: u64 = 0
+    let by_name = false
+    let pids = Vec.new<i32>()
+    let walk = start
+    loop {
+        match next_item(mut walk, text) {
+            .Operand { at } => {
+                count += 1
+                if is_stdin(at.of(text)) { by_name = true }
+            }
+            .End => break,
+            .Opt { code, value } => match code {
+                'q' => { job.headers = .Some(false) }
+                'v' => { job.headers = .Some(true) }
+                'z' => { job.end = 0 }
+                'd' => { job.debug = true }
+                'r' => { job.retry = true }
+                'F' => {
+                    job.follow = .Name
+                    job.retry = true
+                }
+                'f' => {
+                    job.follow = .Descriptor
+                    if value is .Some(v) {
+                        if kit.choose(v.of(text), ["descriptor", "name"]) is .Some(k) {
+                            if k == 1 { job.follow = .Name }
+                        } else {
+                            kit.complain(kit.phrase("invalid argument ", v.of(text), " for ", kit.quote("--follow", true)))
+                            kit.bad_choice(["descriptor", "name"], 1)
+                        }
+                    }
+                }
+                _ => {
+                    if value is .Some(v) {
+                        match code {
+                            'p' => pids.push(whole(v.of(text), 2147483647, "invalid PID: ").to_i32()),
+                            'u' => { let _ = whole(v.of(text), std.u64.MAX, "invalid maximum number of unchanged stats between opens: ") }
+                            's' => set_pause(mut job, v.of(text)),
+                            _ => set_count(mut job, v.of(text), code == 'n'),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if job.retry && job.follow == .No { kit.complain("warning: --retry ignored; --retry is useful only when following") }
+    if job.retry && job.follow == .Descriptor { kit.complain("warning: --retry only effective for the initial open") }
+    if !pids.is_empty() && job.follow == .No { kit.complain("warning: PID ignored; --pid=PID is useful only when following") }
+    if job.follow == .Name && (by_name || count == 0) { quit(kit.phrase("cannot follow ", "-", " by name", "")) }
+    if job.follow == .No && job.count == (if job.from_start { std.u64.MAX - 1 } else { 0 }) { return 0 }
+    let headers = job.headers ?? (count > 1)
+    let files = Vec.new<File>()
+    let piped = false
+    if count == 0 {
+        one_of(mut job, mut files, b"-", kit.Span { from: 0, to: 1 }, headers, mut piped)
+    }
+    walk = start
+    loop {
+        match next_item(mut walk, text) {
+            .Operand { at } => one_of(mut job, mut files, text, at, headers, mut piped),
+            .End => break,
+            .Opt { .. } => (),
+        }
+    }
+    if job.follow == .No { return job.status }
+    if files.is_empty() {
+        if piped { return job.status }
+        kit.complain("no files remaining")
+        return 1
+    }
+    if job.debug { kit.complain(if by_name || count == 0 { "using polling mode" } else { "using notification mode" }) }
+    follow(mut job, mut files, if count == 0 { "-" } else { text }, pids, headers)
+    job.status
+}
+
+/// Prints one file and keeps it if it is to be followed. Nothing can be added to a pipe on standard input.
+fn one_of(mut job: Job, mut files: Vec<File>, text: [u8], at: kit.Span, headers: bool, mut piped: bool) needs { kit.Io } {
+    if one_file(mut job, text, at, headers) is .Some(file) {
+        if file.fd == 0 && !file.regular && is_pipe(0) { piped = true } else { files.push(file) }
+    }
+}
+
+fn is_pipe(fd: i32) -> bool needs { kit.Io } {
+    let st = std.sys.stat_of(0, 0)
+    let _ = try std.os.Libc.fstat(fd, mut st)
+    let kind = std.sys.stat_mode(st) & 0xF000
+    kind == 0x1000 || kind == 0xC000
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys } {
+        kit.finish(run())
+        0
+    }
+}

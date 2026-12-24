@@ -1,9 +1,11 @@
 """Compare a tool with the original on synthetic inputs: check.py NAME BINARY [SEED [ROUNDS]].
 
-Cases live in cases/NAME.py. Exit code, output and error text must all match. Where bubblewrap
+Cases live in cases/NAME.py. Exit code, output and error text must all match. SCENARIOS there are
+functions that start the tool themselves, to change its files while it runs. Where bubblewrap
 works, both programs run with only their temporary folder writable and no network.
 """
 import json, os, random, runpy, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -83,6 +85,13 @@ def run(command, case, folder, position=False):
     return done.returncode, (done.stdout or b'') + (b'[stdin left at %d]' % at if at else b''), done.stderr
 
 
+def play(scenario, command):
+    """Runs one scenario in a fresh folder."""
+    with tempfile.TemporaryDirectory() as folder:
+        os.mkdir(os.path.join(folder, 'folder'))
+        return scenario(sandbox(folder) + command, folder)
+
+
 def main():
     name, mine = sys.argv[1], os.path.abspath(sys.argv[2])
     seed, rounds = (int(x) for x in (sys.argv[3:] + ['1', '300'][len(sys.argv) - 3:]))
@@ -100,6 +109,18 @@ def main():
     # The original names itself as it was started, and some print the whole path in one message.
     own, theirs = mine.encode(), f'/usr/bin/{name}'.encode()
     failed = 0
+
+    def compare(case, want, got):
+        nonlocal failed
+        want = (*want[:2], want[2].replace(theirs, name.encode()))
+        got = (*got[:2], got[2].replace(own, name.encode()))
+        if want != got:
+            failed += 1
+            if failed <= 5:
+                print(f'FAIL {name} {case}')
+                for label, (code, out, err) in (('want', want), ('got ', got)):
+                    print(f'  {label} exit {code} {out[-300:]!r} {err[:300]!r}')
+
     with tempfile.TemporaryDirectory() as folder:
         box = sandbox(folder)
         contained = os.environ.get('BLOODBOX_CONTAINED') == '1'   # already in a throwaway container
@@ -110,15 +131,13 @@ def main():
             with open(os.path.join(folder, file), 'wb') as handle:
                 handle.write(data)
         for case in cases:
-            want, got = (run(box + command, case, folder, spec.get('POSITION')) for command in (original, [mine]))
-            want = (*want[:2], want[2].replace(theirs, name.encode()))
-            got = (*got[:2], got[2].replace(own, name.encode()))
-            if want != got:
-                failed += 1
-                if failed <= 5:
-                    print(f'FAIL {name} {case}')
-                    for label, (code, out, err) in (('want', want), ('got ', got)):
-                        print(f'  {label} exit {code} {out[-300:]!r} {err[:300]!r}')
+            compare(case, *(run(box + command, case, folder, spec.get('POSITION')) for command in (original, [mine])))
+    # Scenarios mostly wait, so many can run at once.
+    scenarios = spec.get('SCENARIOS', [])
+    with ThreadPoolExecutor(12) as pool:
+        for scenario, *results in zip(scenarios, *(pool.map(lambda s, c=command: play(s, c), scenarios) for command in (original, [mine]))):
+            compare(scenario.about, *results)
+    cases += scenarios
     print(f'{len(cases) - failed} of {len(cases)} match')
     sys.exit(failed > 0)
 

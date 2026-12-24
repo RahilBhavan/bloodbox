@@ -6,6 +6,7 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 |---|---|---|---|
 | `wc` | correct, open | startup, memory | `-L` on several threads |
 | `head` | correct, open | memory | read and write on two threads |
+| `tail` | correct, open | memory | count blocks on several threads for large `-n` |
 
 ## What every tool can reuse
 

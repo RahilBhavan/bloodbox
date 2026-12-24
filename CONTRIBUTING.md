@@ -1,7 +1,7 @@
 # Contributing
 
 1. Pick a tool from `tools.csv`. Run `./dev new NAME`.
-2. Add `cases/NAME.py` before tuning: `CHECKS`, a seeded `random_case`, and `BENCH`. `check.py` explains the notation. Checks compare exit code, output and error text.
+2. Add `cases/NAME.py` before tuning: `CHECKS`, a seeded `random_case`, and `BENCH`. `check.py` explains the notation. Checks compare exit code, output and error text. For a tool that keeps running, add `SCENARIOS` that change its files while it runs (see `cases/tail.py`).
 3. Run `./dev build NAME`, `./dev check NAME`, `./dev test NAME` and `./dev lint NAME`.
 4. Run `./dev bench NAME`, then `./dev table`.
 5. Open a pull request with the results before and after. Include results that got worse.

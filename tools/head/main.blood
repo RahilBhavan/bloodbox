@@ -8,22 +8,6 @@ namespace head
 @derive(Copy)
 struct Job { lines: bool = true, count: u64 = 10, all_but: bool = false, end: u8 = '\n', headers: Option<bool> = .None, printed: bool = false, status: u8 = 0 }
 
-fn emit(data: [u8]) needs { kit.Io } {
-    try {
-        kit.write_all(1, data)?
-    } catch {
-        // The original notices a failed small write only when it closes its output, and says so differently.
-        std.os.Errno { code } => {
-            kit.complain(if data.len() < 4096 {
-                kit.phrase_plain("write error: ", kit.reason(code))
-            } else {
-                kit.phrase("error writing ", "standard output", ": ", kit.reason(code))
-            })
-            kit.Sys.exit(1)
-        }
-    }
-}
-
 /// Moves back over input that was read but not printed, for whatever reads the file next.
 /// A pipe can't do this, and that is fine.
 fn give_back(fd: i32, unused: u64) needs { kit.Io } {
@@ -37,7 +21,7 @@ fn copy_bytes(fd: i32, count: u64) needs { kit.Io } fails { std.os.Errno } {
     while left > 0 {
         let got = kit.read(fd, mut page[0..std.num.min(left, 4096)])?
         if got == 0 { return }
-        emit(page[..got])
+        kit.emit_block(page[..got])
         left -= got
         if got == 4096 { return copy_rest(fd, left)? }
     }
@@ -50,7 +34,7 @@ fn copy_rest(fd: i32, count: u64) needs { kit.Io } fails { std.os.Errno } {
     while left > 0 {
         let got = kit.read(fd, mut buffer[0..std.num.min(left, 131072)])?
         if got == 0 { return }
-        emit(buffer[..got])
+        kit.emit_block(buffer[..got])
         left -= got
     }
 }
@@ -61,7 +45,7 @@ fn copy_lines(fd: i32, mut buffer: [u8], end: u8, mut left: u64, once: bool) -> 
         let got = kit.read(fd, mut buffer)?
         if got == 0 { return true }
         let to = kit.skip(buffer[..got], end, mut left)
-        emit(buffer[..to])
+        kit.emit_block(buffer[..to])
         if left == 0 {
             give_back(fd, got - to)
             return true
@@ -86,7 +70,7 @@ fn hold_back(fd: i32, job: Job) needs { kit.Io } fails { std.os.Errno } {
         used += got
         if got == 0 {
             let to = cut(page[..used], job)
-            emit(page[..to])
+            kit.emit_block(page[..to])
             give_back(fd, used - to)
             return
         }
@@ -120,14 +104,14 @@ fn hold_back_large(fd: i32, start: [u8], job: Job) needs { kit.Io } fails { std.
         }
         // Moving the rest to the front costs as much as it saves until a good part can go.
         if ready > held.len() / 2 || ready >= 1048576 {
-            emit(held.view_range(0, ready))
+            kit.emit_block(held.view_range(0, ready))
             held.consume(ready)
         } else if job.lines {
             lines += kit.count(held.view_range(0, ready), job.end)
         }
     }
     let to = cut(held, job)
-    emit(held.view_range(0, to))
+    kit.emit_block(held.view_range(0, to))
     give_back(fd, held.len() - to)
 }
 
