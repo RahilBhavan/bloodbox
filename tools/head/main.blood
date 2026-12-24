@@ -233,7 +233,7 @@ fn set_count(mut job: Job, value: [u8], lines: bool) needs { kit.Io } {
     if kit.parse_count(number) is .Some(n) {
         job.count = n
     } else {
-        kit.complain(kit.phrase(if lines { "invalid number of lines: " } else { "invalid number of bytes: " }, number, "", ""))
+        kit.complain(kit.phrase_value(if lines { "invalid number of lines: " } else { "invalid number of bytes: " }, number, "", ""))
         kit.Sys.exit(1)
     }
 }

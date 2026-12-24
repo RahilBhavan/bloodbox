@@ -35,6 +35,8 @@ CHECKS += [['fields.txt'], ['-f'], ['-d'], ['-f1', '-f2'], ['-b1', '-f1'], ['-f'
 CHECKS += [[*flags, '-d', '\n', via + f] for f in ('one_newline.txt', 'only_newlines.txt', 'with space.txt', 'no_newline.txt', 'empty.txt', '-dash.txt') for via in '<|'
            for flags in (['-f1'], ['-f2'], ['-f2-'], ['-s', '-f1'], ['-s', '-f2'], ['-s', '-f9'], ['--complement', '-f1'], ['--complement', '-f1-'], ['-s', '--complement', '-f1-'], ['-z', '-f2'])]
 CHECKS += [[*flags, '--complement', '-f1-', f] for f in SMALL for flags in ([], ['-d:'], ['-w'], ['-s'], ['-O', 'X'], ['-z'])]
+WEIRD = ["it's", 'a\\b', '\x01', '\n', 'é', '1é', '"']
+CHECKS += [[o + v, 'plain.txt'] for o in ('-f', '-c', '--nope=', '--whitespace-delimited=') for v in WEIRD]
 
 
 def random_case(rng):

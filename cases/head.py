@@ -13,6 +13,8 @@ CHECKS += [['-1', '-2', 'plain.txt'], ['plain.txt', '-2'], ['-q5'], ['-n', '1', 
            ['--lines'], ['--v'], ['--lines', '2', 'plain.txt'], ['-n2', '-c3', 'plain.txt'], ['-c3', '-n2', 'plain.txt'], ['-zn2', 'nul.txt'], ['-zn-1', 'nul.txt'],
            ['plain.txt', '>full'], ['-c', '9999999', 'many.txt', '>full'], ['-n', '1', '-', '-', '<plain.txt'], ['-v', '<plain.txt'],
            ['POSIXLY_CORRECT=1', 'plain.txt', '-n1'], ['plain.txt', 'missing.txt', 'fields.txt'], ['missing.txt', 'fields.txt', 'plain.txt']]
+WEIRD = ["it's", 'a\\b', '\x01', '\n', 'é', '1é', '"']
+CHECKS += [[o + v, 'plain.txt'] for o in ('-n', '-c', '--nope=') for v in WEIRD]
 
 
 def random_case(rng):

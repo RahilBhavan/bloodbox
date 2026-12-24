@@ -12,6 +12,7 @@ pub shareable extern service Sys {
     fn exit(code: i32) = "_exit";
     fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill";
     fn sched_yield() -> i32 = "sched_yield";
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
     fn raise(signal: i32) -> i32 = "raise";
     /// Each entry is a `struct pollfd`: the descriptor, then what to wait for from bit 32, then what happened from bit 48.
     fn poll(mut entries: [u64], milliseconds: i32) -> i32 = "poll";
@@ -141,6 +142,16 @@ pub fn phrase(before: str, name: [u8], after: str, reason: [u8]) -> std.bytes.By
     let m = std.bytes.Bytes.new()
     m.push_str(before)
     m.push_bytes(quote(name, true))
+    m.push_str(after)
+    m.push_bytes(reason)
+    m
+}
+
+/// Like `phrase`, for an option's value or an operand instead of a file name.
+pub fn phrase_value(before: str, value: [u8], after: str, reason: [u8]) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    m.push_str(before)
+    m.push_bytes(quote_value(value))
     m.push_str(after)
     m.push_bytes(reason)
     m

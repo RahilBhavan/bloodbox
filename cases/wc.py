@@ -11,6 +11,8 @@ CHECKS += [['--files0-from=names0.txt'], ['--files0-from=-', '<names0.txt'], ['-
            ['--total=a', 'plain.txt'], ['--total='], ['--total'], ['--', '-l'], ['--', '-dash.txt'], ['-dash.txt'], ['plain.txt', '-l'],
            ['POSIXLY_CORRECT=1', 'plain.txt', '-l'], ['POSIXLY_CORRECT=1', '-w', 'spaces.txt'], ['plain.txt', '>full'],
            ['-', '-', '<plain.txt'], ['*', 'a$b', "it's not", 'tab\there', '\x01', '~x', '#x', 'x=y', '{', '"\'']]
+WEIRD = ["it's", 'a\\b', '\x01', '\n', 'é', '1é', '"']
+CHECKS += [[o + v, 'plain.txt'] for o in ('--total=', '--nope=', '--files0-from=') for v in WEIRD + ['']] + [['--files0-from=names0.txt', v] for v in WEIRD]
 
 
 def random_case(rng):

@@ -129,7 +129,7 @@ priv fn long_option(mut w: Walk, text: [u8], arg: Span, long: [Long], status: i3
             }
         }
     }
-    if found == long.len() { reject("unrecognized option '", text[arg.from..eq], "'", status) }
+    if found == long.len() { reject("unrecognized option '", text[arg.from..arg.to], "'", status) }
     if clash && !exact {
         let m = std.bytes.Bytes.new()
         m.push_str("option '")
@@ -171,13 +171,17 @@ pub fn choose(word: [u8], all: [str]) -> Option<u64> {
     if many { .None } else { found }
 }
 
-/// Lists the words an option accepts and ends the program with `status`.
-pub fn bad_choice(all: [str], status: i32) needs { Io } {
+/// Complains about `word`, which `choose` refused for `option`, lists the words that are accepted,
+/// and ends the program with `status`.
+pub fn bad_choice(word: [u8], option: str, all: [str], status: i32) needs { Io } {
+    let fits: u64 = 0
+    for w in all { if std.bytes.starts_with(w, word) { fits += 1 } }
+    complain(phrase_value(if fits > 1 { "ambiguous argument " } else { "invalid argument " }, word, " for ", quote_value(option)))
     let m = std.bytes.Bytes.new()
     m.push_str("Valid arguments are:\n")
-    for word in all {
+    for w in all {
         m.push_str("  - '")
-        m.push_str(word)
+        m.push_str(w)
         m.push_str("'\n")
     }
     let _ = try write_all(2, m)

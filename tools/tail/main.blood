@@ -483,7 +483,7 @@ fn set_count(mut job: Job, value: [u8], lines: bool) needs { kit.Io } {
     let negative = number.len() > 1 && number[0] == '-' && number[1] >= '0' && number[1] <= '9'
     let n = kit.parse_count(if negative { number[1..] } else { number })
     if n.is_none() || (negative && n != .Some(0)) {
-        quit(kit.phrase(if lines { "invalid number of lines: " } else { "invalid number of bytes: " }, number,
+        quit(kit.phrase_value(if lines { "invalid number of lines: " } else { "invalid number of bytes: " }, number,
             if negative && n.is_some() { ": " } else { "" }, if negative && n.is_some() { kit.reason(75) } else { "" }))
     }
     job.count = n ?? 0
@@ -499,7 +499,7 @@ fn whole(value: [u8], most: u64, what: str) -> u64 needs { kit.Io } {
             if n <= most { return n }
         }
     }
-    quit(kit.phrase(what, value, if digits { ": " } else { "" }, if digits { kit.reason(75) } else { "" }))
+    quit(kit.phrase_value(what, value, if digits { ": " } else { "" }, if digits { kit.reason(75) } else { "" }))
     0
 }
 
@@ -507,7 +507,7 @@ fn set_pause(mut job: Job, value: [u8]) needs { kit.Io } {
     let from: u64 = 0
     while from < value.len() && value[from] == ' ' { from += 1 }
     let seconds = (try std.num.parse_f64_bytes(value[from..])).unwrap_or(0.0 - 1.0)
-    if !(seconds >= 0.0) { quit(kit.phrase("invalid number of seconds: ", value, "", "")) }
+    if !(seconds >= 0.0) { quit(kit.phrase_value("invalid number of seconds: ", value, "", "")) }
     job.pause = if seconds > 2000000.0 { 2000000000 } else { (seconds * 1000.0).to_i32() }
 }
 
@@ -584,8 +584,7 @@ fn run() -> u8 needs { kit.Io } {
                         if kit.choose(v.of(text), ["descriptor", "name"]) is .Some(k) {
                             if k == 1 { job.follow = .Name }
                         } else {
-                            kit.complain(kit.phrase("invalid argument ", v.of(text), " for ", kit.quote("--follow", true)))
-                            kit.bad_choice(["descriptor", "name"], 1)
+                            kit.bad_choice(v.of(text), "--follow", ["descriptor", "name"], 1)
                         }
                     }
                 }

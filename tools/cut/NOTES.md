@@ -12,6 +12,7 @@ Measured on December 23, 2026 on the machine named in the result file, with othe
 | Share large files between threads, 64 KB at a time, and print in order | `-d ' ' -f2`: about 9 ms, original 46 to 64 ms |
 | Pieces of 64 KB instead of 32 KB | 15 to 25% faster |
 | 4 threads instead of 8 | Same time within noise, half the CPU time, peak memory 0.8 MB instead of 0.9 to 1.6 MB |
+| Buffers sized once instead of growing a little for each piece, and no larger than the output can be | Peak memory of the worst case from 1.5 MB to under 1.1 MB |
 | `-w`: mark the first blank of each run in the same 64-byte masks instead of byte by byte | 34 ms to 9 ms |
 
 ## Where the original can't be matched

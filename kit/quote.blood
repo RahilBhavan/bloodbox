@@ -82,3 +82,42 @@ test "quotes names like a shell" {
     assert quote(b"it's", false).to_str()? == "\"it's\""
     assert quote(b"a\nb", false).to_str()? == "'a'$$'\\n''b'"
 }
+
+/// `value` in single quotes with C escapes, as the originals show option values and operands.
+/// File names use `quote` instead.
+pub fn quote_value(value: [u8]) -> std.bytes.Bytes {
+    let q = std.bytes.Bytes.new()
+    q.push_byte('\'')
+    for c in value {
+        let letter: u8 = match c {
+            7 => 'a',
+            8 => 'b',
+            9 => 't',
+            10 => 'n',
+            11 => 'v',
+            12 => 'f',
+            13 => 'r',
+            '\'' => '\'',
+            '\\' => '\\',
+            _ => 0,
+        }
+        if letter != 0 {
+            q.push_byte('\\')
+            q.push_byte(letter)
+        } else if c < 32 || c > 126 {
+            q.push_byte('\\')
+            q.push_byte('0' + c / 64)
+            q.push_byte('0' + c / 8 % 8)
+            q.push_byte('0' + c % 8)
+        } else {
+            q.push_byte(c)
+        }
+    }
+    q.push_byte('\'')
+    q
+}
+
+test "values are quoted with C escapes" {
+    assert quote_value(b"a'b\\c\n").view_of() == b"'a\\'b\\\\c\\n'"
+    assert quote_value(b"\x01\xff").view_of() == b"'\\001\\377'"
+}

@@ -1,0 +1,473 @@
+/// `uniq [OPTION]... [INPUT [OUTPUT]]`: drops, counts or groups equal lines that follow each other.
+///
+/// Supports every option of the original except `--help` and `--version`: `-c -d -D -f -i -s -u -w
+/// -z`, `--all-repeated --group`, their long names, and the old `-NUM` and `+NUM` forms. Text is
+/// read in the C locale: one byte is one character.
+namespace uniq
+
+@derive(Eq, Copy)
+enum Gap { None, Before, Between, After, Both }
+
+@derive(Copy)
+struct Job {
+    /// Which lines of a group to print: the first one of a single line, the first one of several, all of several.
+    single: bool = true
+    first: bool = true
+    others: bool = false
+    count: bool = false
+    group: bool = false
+    gap: Gap = .None
+    fold: bool = false
+    fields: u64 = 0
+    skip: u64 = 0
+    width: u64 = 0xFFFFFFFFFFFFFFFF
+    end: u8 = '\n'
+    /// Whether whole lines are compared byte for byte.
+    plain: bool = true
+}
+
+/// The group being read. `line` is one of its lines. While `borrowed`, its first line lies before this piece.
+@derive(Copy)
+struct Group { line: kit.Span = kit.Span { from: 0, to: 0 }, count: u64 = 0, borrowed: bool = false, lead: u64 = 0, printed: bool = false }
+
+/// What separates fields. A line can hold a newline when it ends with a NUL.
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' }
+
+/// The part of a line that counts.
+fn key(text: [u8], line: kit.Span, job: Job) -> [u8] from { text } {
+    if job.plain { return text[line.from..line.to] }
+    let at = line.from
+    let left = job.fields
+    while left > 0 && at < line.to {
+        while at < line.to && is_blank(text[at]) { at += 1 }
+        while at < line.to && !is_blank(text[at]) { at += 1 }
+        left -= 1
+    }
+    at += std.num.min(job.skip, line.to - at)
+    text[at..at + std.num.min(job.width, line.to - at)]
+}
+
+fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+@inline
+fn same(a: [u8], b: [u8], fold: bool) -> bool {
+    if a.len() != b.len() { return false }
+    if !fold { return a == b }
+    for k in 0..a.len() { if lower(a[k]) != lower(b[k]) { return false } }
+    true
+}
+
+/// The longest output for one line apart from the line: a count, a space, a line end and two gaps.
+const EXTRA: u64 = 32
+
+@inline
+fn put(mut out: [u8], mut used: u64, text: [u8], line: kit.Span) {
+    let size = line.to - line.from
+    if size <= 32 && line.from + 32 <= text.len() && used + 32 <= out.len() {
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(text, line.from), mut out, used)
+    } else {
+        let _ = std.slice.copy_bytes(mut out[used..used + size], text[line.from..line.to])
+    }
+    used += size
+}
+
+fn put_byte(mut out: [u8], mut used: u64, c: u8) {
+    out[used] = c
+    used += 1
+}
+
+/// Appends a count in at least 7 columns, and a space.
+fn put_count(mut out: [u8], mut used: u64, count: u64) {
+    let digits: u64 = 1
+    let most: u64 = 10
+    while digits < 19 && count >= most {
+        digits += 1
+        most = most * 10
+    }
+    let width = std.num.max(digits, 7)
+    let rest = count
+    for k in 1..=width {
+        out[used + width - k] = if k <= digits { '0' + (rest % 10).to_u8() } else { ' ' }
+        rest = rest / 10
+    }
+    out[used + width] = ' '
+    used += width + 1
+}
+
+/// Whether a group can be printed only when it is known whether more lines follow.
+fn waits(job: Job) -> bool { !job.others && (job.count || job.single != job.first) }
+
+/// Prints a finished group for the options that had to wait for its end.
+@inline
+fn close(text: [u8], line: kit.Span, count: u64, job: Job, mut out: [u8], mut used: u64) {
+    if !(if count == 1 { job.single } else { job.first }) { return }
+    if job.count { put_count(mut out, mut used, count) }
+    put(mut out, mut used, text, line)
+    put_byte(mut out, mut used, job.end)
+}
+
+/// Goes through the lines of `text[lines]` until the end or until `out` has no room for another one.
+/// Returns where it stopped.
+@overflow(wrap)
+fn step(text: [u8], lines: kit.Span, job: Job, mut g: Group, mut out: [u8], mut used: u64) -> u64 {
+    let late = waits(job)
+    let at = lines.from
+    let old = key(text, g.line, job)
+    // The line ends in the 64 bytes from `block`.
+    let block = at
+    let ends = ends_at(text, block, lines.to, job.end)
+    while at < lines.to {
+        while ends == 0 {
+            block += 64
+            ends = ends_at(text, block, lines.to, job.end)
+        }
+        let line = kit.Span { from: at, to: block + std.u64.trailing_zeros(ends) }
+        if used + (line.to - line.from) + (g.line.to - g.line.from) + EXTRA > out.len() { return at }
+        ends &= ends - 1
+        at = line.to + 1
+        let new = key(text, line, job)
+        if g.count > 0 && same(old, new, job.fold) {
+            g.count += 1
+            if job.others {
+                if g.count == 2 && !job.group {
+                    if job.gap == .Before || (job.gap == .Between && g.printed) { put_byte(mut out, mut used, job.end) }
+                    if job.first {
+                        put(mut out, mut used, text, g.line)
+                        put_byte(mut out, mut used, job.end)
+                    }
+                }
+                // Without the first of each group, the original leaves out the last line instead.
+                put(mut out, mut used, text, if job.first { line } else { g.line })
+                put_byte(mut out, mut used, job.end)
+                if !job.first { g.line = line }
+                g.printed = true
+            }
+            continue
+        }
+        if g.count > 0 && late {
+            if g.borrowed {
+                g.lead = g.count - 1
+                g.borrowed = false
+            } else {
+                close(text, g.line, g.count, job, mut out, mut used)
+            }
+        }
+        if !late && job.single {
+            if job.group && (job.gap == .Before || job.gap == .Both || (g.printed && job.gap != .None)) { put_byte(mut out, mut used, job.end) }
+            put(mut out, mut used, text, line)
+            put_byte(mut out, mut used, job.end)
+            g.printed = true
+        }
+        g.line = line
+        g.count = 1
+        old = new
+    }
+    at
+}
+
+@inline @overflow(wrap)
+fn ends_at(text: [u8], at: u64, to: u64, end: u8) -> u64 {
+    if at + 64 <= text.len() { return kit.mask(text, at, end) }
+    let m: u64 = 0
+    for k in at..std.num.min(text.len(), to) { if text[k] == end { m |= 1u64 << (k - at) } }
+    m
+}
+
+impl kit.Work for Job {
+    fn apart(w: Job, text: [u8], before: Option<kit.Span>, lines: kit.Span, mut out: std.bytes.Bytes) -> kit.Part {
+        let g = Group {}
+        if before is .Some(line) { g = Group { line, count: 1, borrowed: true, printed: true } }
+        let used: u64 = 0
+        let at = lines.from
+        if out.len() == 0 { out.resize(98304, 0) }
+        loop {
+            at = step(text, kit.Span { from: at, to: lines.to }, w, mut g, mut out.slice_mut(0, out.len()), mut used)
+            if at >= lines.to { break }
+            out.resize(out.len() * 2, 0)
+        }
+        if g.borrowed { return kit.Part { used, lead: g.count - 1 } }
+        kit.Part { used, lead: g.lead, open: g.line, count: g.count }
+    }
+
+    fn join(w: Job, text: [u8], part: kit.Part, mut carry: kit.Carry, mut front: std.bytes.Bytes) {
+        if !waits(w) { return }
+        carry.count += part.lead
+        if part.count == 0 { return }
+        finish(w, carry, mut front)
+        carry.line.clear()
+        carry.line.push_bytes(part.open.of(text))
+        carry.count = part.count
+    }
+}
+
+/// Prints the group that `carry` holds.
+fn finish(job: Job, carry: kit.Carry, mut front: std.bytes.Bytes) {
+    if carry.count == 0 { return }
+    front.resize(carry.line.len() + EXTRA, 0)
+    let used: u64 = 0
+    close(carry.line, kit.Span { from: 0, to: carry.line.len() }, carry.count, job, mut front.slice_mut(0, front.len()), mut used)
+    front.truncate(used)
+}
+
+/// What is left to print when the input ends.
+fn last(text: [u8], g: Group, job: Job, mut out: [u8], mut used: u64) {
+    if g.count > 0 && waits(job) { close(text, g.line, g.count, job, mut out, mut used) }
+    if g.printed && job.group && (job.gap == .After || job.gap == .Both) { put_byte(mut out, mut used, job.end) }
+}
+
+fn work(fd: i32, job: Job) needs { kit.Io, std.tasks.Tasks } fails { std.os.Errno } {
+    // Small input stays on the stack, because the first heap use costs as much as the rest.
+    let page: [u8; 4097] = [0; 4097]
+    let have: u64 = 0
+    while have < 4096 {
+        let got = kit.read(fd, mut page[have..4096])?
+        if got == 0 { break }
+        have += got
+    }
+    if have == 0 { return }
+    if have == 4096 { return work_large(fd, page[..have], job)? }
+    if page[have - 1] != job.end {
+        page[have] = job.end
+        have += 1
+    }
+    let out: [u8; 8320] = [0; 8320]
+    let used: u64 = 0
+    let g = Group {}
+    let at: u64 = 0
+    loop {
+        at = step(page, kit.Span { from: at, to: have }, job, mut g, mut out, mut used)
+        if at >= have { break }
+        kit.emit(out[..used])
+        used = 0
+    }
+    if used + g.line.to - g.line.from + EXTRA > out.len() {
+        kit.emit(out[..used])
+        used = 0
+    }
+    last(page, g, job, mut out, mut used)
+    kit.emit(out[..used])
+}
+
+@inline(never)
+fn work_large(fd: i32, start: [u8], job: Job) needs { kit.Io, std.tasks.Tasks } fails { std.os.Errno } {
+    let st = std.sys.stat_of(0, 0)
+    let _ = std.os.Libc.fstat(fd, mut st)?
+    let size = std.sys.stat_size(st).to_u64()
+    // Whether `-D` prints a line can depend on more than the line before it.
+    if kit.is_regular(st) && size > kit.LARGE && (!job.others || job.group) {
+        let from = std.os.FdAtSys.lseek(fd, 0, 1)?.to_u64() - start.len()
+        if from + kit.LARGE < size {
+            let carry = kit.Carry { line: std.bytes.Bytes.new(), count: 0 }
+            let code = kit.lanes(fd, from, size, job.end, job, mut carry)
+            if code != 0 { fail std.os.Errno { code } }
+            let front = std.bytes.Bytes.new()
+            finish(job, carry, mut front)
+            if job.group && (job.gap == .After || job.gap == .Both) { front.push_byte(job.end) }
+            kit.emit(front)
+            let _ = std.os.FdAtSys.lseek(fd, size.to_i64(), 0)?
+            return
+        }
+    }
+    let data = std.bytes.Bytes.zeroed(131072)
+    let out = std.bytes.Bytes.zeroed(131072)
+    data.copy_from_slice(0, start, 0, start.len())
+    let have = start.len()
+    // Lines before `at` were handled, and `checked` bytes hold no line end past the last one seen.
+    let at: u64 = 0
+    let checked: u64 = 0
+    let used: u64 = 0
+    let g = Group {}
+    let more = true
+    while more {
+        // Room for one more line end.
+        if have + 1 >= data.len() { data.resize(data.len() * 2, 0) }
+        let top = data.len() - 1
+        let got = kit.read(fd, mut data.slice_mut(have, top))?
+        have += got
+        more = got > 0
+        let whole = at
+        if more {
+            if std.bytes.rfind_byte(data.view_range(checked, have), job.end) is .Some(k) { whole = checked + k + 1 }
+        } else if have > at {
+            if data.byte(have - 1) != job.end {
+                data.set(have, job.end)
+                have += 1
+            }
+            whole = have
+        }
+        checked = have
+        if whole == at { continue }
+        loop {
+            at = step(data, kit.Span { from: at, to: whole }, job, mut g, mut out.slice_mut(0, out.len()), mut used)
+            if at >= whole { break }
+            if used > 0 { kit.emit(out.view_range(0, used)) } else { out.resize(out.len() * 2, 0) }
+            used = 0
+        }
+        // Keep the group's line and what follows the last whole line.
+        let size = g.line.to - g.line.from
+        if g.line.from > 0 { data.copy_within(0, g.line.from, size) }
+        g.line = kit.Span { from: 0, to: size }
+        if whole > size { data.copy_within(size, whole, have - whole) }
+        have = size + (have - whole)
+        at = size
+        checked = have
+    }
+    if used + g.line.to - g.line.from + EXTRA > out.len() {
+        kit.emit(out.view_range(0, used))
+        used = 0
+        if g.line.to + EXTRA > out.len() { out.resize(g.line.to + EXTRA, 0) }
+    }
+    last(data, g, job, mut out.slice_mut(0, out.len()), mut used)
+    kit.emit(out.view_range(0, used))
+}
+
+fn next_item(mut walk: kit.Walk, text: [u8]) -> kit.Item needs { kit.Io } {
+    walk.next(text, b"0123456789Dcdf:is:uw:z", [
+        kit.Long { name: "count", takes: .Nothing, code: 'c' },
+        kit.Long { name: "repeated", takes: .Nothing, code: 'd' },
+        kit.Long { name: "all-repeated", takes: .Maybe, code: 'D' },
+        kit.Long { name: "group", takes: .Maybe, code: 'g' },
+        kit.Long { name: "ignore-case", takes: .Nothing, code: 'i' },
+        kit.Long { name: "unique", takes: .Nothing, code: 'u' },
+        kit.Long { name: "skip-fields", takes: .Value, code: 'f' },
+        kit.Long { name: "skip-chars", takes: .Value, code: 's' },
+        kit.Long { name: "check-chars", takes: .Value, code: 'w' },
+        kit.Long { name: "zero-terminated", takes: .Nothing, code: 'z' },
+        kit.Long { name: "help", takes: .Nothing, code: 'H' },
+        kit.Long { name: "version", takes: .Nothing, code: 'V' },
+    ], 1)
+}
+
+fn whole(value: [u8]) -> Option<u64> {
+    if value.is_empty() || value[value.len() - 1] < '0' || value[value.len() - 1] > '9' { return .None }
+    kit.parse_count(value)
+}
+
+fn size_of(value: [u8], what: str) -> u64 needs { kit.Io } {
+    if whole(value) is .Some(n) { return n }
+    let m = std.bytes.Bytes.new()
+    m.push_bytes(value)
+    m.push_str(": invalid number of ")
+    m.push_str(what)
+    kit.complain(m)
+    kit.Sys.exit(1)
+    0
+}
+
+fn gap(value: [u8], option: str, words: [str], gaps: [Gap]) -> Gap needs { kit.Io } {
+    if kit.choose(value, words) is .Some(k) { return gaps[k] }
+    kit.bad_choice(value, option, words, 1)
+    .None
+}
+
+fn quit_file(name: [u8], code: i32) needs { kit.Io } {
+    kit.complain_file(name, code)
+    kit.Sys.exit(1)
+}
+
+fn is_dash(name: [u8]) -> bool { name.len() == 1 && name[0] == '-' }
+
+fn run() -> u8 needs { kit.Io, std.tasks.Tasks } {
+    let args = kit.Args.load()
+    let text = args.text()
+    let job = Job {}
+    let names = [kit.Span { from: 0, to: 0 }; 2]
+    let files: u64 = 0
+    let unique = false
+    let repeated = false
+    let all = false
+    let old_fields = false
+    let walk = kit.Walk.start(text)
+    loop {
+        match next_item(mut walk, text) {
+            .Operand { at } => {
+                let name = at.of(text)
+                if !walk.operands_only && name.len() > 1 && name[0] == '+' && whole(name) is .Some(n) {
+                    job.skip = n
+                    continue
+                }
+                if files == 2 { kit.usage(kit.phrase_value("extra operand ", name, "", ""), 1) }
+                names[files] = at
+                files += 1
+            }
+            .End => break,
+            .Opt { code, value } => {
+                let v = if value is .Some(span) { span.of(text) } else { text[0..0] }
+                match code {
+                    'c' => { job.count = true }
+                    'd' => { repeated = true }
+                    'u' => { unique = true }
+                    'D' => {
+                        all = true
+                        if value.is_some() { job.gap = gap(v, "--all-repeated", ["none", "prepend", "separate"], [.None, .Before, .Between]) }
+                    }
+                    'g' => {
+                        job.group = true
+                        job.gap = if value.is_some() {
+                            gap(v, "--group", ["prepend", "append", "separate", "both"], [.Before, .After, .Between, .Both])
+                        } else {
+                            .Between
+                        }
+                    }
+                    'i' => { job.fold = true }
+                    'z' => { job.end = 0 }
+                    'f' => {
+                        job.fields = size_of(v, "fields to skip")
+                        old_fields = false
+                    }
+                    's' => { job.skip = size_of(v, "bytes to skip") }
+                    'w' => { job.width = size_of(v, "bytes to compare") }
+                    _ => {
+                        let digit = (code - '0').to_u64()
+                        if !old_fields { job.fields = 0 }
+                        old_fields = true
+                        job.fields = if job.fields > (std.u64.MAX - digit) / 10 { std.u64.MAX } else { job.fields * 10 + digit }
+                    }
+                }
+            }
+        }
+    }
+    if job.group && (job.count || repeated || all || unique) {
+        kit.usage(std.bytes.of_str("--group is mutually exclusive with -c/-d/-D/-u"), 1)
+    }
+    if job.count && all { kit.usage(std.bytes.of_str("printing all duplicated lines and repeat counts is meaningless"), 1) }
+    job.single = !repeated && !all
+    job.first = !unique
+    job.others = all || job.group
+    job.plain = !job.fold && job.fields == 0 && job.skip == 0 && job.width == std.u64.MAX
+    let input = if files > 0 { names[0].of(text) } else { text[0..0] }
+    let fd = 0i32
+    if files > 0 && !is_dash(input) {
+        try {
+            fd = kit.open(input, 0)?
+        } catch {
+            std.os.Errno { code } => quit_file(input, code)
+        }
+    }
+    if files == 2 && !is_dash(names[1].of(text)) {
+        let output = names[1].of(text)
+        try {
+            // Write only, create, empty.
+            let to = kit.open(output, 0x241)?
+            let _ = kit.Sys.dup2(to, 1)?
+        } catch {
+            std.os.Errno { code } => quit_file(output, code)
+        }
+    }
+    try {
+        work(fd, job)?
+    } catch {
+        std.os.Errno { code } => {
+            kit.complain(kit.phrase("error reading ", if files == 0 { b"-"[..] } else { input }, ": ", kit.reason(code)))
+            return 1
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys, std.tasks.PoolTasks } {
+        kit.finish(run())
+        0
+    }
+}

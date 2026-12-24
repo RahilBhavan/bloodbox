@@ -98,15 +98,20 @@ struct Plan { job: Job, ranges: Ranges, one: [u8; 1], long: std.bytes.Bytes }
 fn Plan.joint(p: Plan) -> [u8] { if p.long.is_empty() { p.one } else { p.long.view_of() } }
 
 impl kit.Work for Plan {
-    fn apart(w: Plan, lines: [u8], mut out: std.bytes.Bytes) -> u64 {
-        let need = room(lines.len(), w)
-        if out.len() < need { out.resize(need, 0) }
-        apart(lines, w, mut out.slice_mut(0, need))
+    fn apart(w: Plan, text: [u8], before: Option<kit.Span>, lines: kit.Span, mut out: std.bytes.Bytes) -> kit.Part {
+        let need = room(lines.to - lines.from, w)
+        // In large steps, so that it rarely has to grow again.
+        if out.len() < need { out.resize((need / 32768 + 1) * 32768, 0) }
+        kit.Part { used: apart(lines.of(text), w, mut out.slice_mut(0, need)) }
     }
+    fn join(w: Plan, text: [u8], part: kit.Part, mut carry: kit.Carry, mut front: std.bytes.Bytes) {}
 }
 
-/// How much room `apart` needs for its output.
-fn room(size: u64, plan: Plan) -> u64 { if plan.job.split { size * (1 + plan.joint().len()) + 64 } else { size + 64 } }
+/// How much room `apart` needs for its output. Between fields, one delimiter makes way for one joint.
+fn room(size: u64, plan: Plan) -> u64 {
+    let joint = plan.joint().len()
+    if !plan.job.split { size + 64 } else if plan.job.fields { size * std.num.max(joint, 1) + 64 } else { size * (1 + joint) + 64 }
+}
 
 /// Cuts every line of `data`, which ends with a line end, into `out`. Returns the size of the result.
 fn apart(data: [u8], plan: Plan, mut out: [u8]) -> u64 {
@@ -351,7 +356,7 @@ fn cut_large(fd: i32, start: [u8], plan: Plan) needs { kit.Io, std.tasks.Tasks }
     if kit.is_regular(st) && size > kit.LARGE {
         let from = std.os.FdAtSys.lseek(fd, 0, 1)?.to_u64() - start.len()
         if from + kit.LARGE < size {
-            let code = kit.lanes(fd, from, size, job.end, plan)
+            let code = kit.lanes(fd, from, size, job.end, plan, mut kit.Carry { line: std.bytes.Bytes.new(), count: 0 })
             if code != 0 { fail std.os.Errno { code } }
             let _ = std.os.FdAtSys.lseek(fd, size.to_i64(), 0)?
             return
@@ -382,7 +387,7 @@ fn cut_large(fd: i32, start: [u8], plan: Plan) needs { kit.Io, std.tasks.Tasks }
         }
         checked = have
         if whole > 0 {
-            let used = plan.apart(data.view_range(0, whole), mut out)
+            let used = plan.apart(data, .None, kit.Span { from: 0, to: whole }, mut out).used
             kit.emit(out.view_range(0, used))
             data.copy_within(0, whole, have - whole)
             have -= whole
@@ -480,13 +485,13 @@ fn parse(list: [u8], fields: bool) -> Ranges needs { kit.Io } {
                 while digits < list.len() && list[digits] >= '0' && list[digits] <= '9' { digits += 1 }
                 let n = kit.parse_count(list[at..digits]) ?? TO_END
                 if n == TO_END {
-                    kit.usage(kit.phrase(if fields { "field number " } else { "byte/character offset " }, list[at..digits], " is too large", ""), 1)
+                    kit.usage(kit.phrase_value(if fields { "field number " } else { "byte/character offset " }, list[at..digits], " is too large", ""), 1)
                 }
                 to = n
                 if dash { right = true } else { left = true }
                 at = digits
             } else {
-                kit.usage(kit.phrase(if fields { "invalid field value " } else { "invalid byte/character position " }, list[at..], "", ""), 1)
+                kit.usage(kit.phrase_value(if fields { "invalid field value " } else { "invalid byte/character position " }, list[at..], "", ""), 1)
             }
         }
         if dash {
@@ -559,8 +564,7 @@ fn run() -> u8 needs { kit.Io, std.tasks.Tasks } {
                     job.blanks = true
                     if value is .Some(v) {
                         if kit.choose(v.of(text), ["trimmed"]).is_none() {
-                            kit.complain(kit.phrase("invalid argument ", v.of(text), " for ", kit.quote("--whitespace-delimited", true)))
-                            kit.bad_choice(["trimmed"], 1)
+                            kit.bad_choice(v.of(text), "--whitespace-delimited", ["trimmed"], 1)
                         }
                         job.trimmed = true
                     }

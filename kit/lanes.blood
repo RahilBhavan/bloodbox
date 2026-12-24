@@ -7,47 +7,77 @@ const STEP: u64 = 65536
 /// Files smaller than this are not worth starting threads for.
 pub const LARGE: u64 = 4194304
 
-/// What to do with whole lines: put the result in `out`, which may be resized, and return its size.
-pub trait Work { fn apart(w: Self, lines: [u8], mut out: std.bytes.Bytes) -> u64 }
+/// What a piece leaves behind: `used` bytes of output, and for work on groups of equal lines how
+/// many lines at the start belong to the group before (`lead`), and the group still open at the end.
+@derive(Copy)
+pub struct Part { used: u64, lead: u64 = 0, open: Span = Span { from: 0, to: 0 }, count: u64 = 0 }
+
+/// The open group, handed from piece to piece in the order of the file.
+pub struct Carry { line: std.bytes.Bytes, count: u64 }
+
+pub trait Work {
+    /// Handles `text[lines]`, which holds whole lines. `text[before]` is the line before them, if
+    /// there is one. Puts the result in `out`, which may be resized.
+    fn apart(w: Self, text: [u8], before: Option<Span>, lines: Span, mut out: std.bytes.Bytes) -> Part
+    /// Runs in the order of the file. What it leaves in `front` is printed before the piece's own output.
+    fn join(w: Self, text: [u8], part: Part, mut carry: Carry, mut front: std.bytes.Bytes)
+}
 
 /// Runs `work` on pieces of `fd` from `from` to `to` and prints the results in the order of the
 /// file. Each piece holds whole lines; the last one gets a line end if the file has none.
 /// Returns the error that stopped it, or 0. A failed write ends the program.
-pub fn lanes<W: Work + std.Shareable>(fd: i32, from: u64, to: u64, end: u8, work: W) -> i32 needs { Io, std.tasks.Tasks } {
+pub fn lanes<W: Work + std.Shareable>(fd: i32, from: u64, to: u64, end: u8, work: W, mut carry: Carry) -> i32 needs { Io, std.tasks.Tasks } {
     let claimed = std.sync.Atomic.new(0u64)
-    let turn = std.sync.CachePadded { value: std.sync.Atomic.new(0u64) }
+    let turn = std.sync.Atomic.new(0u64)
     let stop = std.sync.Atomic.new(0i32)
+    // Only the thread whose turn it is takes the carry out and puts it back.
+    let shared = std.sync.Channel.new<Carry>(1)
+    let _ = shared.try_send(Carry { line: std.bytes.Bytes.new(), count: 0 })
     let steps = (to - from + STEP - 1) / STEP
     let parts = std.tasks.run_workers(LANES) { _ =>
         let text = std.bytes.Bytes.new()
         let out = std.bytes.Bytes.new()
+        let front = std.bytes.Bytes.new()
         loop {
             let k = claimed.fetch_add(1, .Relaxed)
             if k >= steps || stop.load(.Relaxed) != 0 { break }
-            let used: u64 = 0
+            let part = Part { used: 0 }
+            let found = false
             try {
-                let lines = piece(fd, from, to, k, end, mut text)?
-                if lines.from < lines.to { used = work.apart(text.view_range(lines.from, lines.to), mut out) }
+                let piece = read_piece(fd, from, to, k, end, mut text)?
+                if piece.lines.from < piece.lines.to {
+                    part = work.apart(text, piece.before, piece.lines, mut out)
+                    found = true
+                }
             } catch {
                 std.os.Errno { code } => stop.store(code, .Relaxed)
             }
             let tries: u64 = 0
-            while turn.value.load(.Acquire) != k {
+            while turn.load(.Acquire) != k {
                 tries += 1
                 if tries > 64 { let _ = Sys.sched_yield() }
             }
-            if used > 0 && stop.load(.Relaxed) == 0 {
+            if found && stop.load(.Relaxed) == 0 {
+                front.clear()
+                if shared.try_recv() is .Ok(held) {
+                    let c = held
+                    work.join(text, part, mut c, mut front)
+                    let _ = shared.try_send(move c)
+                }
                 try {
-                    write_all(1, out.view_range(0, used))?
+                    write_all(1, front)?
+                    write_all(1, out.view_range(0, part.used))?
                 } catch {
                     std.os.Errno { code } => stop.store(0 - code, .Relaxed)
                 }
             }
-            turn.value.store(k + 1, .Release)
+            turn.store(k + 1, .Release)
         }
         0u8
     }
     let _ = parts.len()
+    if shared.try_recv() is .Ok(held) { carry = held }
+    std.sync.Channel.release(move shared)
     let code = stop.load(.Relaxed)
     if code < 0 {
         complain(phrase_plain("write error: ", reason(0 - code)))
@@ -56,37 +86,61 @@ pub fn lanes<W: Work + std.Shareable>(fd: i32, from: u64, to: u64, end: u8, work
     code
 }
 
-/// Reads the lines that start in step `k` into `text`, and returns where they are in it.
-priv fn piece(fd: i32, from: u64, to: u64, k: u64, end: u8, mut text: std.bytes.Bytes) -> Span needs { std.os.Libc } fails { std.os.Errno } {
+struct Piece { before: Option<Span>, lines: Span }
+
+const NOTHING: Span = Span { from: 0, to: 0 }
+
+/// Reads the lines that start in step `k`, and the line before them, into `text`.
+priv fn read_piece(fd: i32, from: u64, to: u64, k: u64, end: u8, mut text: std.bytes.Bytes) -> Piece needs { std.os.Libc } fails { std.os.Errno } {
     let first = from + k * STEP
     let last = std.num.min(first + STEP, to)
-    // One byte earlier, to see whether a line starts right at the beginning.
-    let base = if k == 0 { first } else { first - 1 }
-    let have: u64 = 0
-    let want = std.num.min(last + 256, to) - base
-    if text.len() < STEP + 512 { text.resize(STEP + 512, 0) }
-    let start: u64 = 0
+    let back: u64 = 512
     loop {
-        while have < want {
-            let got = read_at(fd, mut text.slice_mut(have, want), base + have)?
-            if got == 0 { break }
-            have += got
+        let base = if first - from > back { first - back } else { from }
+        let skip = first - base
+        let want = std.num.min(last + 512, to) - base
+        // Sized once for nearly every piece: growing in small steps would copy and keep several sizes.
+        if text.len() < want + 1 { text.resize(std.num.max(want + 1, STEP + 2048), 0) }
+        let have = fill(fd, mut text, 0, want, base)?
+        if have <= skip { return Piece { before: .None, lines: NOTHING } }
+        let start: u64 = 0
+        let before: Option<Span> = .None
+        if k > 0 {
+            // Whether a line starts right at `first` shows in the byte before it.
+            start = std.bytes.find_byte(text, skip - 1, have, end) + 1
+            // A line that starts at `last` belongs to the next step.
+            if start >= last - base { return Piece { before: .None, lines: NOTHING } }
+            if std.bytes.rfind_byte(text.view_range(0, start - 1), end) is .Some(at) {
+                before = .Some(Span { from: at + 1, to: start - 1 })
+            } else if base == from {
+                before = .Some(Span { from: 0, to: start - 1 })
+            } else {
+                back = back * 4
+                continue
+            }
         }
-        if have == 0 { return Span { from: 0, to: 0 } }
-        if k > 0 && start == 0 {
-            start = std.bytes.find_byte(text, 0, have, end) + 1
-            // A line that starts right at the end belongs to the next step.
-            if start >= last - base { return Span { from: 0, to: 0 } }
+        let close = std.num.min(last - base, have) - 1
+        loop {
+            close = std.bytes.find_byte(text, close, have, end)
+            if close < have { return Piece { before, lines: Span { from: start, to: close + 1 } } }
+            if have < want || base + have >= to {
+                text.set(have, end)
+                return Piece { before, lines: Span { from: start, to: have + 1 } }
+            }
+            want = std.num.min(want * 2, to - base)
+            if text.len() < want + 1 { text.resize(want + 1, 0) }
+            have = fill(fd, mut text, have, want, base)?
         }
-        let from_here = std.num.min(last - base, have) - 1
-        let close = std.bytes.find_byte(text, from_here, have, end)
-        if close < have { return Span { from: start, to: close + 1 } }
-        if have < want || base + have >= to {
-            if text.len() == have { text.resize(have + 1, 0) }
-            text.set(have, end)
-            return Span { from: start, to: have + 1 }
-        }
-        want = std.num.min(want * 2, to - base)
-        if text.len() < want + 1 { text.resize(want + 1, 0) }
     }
+}
+
+/// Reads until `text` holds `want` bytes from `base` on, or the file ends. Returns how many it holds.
+priv fn fill(fd: i32, mut text: std.bytes.Bytes, have: u64, want: u64, base: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let at = have
+    while at < want {
+        let got = read_at(fd, mut text.slice_mut(at, want), base + at)?
+        if got == 0 { break }
+        at += got
+    }
+    at
 }

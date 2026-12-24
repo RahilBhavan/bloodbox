@@ -11,10 +11,11 @@ Each figure is how many times better bloodbox is than the original. **Below 1x m
 <!-- results -->
 | Tool | Speed (goal 10x) | Startup (goal 2x) | Memory (goal 2x) | CPU time | Goals reached |
 |---|---|---|---|---|---|
-| [`cut`](bench/results/cut.json) | 2.47x | 1.83x | 2.61x | 0.66x | 1 of 3 |
-| [`head`](bench/results/head.json) | 1.46x | 1.75x | 4.64x | 1.47x | 1 of 3 |
-| [`tail`](bench/results/tail.json) | 1.44x | 1.95x | 4.4x | 1.44x | 1 of 3 |
-| [`wc`](bench/results/wc.json) | 2.43x | 2.26x | 2.34x | 0.51x | 2 of 3 |
+| [`cut`](bench/results/cut.json) | 2.56x | 1.82x | 2.14x | 0.68x | 1 of 3 |
+| [`head`](bench/results/head.json) | 1.42x | 1.73x | 4.53x | 1.42x | 1 of 3 |
+| [`tail`](bench/results/tail.json) | 1.49x | 1.91x | 4.4x | 1.48x | 1 of 3 |
+| [`uniq`](bench/results/uniq.json) | 4.09x | 1.87x | 2.22x | 1.08x | 1 of 3 |
+| [`wc`](bench/results/wc.json) | 2.29x | 2.3x | 2.34x | 0.54x | 2 of 3 |
 <!-- /results -->
 
 Inputs are synthetic: 64 MB of text from a fixed seed, read from a warm cache. Each linked file has the machine, versions, options and raw medians. Speed is wall time. CPU time is listed next to it so that extra threads can't pass as efficiency.

@@ -21,6 +21,8 @@ CHECKS += [['-1', '-2', 'plain.txt'], ['plain.txt', '-2'], ['plain.txt', '+2'], 
            ['--pid=x', 'plain.txt'], ['--pid=-1', 'plain.txt'], ['--pid=1', 'plain.txt'], ['--pid=99999999999', 'plain.txt'], ['--retry', 'plain.txt'], ['--follow=foo', 'plain.txt'],
            ['--max-unchanged-stats=x', 'plain.txt'], ['--max-unchanged-stats=2', 'plain.txt'], ['-f', 'missing.txt'], ['--follow=name', 'missing.txt'], ['-f', '|plain.txt'],
            ['-f', '-n2', '|many.txt'], ['--retry', '--pid=1', 'plain.txt'], ['POSIXLY_CORRECT=1', 'plain.txt', '-n1'], ['missing.txt', 'fields.txt', 'plain.txt'], ['-n0', 'missing.txt']]
+WEIRD = ["it's", 'a\\b', '\x01', '\n', 'é', '1é', '"']
+CHECKS += [[o + v, 'plain.txt'] for o in ('-n', '-c', '--nope=', '-s', '--pid=', '--follow=', '--max-unchanged-stats=') for v in WEIRD + ['']]
 
 
 def random_case(rng):

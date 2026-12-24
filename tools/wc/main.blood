@@ -346,21 +346,10 @@ fn width_for(names: Names, text: [u8], operands: bool) -> u64 needs { kit.Io, st
     std.num.max(digits, least)
 }
 
-fn quoted(before: str, name: [u8], after: str) -> std.bytes.Bytes {
-    let m = std.bytes.Bytes.new()
-    m.push_str(before)
-    m.push_bytes(kit.quote(name, true))
-    m.push_str(after)
-    m
-}
-
 fn total_when(word: [u8]) -> Total needs { kit.Io } {
     let all = ["auto", "always", "only", "never"]
-    let found = kit.choose(word, all)
-    if found is .Some(k) { return [Total.Auto, Total.Always, Total.Only, Total.Never][k] }
-    let clash = word.is_empty() || std.bytes.starts_with("always", word) || std.bytes.starts_with("auto", word)
-    kit.complain(quoted(if clash { "ambiguous argument " } else { "invalid argument " }, word, " for '--total'"))
-    kit.bad_choice(all, 1)
+    if kit.choose(word, all) is .Some(k) { return [Total.Auto, Total.Always, Total.Only, Total.Never][k] }
+    kit.bad_choice(word, "--total", all, 1)
     .Auto
 }
 
@@ -386,7 +375,7 @@ fn read_list(from: [u8], mut into: std.bytes.Bytes) -> i32 needs { kit.Io } {
         0
     } catch {
         std.os.Errno { code } => {
-            let m = quoted("cannot open ", from, " for reading: ")
+            let m = kit.phrase("cannot open ", from, " for reading: ", "")
             m.push_str(kit.reason(code))
             kit.complain(m)
             kit.Sys.exit(1)
@@ -468,7 +457,7 @@ fn run() -> u8 needs { kit.Io, std.tasks.Tasks } {
     if kit.has_env(b"POSIXLY_CORRECT\0") { job.nbsp = ' ' }
     if list is .Some(from) {
         if operands > 0 {
-            kit.complain(quoted("extra operand ", first.of(text), "\nfile operands cannot be combined with --files0-from"))
+            kit.complain(kit.phrase("extra operand ", first.of(text), "\nfile operands cannot be combined with --files0-from", ""))
             kit.advise(1)
         }
         count_list(mut job, from.of(text))
