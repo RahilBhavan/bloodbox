@@ -30,6 +30,10 @@ def files():
         'with space.txt': b'spaced name\n', 'new\nline.txt': b'odd name\n', "quote's.txt": b"it's\n", '-dash.txt': b'dash\n',
         'large.txt': b''.join(b'%d word%d  tail\n' % (rng.randrange(10 ** 9), i) for i in range(400_000)) + b'no end',
     }
+    marks = [b'\\:\\:\\:\n', b'\\:\\:\n', b'\\:\n']
+    made['sections.txt'] = b''.join(rng.choice([b'\n', b'\n', b'text 12\n', b'even abab\n', b'aa1\n', b'x\\:\n', b'\\:x\n', *marks]) for _ in range(300))
+    made['sections_large.txt'] = b''.join(b'%d word\n' % i * (i % 3) + b'\n' + (rng.choice(marks) if i % 5000 == 77 else b'') for i in range(900_000))
+    made['patterns.txt'] = b''.join(random_text(rng, rng.randrange(9), b'aaabbbc1 .*+{}()|^$]\\_\xe9\x00') + b'\n' for _ in range(400))
     made['log.jsonl'] = b'\n'.join([
         json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'Bash'}, {'type': 'text', 'text': 'tool_use'}]}}).encode(),
         json.dumps({'message': {'content': 'plain text'}}).encode(), b'{broken', b'[]', b'', b'{"message":null}',
@@ -38,7 +42,7 @@ def files():
 
 
 FILES = files()
-TEXT = [name for name in FILES if name != 'log.jsonl']
+TEXT = [name for name in FILES if name != 'log.jsonl' and not name.startswith(('sections', 'patterns'))]
 
 # These can destroy data or signal other processes, so they never run without the sandbox.
 RISKY = {'rm', 'rmdir', 'unlink', 'mv', 'cp', 'dd', 'ln', 'install', 'truncate', 'chmod', 'rsync', 'kill', 'pkill',
@@ -108,10 +112,13 @@ def main():
     original = [sys.executable, '-I', f'{HERE}/oracles/logs.py'] if name == 'logs' else [f'/usr/bin/{name}']
     # The original names itself as it was started, and some print the whole path in one message.
     own, theirs = mine.encode(), f'/usr/bin/{name}'.encode()
-    failed = 0
+    failed = skipped = 0
 
     def compare(case, want, got):
-        nonlocal failed
+        nonlocal failed, skipped
+        if want[0] == 'timeout':   # the original never answered, so there is nothing to compare with
+            skipped += 1
+            return
         want = (*want[:2], want[2].replace(theirs, name.encode()))
         got = (*got[:2], got[2].replace(own, name.encode()))
         if want != got:
@@ -132,13 +139,20 @@ def main():
                 handle.write(data)
         for case in cases:
             compare(case, *(run(box + command, case, folder, spec.get('POSITION')) for command in (original, [mine])))
+        # No tool rebuilds these two. They must be refused, never ignored.
+        for case in (['--help'], ['--version']):
+            want, got = (run(box + command, case, folder) for command in (original, [mine]))
+            cases.append(case)
+            if got != want and (got[0] in (0, 'timeout') or not got[2]):
+                failed += 1
+                print(f'FAIL {name} {case} is neither supported nor refused: exit {got[0]}')
     # Scenarios mostly wait, so many can run at once.
     scenarios = spec.get('SCENARIOS', [])
     with ThreadPoolExecutor(12) as pool:
         for scenario, *results in zip(scenarios, *(pool.map(lambda s, c=command: play(s, c), scenarios) for command in (original, [mine]))):
             compare(scenario.about, *results)
     cases += scenarios
-    print(f'{len(cases) - failed} of {len(cases)} match')
+    print(f'{len(cases) - failed - skipped} of {len(cases)} match' + (f', {skipped} skipped because the original took over 20 seconds' if skipped else ''))
     sys.exit(failed > 0)
 
 

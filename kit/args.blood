@@ -145,6 +145,8 @@ priv fn long_option(mut w: Walk, text: [u8], arg: Span, long: [Long], status: i3
         usage(m, status)
     }
     let l = long[found]
+    // Listed by the tools only so that short forms of other names stay ambiguous where the original's are.
+    if l.name == "help" || l.name == "version" { reject("this rebuild has no '--", l.name, "'", status) }
     if eq < arg.to {
         if l.takes == .Nothing { reject("option '--", l.name, "' doesn't allow an argument", status) }
         return .Opt { code: l.code, value: .Some(Span { from: eq + 1, to: arg.to }) }

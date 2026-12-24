@@ -8,6 +8,7 @@ WORK = f'{ROOT}/.bench'
 SINK = f'/dev/shm/bloodbox-{os.getpid()}'
 GOALS = {'speed': 10.0, 'startup': 2.0, 'memory': 2.0}   # times better than the original
 ROUNDS = {'big': 15, 'small': 200}
+QUIET = max(1, os.cpu_count() / 8)   # other work slows the threaded tools far more than the originals
 
 def inputs():
     os.makedirs(WORK, exist_ok=True)
@@ -59,6 +60,9 @@ def main():
     binary = f'{ROOT}/bin/{name}'
     if subprocess.run([sys.executable, '-I', f'{ROOT}/check.py', name, binary]).returncode:
         sys.exit('Output differs from the original, so speed does not count yet.')
+    load = os.getloadavg()[0]
+    if load > QUIET:
+        sys.exit(f'The load is {load:.1f}, above {QUIET:.1f}. No result was written; try again when the machine is quiet.')
     original = [sys.executable, '-I', f'{ROOT}/oracles/logs.py'] if name == 'logs' else [f'/usr/bin/{name}']
     files = inputs()
     subprocess.run(['cc', '-O2', '-static', '-o', f'{WORK}/measure', f'{ROOT}/bench/measure.c'], check=True)
@@ -79,7 +83,7 @@ def main():
     version = subprocess.run([*original, '--version'], capture_output=True, text=True).stdout.splitlines() if name != 'logs' else ['oracles/logs.py']
     cpu = next((line.split(':')[1].strip() for line in open('/proc/cpuinfo') if line.startswith('model name')), 'unknown')
     result = {'tool': name, 'date': datetime.date.today().isoformat(), 'original': version[0] if version else 'unknown',
-              'blood': '0.0.21', 'cpu': cpu, 'kernel': platform.release(), 'load_before': round(os.getloadavg()[0], 1),
+              'blood': '0.0.21', 'cpu': cpu, 'kernel': platform.release(), 'load_before': round(load, 1),
               'input': 'synthetic, seed 20261223, 64 MB, warm cache; output to a file in memory', 'rounds': ROUNDS, 'launch_only': empty, 'binary_kb': os.path.getsize(binary) // 1024,
               'goals': GOALS, 'worst_case': worst, 'reached': {goal: worst[goal] >= GOALS[goal] for goal in GOALS}, 'cases': cases}
     with open(f'{ROOT}/bench/results/{name}.json', 'w') as out:
