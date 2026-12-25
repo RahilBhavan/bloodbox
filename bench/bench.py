@@ -30,10 +30,23 @@ def inputs():
     return made
 
 
+def repositories(made):
+    """Git repositories: one with a long history, and one with many files."""
+    sys.path.insert(0, f'{ROOT}/cases')
+    import git_repo
+    for size, commits, count in (('big', 10_000, 10_000), ('small', 3, 3)):
+        for kind in ('history', 'files'):
+            made[size][kind] = place = f'{WORK}/{size}.{kind}'
+            if not os.path.exists(place):
+                rng = random.Random(20261223)
+                git_repo.write(git_repo.history(rng, commits, packed=1, deep=True) if kind == 'history' else git_repo.wide(rng, count), place + '.new')
+                os.rename(place + '.new', place)
+
+
 def launch(kind, rounds, commands):
     flat = [part for command in commands for part in ['--', *command]]
     done = subprocess.run([f'{WORK}/measure', kind, str(rounds), SINK, *flat], capture_output=True, text=True,
-                          check=True, env={**os.environ, 'LC_ALL': 'C'})
+                          check=True, env={**os.environ, 'LC_ALL': 'C', 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1'})
     runs = [[int(x) for x in line.split()] for line in done.stdout.splitlines()]
     if any(run[4] for run in runs):
         sys.exit('A command failed during the benchmark; no result was written.')
@@ -65,6 +78,8 @@ def main():
         sys.exit(f'The load is {load:.1f}, above {QUIET:.1f}. No result was written; try again when the machine is quiet.')
     original = [sys.executable, '-I', f'{ROOT}/oracles/logs.py'] if name == 'logs' else [f'/usr/bin/{name}']
     files = inputs()
+    if name == 'git':
+        repositories(files)
     subprocess.run(['cc', '-O2', '-static', '-o', f'{WORK}/measure', f'{ROOT}/bench/measure.c'], check=True)
     empty = measure(ROUNDS['small'], [[f'{WORK}/measure', 'nothing']])[0]
     cases = []
@@ -84,7 +99,7 @@ def main():
     cpu = next((line.split(':')[1].strip() for line in open('/proc/cpuinfo') if line.startswith('model name')), 'unknown')
     result = {'tool': name, 'date': datetime.date.today().isoformat(), 'original': version[0] if version else 'unknown',
               'blood': '0.0.21', 'cpu': cpu, 'kernel': platform.release(), 'load_before': round(load, 1),
-              'input': 'synthetic, seed 20261223, 64 MB, warm cache; output to a file in memory', 'rounds': ROUNDS, 'launch_only': empty, 'binary_kb': os.path.getsize(binary) // 1024,
+              'input': f'synthetic, seed 20261223, {"10,000 commits or 10,000 files" if name == "git" else "64 MB"}, warm cache; output to a file in memory', 'rounds': ROUNDS, 'launch_only': empty, 'binary_kb': os.path.getsize(binary) // 1024,
               'goals': GOALS, 'worst_case': worst, 'reached': {goal: worst[goal] >= GOALS[goal] for goal in GOALS}, 'cases': cases}
     with open(f'{ROOT}/bench/results/{name}.json', 'w') as out:
         json.dump(result, out, indent=2)
