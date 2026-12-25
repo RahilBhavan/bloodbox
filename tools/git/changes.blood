@@ -1,0 +1,316 @@
+/// What changed: between trees, the index and the files on disk.
+namespace git
+
+/// `kind` is one of `A D M T R U`. A rename has the old path in `from`.
+struct Change { kind: u8, path: std.bytes.Bytes, from: std.bytes.Bytes, old_mode: u32, mode: u32, old: Id, id: Id, score: u64 }
+
+fn change_of(path: [u8], old_mode: u32, mode: u32, old: Id, id: Id) -> Change {
+    let kind: u8 = if old_mode == 0 { 'A' } else if mode == 0 { 'D' } else if old_mode & 0xF000 != mode & 0xF000 { 'T' } else { 'M' }
+    Change { kind, path: joined([path]), from: std.bytes.Bytes.new(), old_mode, mode, old, id, score: 0 }
+}
+
+/// Like `wanted` for something that's no folder. The place of a submodule can be written like one.
+fn wanted_item(path: [u8], mode: u32, paths: Vec<std.bytes.Bytes>) -> bool { wanted(path, false, paths) || (mode & 0xF000 == 0xE000 && wanted(joined([path, b"/"]), false, paths)) }
+
+/// Appends every file below a tree.
+fn Repo.flatten(mut r: Repo, tree: Id, base: [u8], paths: Vec<std.bytes.Bytes>, mut to: Vec<Leaf>) needs { kit.Io } fails { Trouble } {
+    if tree == NULL { return }
+    let o = r.need(tree)?
+    let k: u64 = 0
+    while k < o.data.len() {
+        let l = try { next_leaf(o.data, mut k)? } catch { _ => { fail fatal(b"corrupt tree file") } }
+        let path = joined([base, l.name])
+        let folder = mode_kind(l.mode) == TREE
+        if if folder { !wanted(path, true, paths) } else { !wanted_item(path, l.mode, paths) } { continue }
+        if folder { r.flatten(l.id, joined([path, b"/"]), paths, mut to)? } else { to.push(Leaf { mode: l.mode, name: path, id: l.id }) }
+    }
+}
+
+/// How entries of a tree are ordered: a folder as if its name ended with a slash.
+fn leaf_order(a: Leaf, b: Leaf) -> i32 {
+    let x = if mode_kind(a.mode) == TREE { joined([a.name, b"/"]) } else { a.name.clone() }
+    let y = if mode_kind(b.mode) == TREE { joined([b.name, b"/"]) } else { b.name.clone() }
+    order(x, y)
+}
+
+fn Repo.leaves(mut r: Repo, tree: Id) -> Vec<Leaf> needs { kit.Io } fails { Trouble } {
+    let list: Vec<Leaf> = []
+    if tree == NULL { return list }
+    let o = r.need(tree)?
+    let k: u64 = 0
+    while k < o.data.len() { list.push(try { next_leaf(o.data, mut k)? } catch { _ => { fail fatal(b"corrupt tree file") } }) }
+    list
+}
+
+/// Appends what differs between two trees. Folders that are the same are never opened.
+fn Repo.compare_trees(mut r: Repo, a: Id, b: Id, base: [u8], paths: Vec<std.bytes.Bytes>, mut to: Vec<Change>) needs { kit.Io } fails { Trouble } {
+    if a == b { return }
+    let x = r.leaves(a)?
+    let y = r.leaves(b)?
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < x.len() || k < y.len() {
+        let o = if i == x.len() { 1 } else if k == y.len() { -1 } else { leaf_order(x[i], y[k]) }
+        if o == 0 {
+            if x[i].id != y[k].id || x[i].mode != y[k].mode {
+                let path = joined([base, x[i].name])
+                if mode_kind(x[i].mode) == TREE {
+                    if wanted(path, true, paths) { r.compare_trees(x[i].id, y[k].id, joined([path, b"/"]), paths, mut to)? }
+                } else {
+                    // `x/` can mean a submodule but not a file, so one side may be left out.
+                    let old = wanted_item(path, x[i].mode, paths)
+                    let new = wanted_item(path, y[k].mode, paths)
+                    if old || new { to.push(change_of(path, if old { x[i].mode } else { 0 }, if new { y[k].mode } else { 0 }, if old { x[i].id } else { NULL }, if new { y[k].id } else { NULL })) }
+                }
+            }
+            i += 1
+            k += 1
+        } else if o < 0 {
+            let path = joined([base, x[i].name])
+            if mode_kind(x[i].mode) == TREE {
+                if wanted(path, true, paths) { r.compare_trees(x[i].id, NULL, joined([path, b"/"]), paths, mut to)? }
+            } else if wanted_item(path, x[i].mode, paths) { to.push(change_of(path, x[i].mode, 0, x[i].id, NULL)) }
+            i += 1
+        } else {
+            let path = joined([base, y[k].name])
+            if mode_kind(y[k].mode) == TREE {
+                if wanted(path, true, paths) { r.compare_trees(NULL, y[k].id, joined([path, b"/"]), paths, mut to)? }
+            } else if wanted_item(path, y[k].mode, paths) { to.push(change_of(path, 0, y[k].mode, NULL, y[k].id)) }
+            k += 1
+        }
+    }
+}
+
+/// Paths in the order of their bytes. A folder and a file can swap places compared with a tree.
+fn sort_changes(mut list: Vec<Change>) { std.slice.sort_by(mut list, |a, b| ranked(a.path, b.path)) }
+
+const LATER: u16 = 0x2000
+const ABSENT: u16 = 0x4000
+
+/// What differs between a tree and the index.
+fn Repo.staged(mut r: Repo, tree: Id, x: Index, paths: Vec<std.bytes.Bytes>) -> Vec<Change> needs { kit.Io } fails { Trouble } {
+    let list: Vec<Change> = []
+    if tree != NULL && paths.is_empty() && x.root == .Some(tree) { return list }
+    let old: Vec<Leaf> = []
+    r.flatten(tree, b"", paths, mut old)?
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < old.len() || k < x.entries.len() {
+        if k < x.entries.len() && (x.entries[k].more & LATER != 0 || !wanted_item(x.entries[k].path, x.entries[k].mode, paths)) {
+            k += 1
+            continue
+        }
+        let o = if i == old.len() { 1 } else if k == x.entries.len() { -1 } else { order(old[i].name, x.entries[k].path) }
+        if o < 0 {
+            list.push(change_of(old[i].name, old[i].mode, 0, old[i].id, NULL))
+            i += 1
+            continue
+        }
+        let path = x.entries[k].path.clone()
+        let stage = x.entries[k].stage
+        if stage > 0 {
+            let c = change_of(path, if o == 0 { old[i].mode } else { 0 }, 0, if o == 0 { old[i].id } else { NULL }, NULL)
+            c.kind = 'U'
+            list.push(c)
+            while k < x.entries.len() && x.entries[k].path.view_of() == path.view_of() { k += 1 }
+            if o == 0 { i += 1 }
+            continue
+        }
+        if o > 0 { list.push(change_of(path, 0, x.entries[k].mode, NULL, x.entries[k].id)) } else {
+            if old[i].id != x.entries[k].id || old[i].mode != x.entries[k].mode { list.push(change_of(path, old[i].mode, x.entries[k].mode, old[i].id, x.entries[k].id)) }
+            i += 1
+        }
+        k += 1
+    }
+    list
+}
+
+/// What a file on disk is now. Mode 0 means that it's gone.
+struct Seen { mode: u32, same: bool }
+
+/// The contents of a file, or where a link leads.
+fn contents(path: [u8], link: bool) -> Option<std.bytes.Bytes> needs { kit.Io } {
+    if !link { return slurp(path) }
+    let into: [u8; 4096] = [0; 4096]
+    let n = kit.Sys.readlink(joined([path, b"\0"]), mut into) ?? -1
+    if n < 0 { .None } else { .Some(joined([into[..n.to_u64()]])) }
+}
+
+/// Whether the file with `st` is just as it was when the index was written.
+@inline
+fn Item.alike(e: Item, x: Index, st: std.sys.CStat) -> bool {
+    let time = std.sys.stat_mtime(st)
+    if e.seconds != (time.sec & 0xFFFFFFFF).to_u64() || (e.nanos != 0 && e.nanos != time.nsec.to_u64()) || e.size != std.sys.stat_size(st).to_u64() & 0xFFFFFFFF { return false }
+    if e.changed != (std.sys.stat_ctime(st).sec & 0xFFFFFFFF).to_u64() || (e.inode != 0 && e.inode != std.sys.stat_ino(st) & 0xFFFFFFFF) { return false }
+    // A file changed in the same moment as the index could have changed after it.
+    e.seconds < x.seconds || (e.seconds == x.seconds && e.nanos < x.nanos)
+}
+
+/// Asks for the times of all files at once, on several threads. Afterwards `r.known` has a 1 for each
+/// entry of the index whose file is surely the same; the others need a closer look.
+fn Repo.survey(mut r: Repo, x: Index, paths: Vec<std.bytes.Bytes>) needs { kit.Io, std.tasks.Tasks } {
+    r.known = []
+    let count = x.entries.len()
+    if count < 400 { return }
+    let claimed = std.sync.Atomic.new(0u64)
+    // In the topmost folder, short names do.
+    let base = if full_path(b".").view_of() == r.top.view_of() { std.bytes.Bytes.new() } else { joined([r.top, b"/"]) }
+    let top = joined([r.top, b"/"])
+    let loose = r.loose_modes
+    let found = std.tasks.run_workers(std.num.min(count / 200, 8)) { _ =>
+        let list: Vec<u32> = []
+        let trail = Trail { checked: std.bytes.Bytes.new(), linked: false }
+        let st = std.sys.CStat { words: [0; 18] }
+        let name = std.bytes.Bytes.new()
+        loop {
+            let from = claimed.fetch_add(128, .Relaxed)
+            if from >= count { break }
+            for k in from..std.num.min(from + 128, count) {
+                let mode = x.entries[k].mode
+                if x.entries[k].stage > 0 || x.entries[k].more != 0 || mode & 0xF000 == 0xE000 || !wanted(x.entries[k].path, false, paths) { continue }
+                name.clear()
+                name.push_bytes(base)
+                name.push_bytes(x.entries[k].path)
+                name.push_byte(0)
+                if !(try kit.Sys.lstat(name, mut st)).is_ok() || trail.through_link(top, x.entries[k].path) || !x.entries[k].alike(x, st) { continue }
+                let raw = std.sys.stat_mode(st).to_u32()
+                let now: u32 = if raw & 0xF000 == 0xA000 { 0xA000 } else if raw & 0o100 != 0 { 0o100755 } else { 0o100644 }
+                if (raw & 0xF000 == 0x8000 || raw & 0xF000 == 0xA000) && (now == mode || (loose && raw & 0xF000 == mode & 0xF000)) { list.push(k.to_u32()) }
+            }
+        }
+        list
+    }
+    r.known = Vec.zeroed_u8(count)
+    for list in found { for k in list { r.known[k.to_u64()] = 1 } }
+}
+
+/// Compares the file on disk with an entry of the index.
+fn Repo.compare_file(mut r: Repo, x: Index, k: u64, path: std.bytes.Bytes) -> Seen needs { kit.Io } fails { Trouble } {
+    if r.known.len() > k { if r.known[k] == 1 { return Seen { mode: x.entries[k].mode, same: true } } }
+    let e = x.entries[k]
+    let st = std.sys.CStat { words: [0; 18] }
+    if e.flags & 0x8000 != 0 || e.more & ABSENT != 0 { return Seen { mode: e.mode, same: true } }
+    // Without following a link in place of one of its folders.
+    if !(try kit.Sys.lstat(path, mut st)).is_ok() || r.trail.through_link(joined([r.top, b"/"]), e.path) { return Seen { mode: 0, same: false } }
+    let raw = std.sys.stat_mode(st).to_u32()
+    let kind = raw & 0xF000
+    if e.mode & 0xF000 == 0xE000 {
+        if kind != 0x4000 { return Seen { mode: if kind == 0xA000 { 0xA000 } else if raw & 0o100 != 0 { 0o100755 } else { 0o100644 }, same: false } }
+        if exists(joined([path.view_range(0, path.len() - 1), b"/.git"])) { fail refuse(b"way to look into submodules") }
+        return Seen { mode: 0xE000, same: true }
+    }
+    if kind != 0x8000 && kind != 0xA000 { return Seen { mode: 0, same: false } }
+    let mode: u32 = if kind == 0xA000 { 0xA000 } else if raw & 0o100 != 0 { 0o100755 } else { 0o100644 }
+    if r.loose_modes && kind == 0x8000 { mode = if e.mode & 0xF000 == 0x8000 { e.mode } else { 0o100644 } }
+    if e.alike(x, st) { return Seen { mode, same: mode == e.mode } }
+    if mode & 0xF000 != e.mode & 0xF000 { return Seen { mode, same: false } }
+    let .Some(d) = contents(path.view_range(0, path.len() - 1), kind == 0xA000) else { return Seen { mode, same: false } }
+    let same = object_id(BLOB, d) == e.id
+    if !same && kind == 0x8000 { r.check_filters(d)? }
+    Seen { mode, same: same && mode == e.mode }
+}
+
+/// Files that are changed on their way into the repository can't be compared here.
+fn Repo.check_filters(r: Repo, d: [u8]) needs { kit.Io } fails { Trouble } {
+    let ends = std.bytes.find_byte(d, 0, d.len(), '\r') < d.len()
+    if r.setting(b"core.autocrlf") is .Some(v) { if ends && (is(lower(v), "true") || is(lower(v), "input")) { fail refuse(b"way to convert line ends") } }
+    if slurp(joined([r.top, b"/.gitattributes"])) is .Some(t) { if kit_find(t, b"filter=") || kit_find(t, b"ident") || kit_find(t, b"working-tree-encoding") || (ends && (kit_find(t, b"text") || kit_find(t, b"eol"))) { fail refuse(b"way to convert files by '.gitattributes'") } }
+}
+
+/// Remembers the folder that was looked at last, and whether a link is on the way to it.
+struct Trail { checked: std.bytes.Bytes, linked: bool }
+
+/// Whether one of the folders on the way from `top` to `path` is a link.
+fn Trail.through_link(mut t: Trail, top: [u8], path: [u8]) -> bool needs { kit.Sys } {
+    let end = std.bytes.rfind_byte(path, '/') ?? 0
+    if end == 0 { return false }
+    if t.checked.view_of() == path[..end] { return t.linked }
+    // What both have in common was fine.
+    let same: u64 = 0
+    if !t.linked { while same < end && same < t.checked.len() && t.checked.byte(same) == path[same] { same += 1 } }
+    if same < t.checked.len() || path[same] != '/' { while same > 0 && path[same] != '/' { same -= 1 } }
+    let st = std.sys.CStat { words: [0; 18] }
+    let found = false
+    for k in same + 1..end + 1 { if path[k] == '/' && !found { if (try kit.Sys.lstat(joined([top, path[..k], b"\0"]), mut st)).is_ok() { found = std.sys.stat_mode(st).to_u32() & 0xF000 == 0xA000 } } }
+    t.checked = joined([path[..end]])
+    t.linked = found
+    found
+}
+
+/// What differs between the index and the files on disk. For a file with a conflict there is one entry for
+/// the conflict, and another one if the file is not like ours.
+fn Repo.unstaged(mut r: Repo, x: Index, paths: Vec<std.bytes.Bytes>) -> Vec<Change> needs { kit.Io, std.tasks.Tasks } fails { Trouble } {
+    let list: Vec<Change> = []
+    let k: u64 = 0
+    let base = joined([r.top, b"/"])
+    r.survey(x, paths)
+    while k < x.entries.len() {
+        let at = k
+        k += 1
+        if !wanted_item(x.entries[at].path, x.entries[at].mode, paths) { continue }
+        let path = x.entries[at].path.clone()
+        let full = joined([base, path, b"\0"])
+        if x.entries[at].stage > 0 {
+            let ours: Option<u64> = .None
+            k = at
+            while k < x.entries.len() && x.entries[k].path.view_of() == path.view_of() {
+                if x.entries[k].stage == 2 { ours = .Some(k) }
+                k += 1
+            }
+            let s = r.compare_file(x, ours ?? at, full)?
+            let c = change_of(path, 0, s.mode, NULL, NULL)
+            c.kind = 'U'
+            list.push(c)
+            if ours is .Some(o) { if !s.same { list.push(change_of(path, x.entries[o].mode, s.mode, x.entries[o].id, NULL)) } }
+            continue
+        }
+        let s = r.compare_file(x, at, full)?
+        if x.entries[at].more & LATER != 0 {
+            if s.mode != 0 { list.push(change_of(path, 0, s.mode, NULL, NULL)) }
+            continue
+        }
+        if !s.same { list.push(change_of(path, x.entries[at].mode, s.mode, x.entries[at].id, NULL)) }
+    }
+    list
+}
+
+/// What differs between a tree and the files on disk, for the files that the index knows.
+fn Repo.against_disk(mut r: Repo, tree: Id, x: Index, paths: Vec<std.bytes.Bytes>) -> Vec<Change> needs { kit.Io, std.tasks.Tasks } fails { Trouble } {
+    let list: Vec<Change> = []
+    let old: Vec<Leaf> = []
+    r.flatten(tree, b"", paths, mut old)?
+    let i: u64 = 0
+    let k: u64 = 0
+    let base = joined([r.top, b"/"])
+    r.survey(x, paths)
+    while i < old.len() || k < x.entries.len() {
+        if k < x.entries.len() && !wanted_item(x.entries[k].path, x.entries[k].mode, paths) {
+            k += 1
+            continue
+        }
+        let o = if i == old.len() { 1 } else if k == x.entries.len() { -1 } else { order(old[i].name, x.entries[k].path) }
+        if o < 0 {
+            list.push(change_of(old[i].name, old[i].mode, 0, old[i].id, NULL))
+            i += 1
+            continue
+        }
+        let path = x.entries[k].path.clone()
+        if x.entries[k].stage > 0 { fail refuse(b"way to compare a commit with files that have conflicts") }
+        let s = r.compare_file(x, k, joined([base, path, b"\0"]))?
+        let e = x.entries[k]
+        // Without a change since the index was written, the name in it still holds.
+        let known = s.same
+        let id = if known { e.id } else { NULL }
+        if o == 0 {
+            if s.mode == 0 { list.push(change_of(path, old[i].mode, 0, old[i].id, NULL)) } else if !known || e.id != old[i].id || s.mode != old[i].mode {
+                let same = !known && s.mode & 0xF000 != 0xE000 && r.holds(joined([base, path]), s.mode, old[i].id)
+                if !same || s.mode != old[i].mode { list.push(change_of(path, old[i].mode, s.mode, old[i].id, id)) }
+            }
+            i += 1
+        } else if s.mode != 0 { list.push(change_of(path, 0, s.mode, NULL, id)) }
+        k += 1
+    }
+    list
+}
+
+fn Repo.holds(r: Repo, path: [u8], mode: u32, id: Id) -> bool needs { kit.Io } { if contents(path, mode == 0xA000) is .Some(d) { object_id(BLOB, d) == id } else { false } }

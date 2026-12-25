@@ -1,0 +1,459 @@
+/// The repository: where it is, its settings and its references.
+namespace git
+
+struct Setting { name: std.bytes.Bytes, value: std.bytes.Bytes, bare: bool }
+
+struct Ref { name: std.bytes.Bytes, id: Id }
+
+struct Repo {
+    /// As it is printed: `.git` at the top of the working tree, and absolute elsewhere.
+    shown: std.bytes.Bytes
+    /// The folder with `HEAD` and the index, and the one with everything that several working trees share.
+    folder: std.bytes.Bytes
+    common: std.bytes.Bytes
+    /// The top of the working tree. Empty without one.
+    top: std.bytes.Bytes
+    /// The current folder inside the working tree, with a slash at the end unless it's the top.
+    prefix: std.bytes.Bytes
+    /// Whether the current folder is in the repository itself.
+    within: bool
+    bare: bool
+    settings: Vec<Setting>
+    store: Store
+    packed: Vec<Ref>
+    /// Digits of an abbreviated name, or 0 if that wasn't worked out yet.
+    digits: u64
+    /// Whether the mode of a file on disk says nothing.
+    loose_modes: bool
+    trail: Trail
+    /// A 1 for each entry of the index whose file is known to be the same.
+    known: Vec<u8>
+    /// The commits that were read to find out what a name such as `main~3` means.
+    walked: Vec<Id>
+}
+
+fn full_path(path: [u8]) -> std.bytes.Bytes needs { kit.Io } {
+    let into: [u8; 4096] = [0; 4096]
+    if kit.Sys.realpath(joined([path, b"\0"]), mut into).is_none() { return joined([path]) }
+    joined([into[..std.bytes.find_byte(into, 0, 4096, 0)]])
+}
+
+/// Whether `path` looks like a repository.
+fn is_repository(path: [u8]) -> bool needs { kit.Io } {
+    let common = shared_folder(path)
+    let .Some(head) = slurp(joined([path, b"/HEAD"])) else { return false }
+    if !head.view_of().starts_with(b"ref:") && read_id(head).is_none() { return false }
+    is_folder(joined([common, b"/objects"])) && is_folder(joined([common, b"/refs"]))
+}
+
+fn trimmed(t: [u8]) -> [u8] {
+    let end = t.len()
+    while end > 0 && (t[end - 1] == '\n' || t[end - 1] == '\r' || t[end - 1] == ' ') { end -= 1 }
+    t[..end]
+}
+
+/// The folder that `path` shares with other working trees, which is usually itself.
+fn shared_folder(path: [u8]) -> std.bytes.Bytes needs { kit.Io } {
+    let .Some(note) = slurp(joined([path, b"/commondir"])) else { return joined([path]) }
+    let to = trimmed(note)
+    if to.len() > 0 && to[0] == '/' { joined([to]) } else { full_path(joined([path, b"/", to])) }
+}
+
+/// Where the file `path` says that the repository is.
+fn follow_file(path: [u8]) -> Option<std.bytes.Bytes> needs { kit.Io } {
+    let .Some(d) = slurp(path) else { return .None }
+    if !d.view_of().starts_with(b"gitdir: ") { return .None }
+    let to = trimmed(d.view_range(8, d.len()))
+    if to.len() > 0 && to[0] == '/' { return .Some(joined([to])) }
+    let slash = std.bytes.rfind_byte(path, '/') ?? 0
+    .Some(full_path(joined([path[..slash], b"/", to])))
+}
+
+/// Settings without a repository.
+fn Repo.outside() -> Repo needs { kit.Io } fails { Trouble } {
+    let r = Repo.blank()
+    r.load_settings()?
+    r
+}
+
+fn Repo.blank() -> Repo {
+    let empty = std.bytes.Bytes.new()
+    Repo { shown: empty.clone(), folder: empty.clone(), common: empty.clone(), top: empty.clone(), prefix: empty, within: false, bare: false, settings: [], store: Store { folders: [], packs: [], kept: [], keeps: 0, kept_bytes: 0, scratch: kit.Inflater.new(), input: std.bytes.Bytes.new(), loose: [], extra: [], failed: .None, unread: .None }, packed: [], digits: 0, loose_modes: false, trail: Trail { checked: std.bytes.Bytes.new(), linked: false }, known: [], walked: [] }
+}
+
+/// Finds the repository from the current folder on upwards, or at `given`.
+fn Repo.find(given: [u8]) -> Repo needs { kit.Io } fails { Trouble } {
+    let here = full_path(b".")
+    let r = Repo.blank()
+    if !given.is_empty() {
+        r.folder = full_path(given)
+        if follow_file(r.folder) is .Some(to) { r.folder = to }
+        if !is_repository(r.folder) { fail fatal(joined([b"not a git repository: '", given, b"'"])) }
+        r.shown = joined([given])
+        r.top = here.clone()
+    } else {
+        let at = here.len()
+        let st = std.sys.CStat { words: [0; 18] }
+        let _ = kit.stat(b".", mut st)
+        let device = std.sys.stat_dev(st)
+        loop {
+            let up = here.view_range(0, at)
+            let dot = joined([up, b"/.git"])
+            if is_repository(dot) {
+                r.folder = dot.clone()
+                r.shown = if at == here.len() { joined([b".git"]) } else { dot }
+                r.top = joined([if at == 0 { b"/"[..] } else { up }])
+                break
+            }
+            if follow_file(dot) is .Some(to) {
+                if !is_repository(to) { fail fatal(joined([b"not a git repository: ", to])) }
+                r.shown = to.clone()
+                r.folder = to
+                r.top = joined([up])
+                break
+            }
+            if is_repository(if at == 0 { b"/"[..] } else { up }) {
+                r.folder = joined([up])
+                r.shown = if at == here.len() { joined([b"."]) } else { joined([up]) }
+                r.within = true
+                r.bare = true
+                break
+            }
+            if at == 0 { fail fatal(b"not a git repository (or any of the parent directories): .git") }
+            at = std.bytes.rfind_byte(here.view_range(0, at), '/') ?? 0
+            let above = joined([if at == 0 { b"/"[..] } else { here.view_range(0, at) }])
+            if !kit.has_env(b"GIT_DISCOVERY_ACROSS_FILESYSTEM\0") && kit.stat(above, mut st) && std.sys.stat_dev(st) != device {
+                fail fatal(joined([b"not a git repository (or any parent up to mount point ", above, b")\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set)."]))
+            }
+        }
+    }
+    r.common = shared_folder(r.folder)
+    r.load_settings()?
+    if r.setting(b"core.worktree") is .Some(w) {
+        r.top = if w.len() > 0 && w[0] == '/' { full_path(w) } else { full_path(joined([r.folder, b"/", w])) }
+        r.bare = false
+    } else if r.flag(b"core.bare") is .Some(yes) {
+        // A repository's own folder is no working tree, even if it has one next to it.
+        r.bare = yes
+        if yes { r.top.clear() }
+    }
+    if r.within && here.view_of().starts_with(r.folder) { r.top.clear() }
+    let top = r.top.len()
+    if top > 0 && here.len() > top && here.view_of().starts_with(r.top) {
+        r.prefix = joined([here.view_range(if top == 1 { 1 } else { top + 1 }, here.len()), b"/"])
+    }
+    r.store.add(joined([r.common, b"/objects"]), 0)
+    r.load_packed()
+    r.loose_modes = r.flag(b"core.filemode") == .Some(false)
+    r
+}
+
+fn lower(t: [u8]) -> std.bytes.Bytes {
+    let b = joined([t])
+    for k in 0..b.len() { if t[k] >= 'A' && t[k] <= 'Z' { b.set(k, t[k] + 32) } }
+    b
+}
+
+fn Repo.load_settings(mut r: Repo) needs { kit.Io } fails { Trouble } {
+    // The later ones win.
+    if !kit.has_env(b"GIT_CONFIG_NOSYSTEM\0") { r.read_settings(b"/etc/gitconfig", 0)? }
+    let home = env(b"HOME\0")
+    if env(b"GIT_CONFIG_GLOBAL\0") is .Some(path) {
+        r.read_settings(path, 0)?
+    } else {
+        if env(b"XDG_CONFIG_HOME\0") is .Some(x) { r.read_settings(joined([x, b"/git/config"]), 0)? } else if home is .Some(h) { r.read_settings(joined([h, b"/.config/git/config"]), 0)? }
+        if home is .Some(h) { r.read_settings(joined([h, b"/.gitconfig"]), 0)? }
+    }
+    if r.common.is_empty() { return }
+    r.read_settings(joined([r.common, b"/config"]), 0)?
+    if r.flag(b"extensions.worktreeconfig") == .Some(true) { r.read_settings(joined([r.folder, b"/config.worktree"]), 0)? }
+    for s in r.settings {
+        let n = s.name.view_of()
+        if (n == b"extensions.objectformat"[..] && s.value.view_of() != b"sha1"[..]) || (n == b"extensions.refstorage"[..] && s.value.view_of() != b"files"[..]) {
+            fail sudden(joined([b"this rebuild can't read a repository with ", n, b" = ", s.value]))
+        }
+    }
+}
+
+/// The environment variable `name`, which ends in a NUL.
+fn env(name: [u8]) -> Option<std.bytes.Bytes> needs { kit.Io } {
+    if !kit.has_env(name) { return .None }
+    let .Some(d) = slurp(b"/proc/self/environ") else { return .None }
+    let at: u64 = 0
+    let size = name.len() - 1
+    while at < d.len() {
+        let to = std.bytes.find_byte(d, at, d.len(), 0)
+        if to > at + size && d.byte(at + size) == '=' && d.view_range(at, at + size) == name[..size] { return .Some(joined([d.view_range(at + size + 1, to)])) }
+        at = to + 1
+    }
+    .None
+}
+
+fn is_letter(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' }
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Reads one file of settings, and those it includes.
+fn Repo.read_settings(mut r: Repo, path: [u8], depth: u64) needs { kit.Io } fails { Trouble } {
+    let .Some(d) = slurp(path) else { return }
+    let at: u64 = 0
+    let line: u64 = 1
+    let section = std.bytes.Bytes.new()
+    let bad = false
+    while at < d.len() && !bad {
+        let c = d.byte(at)
+        if c == '\n' { line += 1 }
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            at += 1
+        } else if c == '#' || c == ';' {
+            at = std.bytes.find_byte(d, at, d.len(), '\n')
+        } else if c == '[' {
+            section.clear()
+            at += 1
+            while at < d.len() && (is_letter(d.byte(at)) || is_digit(d.byte(at)) || d.byte(at) == '-' || d.byte(at) == '.') {
+                section.push_bytes(lower(d.view_range(at, at + 1)))
+                at += 1
+            }
+            while at < d.len() && (d.byte(at) == ' ' || d.byte(at) == '\t') { at += 1 }
+            if at < d.len() && d.byte(at) == '"' {
+                section.push_byte('.')
+                at += 1
+                while at < d.len() && d.byte(at) != '"' && d.byte(at) != '\n' {
+                    if d.byte(at) == '\\' && at + 1 < d.len() { at += 1 }
+                    section.push_byte(d.byte(at))
+                    at += 1
+                }
+                at += 1
+            }
+            if at >= d.len() || d.byte(at) != ']' { bad = true }
+            at += 1
+        } else if is_letter(c) && section.len() > 0 {
+            let from = at
+            while at < d.len() && (is_letter(d.byte(at)) || is_digit(d.byte(at)) || d.byte(at) == '-') { at += 1 }
+            let name = joined([section, b".", lower(d.view_range(from, at))])
+            while at < d.len() && (d.byte(at) == ' ' || d.byte(at) == '\t') { at += 1 }
+            let value = std.bytes.Bytes.new()
+            let bare = true
+            if at < d.len() && d.byte(at) == '=' {
+                bare = false
+                at += 1
+                let quoted = false
+                // Up to where the value goes when spaces at its end are left out.
+                let kept: u64 = 0
+                loop {
+                    if at >= d.len() || d.byte(at) == '\n' { break }
+                    let x = d.byte(at)
+                    at += 1
+                    if x == '"' {
+                        quoted = !quoted
+                        kept = value.len()
+                    } else if x == '\\' && at < d.len() {
+                        let y = d.byte(at)
+                        at += 1
+                        if y == '\n' { line += 1 } else if y == 'n' { value.push_byte('\n') } else if y == 't' { value.push_byte('\t') } else if y == 'b' { value.push_byte(8) } else if y == '"' || y == '\\' { value.push_byte(y) } else { bad = true }
+                        if y != '\n' { kept = value.len() }
+                    } else if (x == '#' || x == ';') && !quoted {
+                        at = std.bytes.find_byte(d, at, d.len(), '\n')
+                    } else if (x == ' ' || x == '\t' || x == '\r') && !quoted {
+                        if value.len() > 0 { value.push_byte(x) }
+                    } else {
+                        value.push_byte(x)
+                        kept = value.len()
+                    }
+                }
+                value.truncate(kept)
+                if quoted { bad = true }
+            } else if at < d.len() && d.byte(at) != '\n' && d.byte(at) != '#' && d.byte(at) != ';' && d.byte(at) != '\r' {
+                bad = true
+            }
+            if name.view_of() == b"include.path"[..] && depth < 10 {
+                let to = if value.view_of().starts_with(b"~/") { joined([env(b"HOME\0") ?? std.bytes.Bytes.new(), value.view_range(1, value.len())]) } else if value.view_of().starts_with(b"/") { value.clone() } else { joined([path[..(std.bytes.rfind_byte(path, '/') ?? 0) + 1], value]) }
+                r.read_settings(to, depth + 1)?
+            }
+            r.settings.push(Setting { name, value, bare })
+        } else {
+            bad = true
+        }
+    }
+    if bad { fail fatal(joined([b"bad config line ", std.bytes.of_str("$line"), b" in file ", path])) }
+}
+
+fn Repo.setting(r: Repo, name: [u8]) -> Option<[u8]> from { r } {
+    let k = r.settings.len()
+    while k > 0 {
+        k -= 1
+        if r.settings[k].name.view_of() == name { return .Some(r.settings[k].value.view_of()) }
+    }
+    .None
+}
+
+fn Repo.flag(r: Repo, name: [u8]) -> Option<bool> {
+    let k = r.settings.len()
+    while k > 0 {
+        k -= 1
+        if r.settings[k].name.view_of() == name {
+            let v = lower(r.settings[k].value)
+            let t = v.view_of()
+            return .Some(r.settings[k].bare || t == b"true"[..] || t == b"yes"[..] || t == b"on"[..] || (number(t) ?? 0) > 0)
+        }
+    }
+    .None
+}
+
+/// Reads the references that are kept together in one file.
+fn Repo.load_packed(mut r: Repo) needs { kit.Io } {
+    let .Some(d) = slurp(joined([r.common, b"/packed-refs"])) else { return }
+    let at: u64 = 0
+    while at < d.len() {
+        let to = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = d.view_range(at, to)
+        at = to + 1
+        if line.len() > 41 && line[0] != '#' && line[0] != '^' {
+            if read_id(line) is .Some(id) { r.packed.push(Ref { name: joined([line[41..]]), id }) }
+        }
+    }
+}
+
+/// References of this working tree only have a place of their own.
+fn Repo.ref_path(r: Repo, name: [u8]) -> std.bytes.Bytes {
+    let own = (!name.starts_with(b"refs/") && name != b"refs"[..]) || is_private(name)
+    joined([if own { r.folder.view_of() } else { r.common.view_of() }, b"/", name])
+}
+
+/// What the reference `name` holds: another name, or an object.
+enum Held { Nothing, Name { to: std.bytes.Bytes }, Object { id: Id } }
+
+fn Repo.peek(r: Repo, name: [u8]) -> Held needs { kit.Io } {
+    let path = r.ref_path(name)
+    if !is_folder(path) {
+        if slurp(path) is .Some(d) {
+            if d.view_of().starts_with(b"ref:") {
+                let from: u64 = 4
+                while from < d.len() && (d.byte(from) == ' ' || d.byte(from) == '\t') { from += 1 }
+                return .Name { to: joined([trimmed(d.view_range(from, d.len()))]) }
+            }
+            if read_id(d) is .Some(id) { return .Object { id } }
+            return .Nothing
+        }
+    }
+    let low: u64 = 0
+    let high = r.packed.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if order(r.packed[mid].name, name) < 0 { low = mid + 1 } else { high = mid }
+    }
+    if low < r.packed.len() && r.packed[low].name.view_of() == name { .Object { id: r.packed[low].id } } else { .Nothing }
+}
+
+/// The object that `name` leads to, and the last name on the way.
+fn Repo.resolve(r: Repo, name: [u8]) -> Option<Ref> needs { kit.Io } {
+    let at = joined([name])
+    for _ in 0..6 {
+        match r.peek(at) {
+            .Nothing => { return .None }
+            .Object { id } => { return .Some(Ref { name: at, id }) }
+            .Name { to } => { at = to }
+        }
+    }
+    .None
+}
+
+/// The full name that `HEAD` stands for. None if it holds an object itself.
+fn Repo.branch(r: Repo) -> Option<std.bytes.Bytes> needs { kit.Io } { if r.peek(b"HEAD") is .Name { to } { .Some(to) } else { .None } }
+
+/// Puts the references in the folder `name` into `list`.
+fn holds(list: Vec<std.bytes.Bytes>, name: [u8]) -> bool {
+    for x in list { if x.view_of() == name { return true } }
+    false
+}
+
+fn Repo.collect(r: Repo, name: [u8], mut list: Vec<Ref>) needs { kit.Io } {
+    let entries = names_in(r.ref_path(name))
+    if name == b"refs"[..] && r.folder.view_of() != r.common.view_of() {
+        // Another working tree has a folder for the private ones.
+        for own in names_in(joined([r.folder, b"/refs"])) { if is_private(joined([b"refs/", own])) && !holds(entries, own) { entries.push(own.clone()) } }
+    }
+    for entry in entries {
+        let full = joined([name, b"/", entry])
+        if is_folder(r.ref_path(full)) {
+            r.collect(full, mut list)
+        } else if !entry.view_of().ends_with(b".lock") {
+            if r.resolve(full) is .Some(to) { list.push(Ref { name: full, id: to.id }) }
+        }
+    }
+}
+
+/// If each working tree has references of its own with names like this.
+fn is_private(name: [u8]) -> bool {
+    for start in [b"refs/bisect"[..], b"refs/worktree"[..], b"refs/rewritten"[..]] { if name.starts_with(start) && (name.len() == start.len() || name[start.len()] == '/') { return true } }
+    false
+}
+
+/// All references whose names start with `start`, in order.
+fn Repo.refs(r: Repo, start: [u8]) -> Vec<Ref> needs { kit.Io } {
+    let loose: Vec<Ref> = []
+    r.collect(b"refs", mut loose)
+    sort_refs(mut loose)
+    let all: Vec<Ref> = []
+    let k: u64 = 0
+    for p in r.packed {
+        while k < loose.len() && order(loose[k].name, p.name) < 0 {
+            all.push(Ref { name: loose[k].name.clone(), id: loose[k].id })
+            k += 1
+        }
+        // One of its own replaces the packed one.
+        if k < loose.len() && loose[k].name.view_of() == p.name.view_of() { continue }
+        all.push(Ref { name: p.name.clone(), id: p.id })
+    }
+    while k < loose.len() {
+        all.push(Ref { name: loose[k].name.clone(), id: loose[k].id })
+        k += 1
+    }
+    let list: Vec<Ref> = []
+    for x in all { if x.name.view_of().starts_with(start) { list.push(Ref { name: x.name.clone(), id: x.id }) } }
+    list
+}
+
+fn sort_refs(mut list: Vec<Ref>) { std.slice.sort_by(mut list, |a, b| ranked(a.name, b.name)) }
+
+/// How many digits are enough to tell objects apart, going by how many there are.
+fn Repo.usual_digits(mut r: Repo) -> u64 needs { kit.Io } {
+    if r.digits > 0 { return r.digits }
+    if r.setting(b"core.abbrev") is .Some(t) {
+        if number(t) is .Some(n) {
+            r.digits = std.num.min(std.num.max(n, 4), 40)
+            return r.digits
+        }
+        if t == b"no"[..] || t == b"off"[..] || t == b"false"[..] {
+            r.digits = 40
+            return 40
+        }
+    }
+    let count: u64 = 0
+    for p in r.store.packs { count += p.count }
+    let bits: u64 = 0
+    while count >> bits != 0 { bits += 1 }
+    r.digits = std.num.max((bits + 1) / 2, 7)
+    r.digits
+}
+
+/// The fewest digits, but at least `least`, that name `id` alone.
+fn Repo.unique(mut r: Repo, id: Id, least: u64) -> u64 needs { kit.Io } {
+    let n = std.num.min(least, 40)
+    // In a sorted list, the names most like it stand right next to it.
+    for p in r.store.packs {
+        let k = p.place(id)
+        if k > 0 { n = std.num.max(n, apart(id, p.id(k - 1))) }
+        if k < p.count { n = std.num.max(n, apart(id, p.id(k))) }
+        if k + 1 < p.count { n = std.num.max(n, apart(id, p.id(k + 1))) }
+    }
+    r.store.singles(id.b[0])
+    if r.store.loose[id.b[0].to_u64()] is .Some(l) { for x in l { n = std.num.max(n, apart(id, x)) } }
+    std.num.min(n, 40)
+}
+
+/// How many digits it takes to tell two names apart. 0 if they are the same.
+fn apart(a: Id, b: Id) -> u64 {
+    for k in 0..20 { if a.b[k] != b.b[k] { return if a.b[k] >> 4 != b.b[k] >> 4 { 2 * k + 1 } else { 2 * k + 2 } } }
+    0
+}

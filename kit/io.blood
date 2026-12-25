@@ -34,6 +34,10 @@ pub shareable extern service Sys {
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
     /// Fills `into`, of 4096 bytes, with the path that `path` leads to once all links are followed.
     fn realpath(@ptr path: [u8], @ptr mut into: [u8]) -> Option<std.ffi.Ptr<u8>> = "realpath";
+    fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir";
+    fn readlink(@ptr path: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "readlink";
+    /// Fills in the seconds since 1970 and returns them.
+    fn time(@ptr mut into: [i64]) -> i64 = "time";
     /// Starts a shell that runs `command`. Its output can be read from the stream.
     fn popen(@ptr command: [u8], @ptr mode: [u8]) -> Option<std.ffi.MutPtr<u8>> = "popen";
     fn fileno(stream: std.ffi.MutPtr<u8>) -> i32 = "fileno";

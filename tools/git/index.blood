@@ -1,0 +1,88 @@
+/// The index: the files that the next commit would hold.
+namespace git
+
+struct Item { path: std.bytes.Bytes, id: Id, mode: u32, stage: u8, size: u64, seconds: u64, nanos: u64, flags: u16, more: u16, changed: u64, inode: u64 }
+
+/// `root` is the tree that the entries would make, if the index knows it. The time is that of the file.
+struct Index { entries: Vec<Item>, root: Option<Id>, seconds: u64, nanos: u64 }
+
+fn half(d: [u8], at: u64) -> u16 { (d[at].to_u16() << 8) | d[at + 1].to_u16() }
+
+fn Repo.index(r: Repo) -> Index needs { kit.Io } fails { Trouble } {
+    let x = Index { entries: [], root: .None, seconds: 0, nanos: 0 }
+    let path = env(b"GIT_INDEX_FILE\0") ?? joined([r.folder, b"/index"])
+    let .Some(d) = slurp(path) else { return x }
+    let st = std.sys.CStat { words: [0; 18] }
+    if kit.stat(path, mut st) {
+        let time = std.sys.stat_mtime(st)
+        x.seconds = time.sec.to_u64()
+        x.nanos = time.nsec.to_u64()
+    }
+    if d.len() < 32 || d.view_range(0, 4) != b"DIRC"[..] { fail fatal(b"index file corrupt") }
+    let version = word(d, 4)
+    if version < 2 || version > 4 { fail fatal(b"index file corrupt") }
+    let count = word(d, 8)
+    let at: u64 = 12
+    let before = std.bytes.Bytes.new()
+    for _ in 0..count {
+        if at + 62 > d.len() { fail fatal(b"index file corrupt") }
+        let e = Item {
+            path: std.bytes.Bytes.new(), id: raw_id(d, at + 40), mode: word(d, at + 24).to_u32(), stage: ((half(d, at + 60) >> 12) & 3).to_u8(), size: word(d, at + 36),
+            seconds: word(d, at + 8), nanos: word(d, at + 12), flags: half(d, at + 60), more: 0, changed: word(d, at), inode: word(d, at + 20),
+        }
+        let k = at + 62
+        if e.flags & 0x4000 != 0 {
+            e.more = half(d, k)
+            k += 2
+        }
+        if version == 4 {
+            // Only what differs from the path before it, after how much of that goes.
+            let drop = (d.byte(k) & 127).to_u64()
+            while d.byte(k) >= 128 {
+                k += 1
+                drop = ((drop + 1) << 7) | (d.byte(k) & 127).to_u64()
+            }
+            k += 1
+            if drop > before.len() { fail fatal(b"index file corrupt") }
+            before.truncate(before.len() - drop)
+            let end = std.bytes.find_byte(d, k, d.len(), 0)
+            before.push_bytes(d.view_range(k, end))
+            e.path = before.clone()
+            at = end + 1
+        } else {
+            let end = std.bytes.find_byte(d, k, d.len(), 0)
+            e.path = joined([d.view_range(k, end)])
+            at += (end - at + 8) / 8 * 8
+        }
+        if e.mode & 0xF000 == 0x4000 { fail sudden(b"this rebuild can't read a sparse index") }
+        x.entries.push(e)
+    }
+    while at + 28 <= d.len() {
+        let name = d.view_range(at, at + 4)
+        if name == b"link"[..] { fail sudden(b"this rebuild can't read a split index") }
+        // The first entry of the kept trees is the top: an empty name, how many entries, how many folders.
+        if name == b"TREE"[..] && d.byte(at + 8) == 0 && d.byte(at + 9) != '-' {
+            let end = std.bytes.find_byte(d, at + 9, d.len(), '\n')
+            if end + 21 <= d.len() { x.root = .Some(raw_id(d, end + 1)) }
+        }
+        at += 8 + word(d, at + 4)
+    }
+    x
+}
+
+/// Where the first entry is that doesn't come before `path` and `stage`.
+fn Index.place(x: Index, path: [u8], stage: u8) -> u64 {
+    let low: u64 = 0
+    let high = x.entries.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let o = order(x.entries[mid].path, path)
+        if o < 0 || (o == 0 && x.entries[mid].stage < stage) { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+fn Index.find(x: Index, path: [u8], stage: u8) -> Option<u64> {
+    let k = x.place(path, stage)
+    if k < x.entries.len() && x.entries[k].stage == stage && x.entries[k].path.view_of() == path { .Some(k) } else { .None }
+}

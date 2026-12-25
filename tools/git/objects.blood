@@ -1,0 +1,466 @@
+/// Commands about objects: `cat-file`, `ls-tree`, `hash-object` and `ls-files`.
+namespace git
+
+fn object_id(kind: u8, d: [u8]) -> Id {
+    let h = std.crypto.Sha1.new()
+    h.update(std.bytes.of_str("${kind_name(kind)} ${d.len()}\0"))
+    h.update(d)
+    Id { b: h.finish() }
+}
+
+/// Whether a path needs quotes to be printed.
+fn needs_quotes(path: [u8], high: bool) -> bool {
+    for c in path { if c < 32 || c == 127 || c == '"' || c == '\\' || (high && c > 127) { return true } }
+    false
+}
+
+/// Appends a path in quotes, but without them at the ends.
+fn escape(path: [u8], high: bool, mut to: std.bytes.Bytes) {
+    for c in path {
+        if c == '"' || c == '\\' {
+            to.push_byte('\\')
+            to.push_byte(c)
+        } else if c >= 7 && c <= 13 {
+            to.push_byte('\\')
+            to.push_byte(b"abtnvfr"[(c - 7).to_u64()])
+        } else if c < 32 || c == 127 || (high && c > 127) {
+            to.push_byte('\\')
+            to.push_byte('0' + (c >> 6))
+            to.push_byte('0' + ((c >> 3) & 7))
+            to.push_byte('0' + (c & 7))
+        } else { to.push_byte(c) }
+    }
+}
+
+/// How `path` is printed.
+fn Repo.quoted(r: Repo, path: [u8]) -> std.bytes.Bytes {
+    let high = r.flag(b"core.quotepath") ?? true
+    if !needs_quotes(path, high) { return joined([path]) }
+    let to = joined([b"\""])
+    escape(path, high, mut to)
+    to.push_byte('"')
+    to
+}
+
+/// `path`, from the top, as seen from the folder `prefix`.
+fn relative(path: [u8], prefix: [u8]) -> std.bytes.Bytes {
+    if path.starts_with(prefix) && (path.len() > prefix.len() || prefix.is_empty()) { return joined([path[prefix.len()..]]) }
+    // Up to the last folder that both share.
+    let same: u64 = 0
+    let k: u64 = 0
+    while k < prefix.len() && k < path.len() && prefix[k] == path[k] {
+        k += 1
+        if prefix[k - 1] == '/' { same = k }
+    }
+    if k < prefix.len() && k == path.len() && prefix[k] == '/' { same = k + 1 }
+    let to = std.bytes.Bytes.new()
+    for c in prefix[same..] { if c == '/' { to.push_bytes(b"../") } }
+    if same <= path.len() { to.push_bytes(path[same..]) }
+    if to.is_empty() { to.push_bytes(b"./") }
+    to
+}
+
+fn push_mode(mode: u32, mut to: std.bytes.Bytes) {
+    let k: u32 = 18
+    while k > 0 {
+        k -= 3
+        to.push_byte('0' + ((mode >> k) & 7).to_u8())
+    }
+}
+
+fn push_number(x: u64, width: u64, mut to: std.bytes.Bytes) {
+    let t = "$x"
+    for _ in t.len()..std.num.max(width, t.len()) { to.push_byte(' ') }
+    to.push_bytes(std.bytes.of_str(t))
+}
+
+/// What `ls-tree` prints.
+struct Listing { deep: bool = false, folders: bool = false, only_folders: bool = false, size: bool = false, name: bool = false, id: bool = false, end: u8 = '\n', digits: u64 = 40, prefix: std.bytes.Bytes, paths: Vec<std.bytes.Bytes> }
+
+fn Repo.list_tree(mut r: Repo, tree: Id, base: [u8], a: Listing, mut out: kit.Out) needs { kit.Io } fails { Trouble } {
+    let o = r.need(tree)?
+    let k: u64 = 0
+    let line = std.bytes.Bytes.new()
+    while k < o.data.len() {
+        let l = try { next_leaf(o.data, mut k)? } catch { _ => { fail fatal(b"corrupt tree file") } }
+        let path = joined([base, l.name])
+        let kind = mode_kind(l.mode)
+        // Whether it's asked for itself, and whether something below it is.
+        let fits = a.paths.is_empty()
+        let below = false
+        for p in a.paths {
+            let v = p.view_of()
+            let bare = if v.ends_with(b"/") { v[..v.len() - 1] } else { v }
+            if bare.is_empty() { fits = true }
+            if path.view_of() == bare { if v.len() == bare.len() || kind != TREE { fits = v.len() == bare.len() || fits || kind == COMMIT } else { below = true } } else if v.starts_with(joined([path, b"/"])) { below = true } else if path.view_of().starts_with(joined([bare, b"/"])) { fits = true }
+        }
+        if !fits && !below { continue }
+        let enter = kind == TREE && (below || a.deep)
+        let show = if kind == TREE { !enter || a.folders } else { fits && !(a.only_folders && kind == BLOB) }
+        if show {
+            line.clear()
+            if a.id { line.push_bytes(hex(l.id)[..if a.digits < 40 { r.unique(l.id, a.digits) } else { 40 }]) } else {
+                if !a.name {
+                    push_mode(l.mode, mut line)
+                    line.push_byte(' ')
+                    line.push_bytes(std.bytes.of_str(kind_name(kind)))
+                    line.push_byte(' ')
+                    line.push_bytes(hex(l.id)[..if a.digits < 40 { r.unique(l.id, a.digits) } else { 40 }])
+                    if a.size {
+                        line.push_byte(' ')
+                        if kind == BLOB {
+                            let size = try { r.store.look(l.id)?.1 } catch { _ => { fail fatal(joined([b"bad object ", hex(l.id)[..]])) } }
+                            push_number(size, 7, mut line)
+                        } else { line.push_bytes(b"      -") }
+                    }
+                    line.push_byte('\t')
+                }
+                let seen = relative(path, a.prefix)
+                if a.end == 0 { line.push_bytes(seen) } else { line.push_bytes(r.quoted(seen)) }
+            }
+            line.push_byte(a.end)
+            out.push(line)
+        }
+        if enter { r.list_tree(l.id, joined([path, b"/"]), a, mut out)? }
+    }
+}
+
+/// Notes which part of an entry was asked for. Only one can be.
+fn choose_part(t: [u8], mut part: std.bytes.Bytes) fails { Trouble } {
+    if !part.is_empty() && part.view_of() != t { fail Trouble { message: joined([b"error: options '", t, b"' and '", part, b"' cannot be used together"]), status: 129 } }
+    part = joined([t])
+}
+
+fn Repo.ls_tree(mut r: Repo, w: Words, mut out: kit.Out) -> u8 needs { kit.Io } fails { Trouble } {
+    let a = Listing { prefix: r.prefix.clone(), paths: [] }
+    let name = false
+    let whole = false
+    let part = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < w.count() && w.at(k).starts_with(b"-") && w.at(k).len() > 1 {
+        let t = w.at(k)
+        k += 1
+        if is(t, "--") { break }
+        if is(t, "--name-only") || is(t, "--name-status") {
+            choose_part(t, mut part)?
+            a.name = true
+        } else if is(t, "--object-only") {
+            choose_part(t, mut part)?
+            a.id = true
+        } else if is(t, "--long") {
+            choose_part(b"-l", mut part)?
+            a.size = true
+        } else if is(t, "--full-name") { name = true } else if is(t, "--full-tree") { whole = true } else if is(t, "--abbrev") { a.digits = r.usual_digits() } else if after(t, "--abbrev=") is .Some(n) { a.digits = std.num.min(std.num.max(number(n) ?? 40, 4), 40) } else if t[1] == '-' { fail refuse(joined([b"option '", t, b"' for 'ls-tree'"])) } else {
+            for c in t[1..] {
+                if c == 'd' { a.only_folders = true } else if c == 'r' { a.deep = true } else if c == 't' { a.folders = true } else if c == 'l' {
+                    choose_part(b"-l", mut part)?
+                    a.size = true
+                } else if c == 'z' { a.end = 0 } else { fail refuse(joined([b"option '", t, b"' for 'ls-tree'"])) }
+            }
+        }
+    }
+    if a.only_folders && a.deep { a.folders = true }
+    if k >= w.count() { fail refuse(b"use of 'ls-tree' without a tree") }
+    let t = w.at(k)
+    let .Some(id) = r.parse(t)? else { fail fatal(joined([b"Not a valid object name ", t])) }
+    let .Some(tree) = r.peel(id, TREE, b"") else { fail fatal(b"not a tree object") }
+    if whole { a.prefix.clear() }
+    let from = a.prefix.clone()
+    for j in k + 1..w.count() {
+        let .Some(p) = tidy_path(from, w.at(j)) else { fail fatal(joined([w.at(j), b": '", w.at(j), b"' is outside repository at '", r.top, b"'"])) }
+        a.paths.push(p)
+    }
+    if a.paths.is_empty() && from.len() > 0 { a.paths.push(from.clone()) }
+    if name { a.prefix.clear() }
+    r.list_tree(tree, b"", a, mut out)?
+    0
+}
+
+/// Reads all of standard input.
+fn all_input() -> std.bytes.Bytes needs { kit.Io } { slurp(b"/dev/stdin") ?? std.bytes.Bytes.new() }
+
+fn Repo.hash_object(mut r: Repo, w: Words, mut out: kit.Out) -> u8 needs { kit.Io } fails { Trouble } {
+    let kind = BLOB
+    let input = false
+    let k: u64 = 0
+    let files: Vec<std.bytes.Bytes> = []
+    let lists = false
+    while k < w.count() {
+        let t = w.at(k)
+        k += 1
+        if is(t, "-t") && k < w.count() {
+            kind = kind_of(w.at(k))
+            if kind == 0 { fail fatal(joined([b"invalid object type \"", w.at(k), b"\""])) }
+            if kind != BLOB { fail refuse(b"check of the contents for 'hash-object -t'") }
+            k += 1
+        } else if is(t, "--stdin") { input = true } else if is(t, "--stdin-paths") { lists = true } else if is(t, "--no-filters") { continue } else if is(t, "--") {
+            while k < w.count() {
+                files.push(joined([w.at(k)]))
+                k += 1
+            }
+        } else if t.starts_with(b"-") { fail refuse(joined([b"option '", t, b"' for 'hash-object'"])) } else { files.push(joined([t])) }
+    }
+    if input { out.push(joined([hex(object_id(kind, all_input()))[..], b"\n"])) }
+    if lists {
+        let d = all_input()
+        let at: u64 = 0
+        while at < d.len() {
+            let to = std.bytes.find_byte(d, at, d.len(), '\n')
+            files.push(joined([d.view_range(at, to)]))
+            at = to + 1
+        }
+    }
+    for f in files {
+        if is_folder(f) { fail fatal(joined([b"Unable to hash ", f])) }
+        let .Some(d) = slurp(f) else { fail fatal(joined([b"could not open '", f, b"' for reading: No such file or directory"])) }
+        out.push(joined([hex(object_id(kind, d))[..], b"\n"]))
+    }
+    0
+}
+
+/// Prints an object the way `cat-file -p` does.
+fn Repo.pretty(mut r: Repo, id: Id, mut out: kit.Out) needs { kit.Io } fails { Trouble } {
+    let o = r.need(id)?
+    if o.kind == TREE { r.list_tree(id, b"", Listing { prefix: std.bytes.Bytes.new(), paths: [] }, mut out)? } else { out.push(o.data) }
+}
+
+fn Repo.cat_file(mut r: Repo, w: Words, mut out: kit.Out) -> u8 needs { kit.Io } fails { Trouble } {
+    let mode: u8 = 0
+    let batch: u8 = 0
+    let format = std.bytes.Bytes.new()
+    let every = false
+    let zero_in = false
+    let end: u8 = '\n'
+    let names: Vec<std.bytes.Bytes> = []
+    for t in w.list {
+        let v = t.view_of()
+        if is(v, "-t") || is(v, "-s") || is(v, "-e") || is(v, "-p") {
+            if mode != 0 && mode != v[1] { fail Trouble { message: joined([b"error: options '-", [v[1]], b"' and '-", [mode], b"' cannot be used together"]), status: 129 } }
+            mode = v[1]
+        } else if is(v, "--batch") || is(v, "--batch-check") || after(v, "--batch=").is_some() || after(v, "--batch-check=").is_some() {
+            batch = if v.starts_with(b"--batch-check") { 2 } else { 1 }
+            let eq = std.bytes.find_byte(v, 0, v.len(), '=')
+            if eq < v.len() { format = joined([v[eq + 1..]]) }
+        } else if is(v, "--batch-all-objects") { every = true } else if is(v, "--buffer") || is(v, "--no-buffer") || is(v, "--unordered") { continue } else if is(v, "-z") { zero_in = true } else if is(v, "-Z") {
+            zero_in = true
+            end = 0
+        } else if v.starts_with(b"-") && v.len() > 1 { fail refuse(joined([b"option '", v, b"' for 'cat-file'"])) } else { names.push(t.clone()) }
+    }
+    if batch > 0 {
+        if mode != 0 || !names.is_empty() { fail refuse(b"names together with '--batch'") }
+        return r.cat_batch(batch == 1, format, every, zero_in, end, mut out)?
+    }
+    if mode != 0 {
+        if names.is_empty() { fail Trouble { message: joined([b"fatal: <object> required with '-", [mode], b"'"]), status: 129 } }
+        if names.len() > 1 { fail Trouble { message: joined([b"fatal: too many arguments"]), status: 129 } }
+    } else if names.len() != 2 { fail refuse(b"use of 'cat-file' without a type and an object") }
+    let name = if mode != 0 { names[0].view_of() } else { names[1].view_of() }
+    let want: u8 = 0
+    if mode == 0 {
+        want = kind_of(names[0])
+        if want == 0 { fail fatal(joined([b"invalid object type \"", names[0], b"\""])) }
+    }
+    let .Some(id) = r.parse(name)? else { fail fatal(joined([b"Not a valid object name ", name])) }
+    if mode == 'e' { return if r.store.has(id) { 0 } else { 1 } }
+    if mode == 't' || mode == 's' {
+        let (kind, size) = try { r.store.look(id)? } catch { _ => { fail fatal(joined([b"git cat-file: could not get object info"])) } }
+        if mode == 't' { out.push(joined([std.bytes.of_str(kind_name(kind)), b"\n"])) } else { out.push(std.bytes.of_str("$size\n")) }
+        return 0
+    }
+    if !r.store.has(id) { fail fatal(if mode == 'p' { joined([b"Not a valid object name ", name]) } else { joined([b"git cat-file ", name, b": bad file"]) }) }
+    if mode == 'p' {
+        r.pretty(id, mut out)?
+        return 0
+    }
+    let to = id
+    if want != TAG { if r.peel(id, want, b"") is .Some(x) { to = x } }
+    let o = r.need(to)?
+    if o.kind != want { fail fatal(joined([b"git cat-file ", name, b": bad file"])) }
+    out.push(o.data)
+    0
+}
+
+fn Repo.cat_batch(mut r: Repo, body: bool, format: [u8], every: bool, zero_in: bool, end: u8, mut out: kit.Out) -> u8 needs { kit.Io } fails { Trouble } {
+    let form = if format.is_empty() { b"%(objectname) %(objecttype) %(objectsize)"[..] } else { format }
+    let rest = kit_find(form, b"%(rest)")
+    // Names the parts once, so that each object only fills them in.
+    let parts: Vec<u8> = []
+    let words: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    while at < form.len() {
+        let to = std.bytes.find_byte(form, at, form.len(), '%')
+        if to > at {
+            parts.push(0)
+            words.push(joined([form[at..to]]))
+        }
+        if to == form.len() { break }
+        if to + 1 < form.len() && form[to + 1] == '(' {
+            let close = std.bytes.find_byte(form, to, form.len(), ')')
+            let name = form[to + 2..std.num.max(close, to + 2)]
+            let code: u8 = if is(name, "objectname") { 1 } else if is(name, "objecttype") { 2 } else if is(name, "objectsize") { 3 } else if is(name, "rest") { 4 } else if is(name, "objectmode") { 5 } else { 9 }
+            if code == 9 { fail refuse(joined([b"field '%(", name, b")' for 'cat-file'"])) }
+            parts.push(code)
+            words.push(std.bytes.Bytes.new())
+            at = close + 1
+        } else if to + 1 < form.len() && form[to + 1] == '%' {
+            parts.push(0)
+            words.push(joined([b"%"]))
+            at = to + 2
+        } else {
+            parts.push(0)
+            words.push(joined([b"%"]))
+            at = to + 1
+        }
+    }
+    if every {
+        if r.store.unread is .Some(name) { fail fatal(joined([b"cannot use the index file ", name])) }
+        for id in r.store.all() { r.batch_one(id, 0, b"", body, parts, words, end, mut out)? }
+        return 0
+    }
+    let input = Lines { data: std.bytes.Bytes.zeroed(4096), at: 0, have: 0, done: false }
+    let line = std.bytes.Bytes.new()
+    while input.next(mut line, if zero_in { 0 } else { '\n' }, mut out) {
+        let name = line.view_of()
+        let more: [u8] = b""
+        if rest {
+            let cut: u64 = 0
+            while cut < name.len() && name[cut] != ' ' && name[cut] != '\t' { cut += 1 }
+            let from = cut
+            while from < name.len() && (name[from] == ' ' || name[from] == '\t') { from += 1 }
+            more = name[from..]
+            name = name[..cut]
+        }
+        let found: Option<(Id, u32)> = .None
+        // A name that leads nowhere is no reason to stop.
+        try { found = r.locate(name)? } catch { _ => {} }
+        if found is .Some((id, m)) {
+            if r.store.has(id) {
+                r.batch_one(id, m, more, body, parts, words, end, mut out)?
+                continue
+            }
+            if m == 0o160000 {
+                out.push(joined([hex(id)[..], b" submodule", [end]]))
+                continue
+            }
+        }
+        out.push(joined([name, b" missing", [end]]))
+    }
+    0
+}
+
+fn Repo.batch_one(mut r: Repo, id: Id, mode: u32, more: [u8], body: bool, parts: Vec<u8>, words: Vec<std.bytes.Bytes>, end: u8, mut out: kit.Out) needs { kit.Io } fails { Trouble } {
+    let o = Object { kind: 0, data: [] }
+    let size: u64 = 0
+    if body {
+        o = r.need(id)?
+        size = o.data.len()
+    } else { try {
+        let (k, s) = r.store.look(id)?
+        o.kind = k
+        size = s
+    } catch { _ => { fail fatal(joined([b"bad object ", hex(id)[..]])) } } }
+    for k in 0..parts.len() {
+        let c = parts[k]
+        if c == 0 { out.push(words[k]) } else if c == 1 { out.push(hex(id)[..]) } else if c == 2 { out.push(std.bytes.of_str(kind_name(o.kind))) } else if c == 3 { out.push(std.bytes.of_str("$size")) } else if c == 4 { out.push(more) } else if mode != 0 {
+            let t = std.bytes.Bytes.new()
+            push_mode(mode, mut t)
+            out.push(t)
+        }
+    }
+    out.push([end])
+    if body {
+        out.push(o.data)
+        out.push([end])
+    }
+}
+
+/// Standard input, line by line. What was printed goes out before each wait.
+struct Lines { data: std.bytes.Bytes, at: u64, have: u64, done: bool }
+
+fn Lines.next(mut l: Lines, mut line: std.bytes.Bytes, end: u8, mut out: kit.Out) -> bool needs { kit.Io } {
+    line.clear()
+    let any = false
+    loop {
+        if l.at < l.have {
+            let to = std.bytes.find_byte(l.data, l.at, l.have, end)
+            line.push_bytes(l.data.view_range(l.at, to))
+            any = true
+            l.at = to + 1
+            if to < l.have { return true }
+        }
+        if l.done { return any }
+        out.flush()
+        l.at = 0
+        l.have = kit.read(0, mut l.data.slice_mut(0, l.data.len())) ?? 0
+        if l.have == 0 { l.done = true }
+    }
+}
+
+fn Repo.ls_files(mut r: Repo, w: Words, mut out: kit.Out) -> u8 needs { kit.Io } fails { Trouble } {
+    let end: u8 = '\n'
+    let stage = false
+    let unmerged = false
+    let digits: u64 = 40
+    let full = false
+    let tag = false
+    let strict = false
+    let plain = false
+    let paths: Vec<std.bytes.Bytes> = []
+    let names: Vec<std.bytes.Bytes> = []
+    for t in w.list {
+        let v = t.view_of()
+        if plain || !v.starts_with(b"-") || is(v, "-") {
+            let .Some(p) = tidy_path(r.prefix, v) else { fail fatal(joined([v, b": '", v, b"' is outside repository at '", r.top, b"'"])) }
+            for c in v { if c == '*' || c == '?' || c == '[' || c == ':' { fail refuse(b"patterns for 'ls-files'") } }
+            paths.push(p)
+            names.push(t.clone())
+        } else if is(v, "--") { plain = true } else if is(v, "-z") { end = 0 } else if is(v, "-c") || is(v, "--cached") { continue } else if is(v, "-s") || is(v, "--stage") { stage = true } else if is(v, "-u") || is(v, "--unmerged") { unmerged = true } else if is(v, "-t") { tag = true } else if is(v, "--full-name") { full = true } else if is(v, "--error-unmatch") { strict = true } else if is(v, "--abbrev") { digits = r.usual_digits() } else if after(v, "--abbrev=") is .Some(n) { digits = std.num.min(std.num.max(number(n) ?? 40, 4), 40) } else { fail refuse(joined([b"option '", v, b"' for 'ls-files'"])) }
+    }
+    if paths.is_empty() && r.prefix.len() > 0 { paths.push(r.prefix.clone()) }
+    let used: Vec<bool> = []
+    for _ in paths { used.push(false) }
+    let x = r.index()?
+    let high = r.flag(b"core.quotepath") ?? true
+    let line = std.bytes.Bytes.new()
+    for e in x.entries {
+        if unmerged && e.stage == 0 { continue }
+        let v = e.path.view_of()
+        let fits = paths.is_empty()
+        for k in 0..paths.len() { if under(v, paths[k]) || (e.mode & 0xF000 == 0xE000 && under(joined([v, b"/"]), paths[k])) {
+            fits = true
+            used[k] = true
+        } }
+        if !fits { continue }
+        line.clear()
+        if tag { line.push_bytes(if e.stage > 0 { b"M " } else if e.more & 0x4000 != 0 { b"S " } else { b"H " }) }
+        if stage || unmerged {
+            push_mode(e.mode, mut line)
+            line.push_byte(' ')
+            line.push_bytes(hex(e.id)[..if digits < 40 { r.unique(e.id, digits) } else { 40 }])
+            line.push_byte(' ')
+            line.push_byte('0' + e.stage)
+            line.push_byte('\t')
+        }
+        if r.prefix.is_empty() || full {
+            if end != 0 && needs_quotes(v, high) { line.push_bytes(r.quoted(v)) } else { line.push_bytes(v) }
+        } else {
+            let seen = relative(v, r.prefix)
+            line.push_bytes(if end == 0 { seen } else { r.quoted(seen) })
+        }
+        line.push_byte(end)
+        out.push(line)
+    }
+    if strict { for k in 0..names.len() { if !used[k] {
+        out.flush()
+        say([b"error: pathspec '", names[k], b"' did not match any file(s) known to git\nDid you forget to 'git add'?\n"])
+        return 1
+    } } }
+    0
+}
+
+/// Whether `path` is `at` or lies in it.
+fn under(path: [u8], at: [u8]) -> bool {
+    if at.is_empty() { return true }
+    if !path.starts_with(at) { return false }
+    path.len() == at.len() || at[at.len() - 1] == '/' || path[at.len()] == '/'
+}

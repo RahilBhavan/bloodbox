@@ -1,0 +1,162 @@
+/// Finds files that were moved: pairs of a removed and an added file that hold mostly the same.
+namespace git
+
+const WHOLE: u64 = 60000
+const HALF: u64 = 30000
+
+/// The pieces of a file: its lines, and long lines in parts of 64 bytes. Each with how many bytes it stands for.
+fn pieces(d: [u8]) -> Vec<(u64, u64)> {
+    let text = std.bytes.find_byte(d, 0, std.num.min(d.len(), 8000), 0) == std.num.min(d.len(), 8000)
+    let list: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let h: u64 = 0xcbf29ce484222325
+        let n: u64 = 0
+        while at < d.len() {
+            let c = d[at]
+            at += 1
+            if text && c == '\r' && at < d.len() && d[at] == '\n' { continue }
+            h = (h ^ c.to_u64()).wrapping_mul(0x100000001b3)
+            n += 1
+            if n == 64 || c == '\n' { break }
+        }
+        list.push((h, n))
+    }
+    list.sort_by(|a, b| if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal })
+    // Equal pieces become one.
+    let out: Vec<(u64, u64)> = []
+    for p in list {
+        let last = out.len()
+        if last > 0 && out[last - 1].0 == p.0 { out[last - 1] = (p.0, out[last - 1].1 + p.1) } else { out.push(p) }
+    }
+    out
+}
+
+/// How much of the larger file both share, out of `WHOLE`.
+fn likeness(a: Vec<(u64, u64)>, b: Vec<(u64, u64)>, most: u64) -> u64 {
+    let i: u64 = 0
+    let k: u64 = 0
+    let same: u64 = 0
+    while i < a.len() && k < b.len() {
+        if a[i].0 < b[k].0 { i += 1 } else if a[i].0 > b[k].0 { k += 1 } else {
+            same += std.num.min(a[i].1, b[k].1)
+            i += 1
+            k += 1
+        }
+    }
+    if most == 0 { 0 } else { same * WHOLE / most }
+}
+
+struct Side { at: u64, size: u64, ready: bool, parts: Vec<(u64, u64)>, used: bool }
+
+fn last_name(t: [u8]) -> [u8] { t[if std.bytes.rfind_byte(t, '/') is .Some(k) { k + 1 } else { 0 }..] }
+
+fn Repo.score(mut r: Repo, list: Vec<Change>, mut a: Side, mut b: Side) -> u64 needs { kit.Io } fails { Trouble } {
+    let most = std.num.max(a.size, b.size)
+    let least = std.num.min(a.size, b.size)
+    if list[a.at].old_mode & 0xF000 != 0x8000 || list[b.at].mode & 0xF000 != 0x8000 || a.size == 0 || b.size == 0 { return 0 }
+    // Sizes alone can tell that it's not enough.
+    if most * (WHOLE - HALF) < (most - least) * WHOLE { return 0 }
+    if !a.ready {
+        a.parts = pieces(r.need(list[a.at].old)?.data)
+        a.ready = true
+    }
+    if !b.ready {
+        b.parts = pieces(r.need(list[b.at].id)?.data)
+        b.ready = true
+    }
+    likeness(a.parts, b.parts, most)
+}
+
+fn Repo.size_of(mut r: Repo, id: Id, mode: u32) -> u64 needs { kit.Io } { if mode & 0xF000 != 0x8000 { 0 } else { try { r.store.look(id)?.1 } catch { _ => 0 } } }
+
+/// Joins removed and added files into renames. Every new file needs its contents in the repository.
+fn Repo.find_renames(mut r: Repo, mut list: Vec<Change>) needs { kit.Io } fails { Trouble } {
+    let gone: Vec<Side> = []
+    let new: Vec<Side> = []
+    for k in 0..list.len() {
+        if list[k].kind == 'D' { gone.push(Side { at: k, size: 0, ready: false, parts: [], used: false }) }
+        if list[k].kind == 'A' && list[k].id != NULL { new.push(Side { at: k, size: 0, ready: false, parts: [], used: false }) }
+    }
+    if gone.is_empty() || new.is_empty() { return }
+    let pairs: Vec<(u64, u64, u64)> = []
+    // The same contents, best with the same name.
+    for b in 0..new.len() {
+        let best: Option<u64> = .None
+        for a in 0..gone.len() {
+            let x = gone[a].at
+            let y = new[b].at
+            if gone[a].used || list[x].old != list[y].id || list[x].old_mode & 0xF000 != list[y].mode & 0xF000 { continue }
+            if best.is_none() || (last_name(list[x].path) == last_name(list[y].path) && last_name(list[gone[best ?? 0].at].path) != last_name(list[y].path)) { best = .Some(a) }
+        }
+        if best is .Some(a) {
+            gone[a].used = true
+            new[b].used = true
+            pairs.push((a, b, WHOLE))
+        }
+    }
+    for a in 0..gone.len() { if !gone[a].used { gone[a].size = r.size_of(list[gone[a].at].old, list[gone[a].at].old_mode) } }
+    for b in 0..new.len() { if !new[b].used { new[b].size = r.size_of(list[new[b].at].id, list[new[b].at].mode) } }
+    // A name that is there only once on both sides says a lot already.
+    for b in 0..new.len() {
+        if new[b].used { continue }
+        let name = joined([last_name(list[new[b].at].path)])
+        let only: Option<u64> = .None
+        let count: u64 = 0
+        for a in 0..gone.len() { if !gone[a].used && last_name(list[gone[a].at].path) == name.view_of() {
+            count += 1
+            only = .Some(a)
+        } }
+        let others: u64 = 0
+        for c in new { if !c.used && last_name(list[c.at].path) == name.view_of() { others += 1 } }
+        if count != 1 || others != 1 { continue }
+        let a = only ?? 0
+        let s = r.score(list, mut gone[a], mut new[b])?
+        if s >= 45000 {
+            gone[a].used = true
+            new[b].used = true
+            pairs.push((a, b, s))
+        }
+    }
+    let rest: Vec<(u64, u64, u64, u64)> = []
+    let left: u64 = 0
+    let open: u64 = 0
+    for a in gone { if !a.used { left += 1 } }
+    for b in new { if !b.used { open += 1 } }
+    if left * open <= 1000000 {
+        for b in 0..new.len() {
+            if new[b].used { continue }
+            for a in 0..gone.len() {
+                if gone[a].used { continue }
+                let s = r.score(list, mut gone[a], mut new[b])?
+                if s >= HALF { rest.push((a, b, s, if last_name(list[gone[a].at].path) == last_name(list[new[b].at].path) { 1 } else { 0 })) }
+            }
+        }
+    }
+    rest.sort_by(|x, y| if x.2 > y.2 || (x.2 == y.2 && x.3 > y.3) { .Less } else if x.2 == y.2 && x.3 == y.3 { .Equal } else { .Greater })
+    for (a, b, s, _) in rest {
+        if gone[a].used || new[b].used { continue }
+        gone[a].used = true
+        new[b].used = true
+        pairs.push((a, b, s))
+    }
+    if pairs.is_empty() { return }
+    let drop: Vec<bool> = []
+    for _ in list { drop.push(false) }
+    for (a, b, s) in pairs {
+        let x = gone[a].at
+        let y = new[b].at
+        drop[x] = true
+        list[y].kind = 'R'
+        list[y].from = list[x].path.clone()
+        list[y].old_mode = list[x].old_mode
+        list[y].old = list[x].old
+        list[y].score = s
+    }
+    let kept: Vec<Change> = []
+    for k in 0..list.len() { if !drop[k] {
+        let c = list[k]
+        kept.push(Change { kind: c.kind, path: c.path.clone(), from: c.from.clone(), old_mode: c.old_mode, mode: c.mode, old: c.old, id: c.id, score: c.score })
+    } }
+    list = kept
+}

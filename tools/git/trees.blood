@@ -1,0 +1,41 @@
+/// What differs between two trees.
+namespace git
+
+/// Whether `path` lies in one of `paths`, or, for a folder, whether something in it could.
+fn wanted(path: [u8], folder: bool, paths: Vec<std.bytes.Bytes>) -> bool {
+    if paths.is_empty() { return true }
+    for p in paths {
+        if under(path, p) { return true }
+        let v = p.view_of()
+        if folder && v.len() > path.len() && v[path.len()] == '/' && v.starts_with(path) { return true }
+    }
+    false
+}
+
+/// What a tree has at `path`. With a slash at the end, only a folder or a submodule counts.
+fn Repo.held(mut r: Repo, tree: Id, path: [u8]) -> Option<Leaf> needs { kit.Io } fails { Trouble } {
+    if tree == NULL { return .None }
+    let folder = path.ends_with(b"/")
+    r.store.failed = .None
+    let found = r.leaf(tree, path[..path.len() - (if folder { 1 } else { 0 })])
+    if r.store.failed is .Some(id) { let _ = r.need(id)? }
+    let .Some(l) = found else { return .None }
+    if !folder { return .Some(l) }
+    if mode_kind(l.mode) == BLOB { .None } else { .Some(l) }
+}
+
+/// Whether two trees hold the same at `paths`.
+fn Repo.trees_same(mut r: Repo, a: Id, b: Id, paths: Vec<std.bytes.Bytes>) -> bool needs { kit.Io } fails { Trouble } {
+    if a == b { return true }
+    for p in paths {
+        if p.is_empty() { return false }
+        let x: Option<Leaf> = r.held(a, p)?
+        let y: Option<Leaf> = r.held(b, p)?
+        match (x, y) {
+            (.None, .None) => {}
+            (.Some(l), .Some(k)) => { if l.id != k.id || l.mode != k.mode { return false } }
+            _ => { return false }
+        }
+    }
+    true
+}

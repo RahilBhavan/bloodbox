@@ -1,0 +1,406 @@
+/// Names of objects, such as `main~2:file`.
+namespace git
+
+/// Writes to standard error.
+fn say(parts: [[u8]]) needs { kit.Io } { let _ = try kit.write_all(2, joined(parts)) }
+
+/// An entry of a tree.
+struct Leaf { mode: u32, name: std.bytes.Bytes, id: Id }
+
+/// Reads the entry of the tree `d` at `at` and goes on to the next.
+fn next_leaf(d: [u8], mut at: u64) -> Leaf fails { Loss } {
+    let space = std.bytes.find_byte(d, at, d.len(), ' ')
+    let end = std.bytes.find_byte(d, space, d.len(), 0)
+    if end + 21 > d.len() { fail Loss.Broken }
+    let mode: u32 = 0
+    for c in d[at..space] {
+        if c < '0' || c > '7' { fail Loss.Broken }
+        mode = mode * 8 + (c - '0').to_u32()
+    }
+    let l = Leaf { mode, name: joined([d[space + 1..end]]), id: raw_id(d, end + 1) }
+    at = end + 21
+    l
+}
+
+fn mode_kind(mode: u32) -> u8 { if mode & 0xF000 == 0x4000 { TREE } else if mode & 0xF000 == 0xE000 { COMMIT } else { BLOB } }
+
+/// What the headers of a commit or tag say about the object that `field` names.
+fn header(d: [u8], field: [u8]) -> Option<[u8]> from { d } {
+    let at: u64 = 0
+    while at < d.len() && d[at] != '\n' {
+        let to = std.bytes.find_byte(d, at, d.len(), '\n')
+        if to > at + field.len() && d[at..at + field.len()] == field && d[at + field.len()] == ' ' { return .Some(d[at + field.len() + 1..to]) }
+        at = to + 1
+    }
+    .None
+}
+
+fn parents(d: [u8]) -> Vec<Id> {
+    let list: Vec<Id> = []
+    let at = std.bytes.find_byte(d, 0, d.len(), '\n') + 1
+    while at + 48 <= d.len() && d[at..at + 7] == b"parent "[..] {
+        if read_id(d[at + 7..]) is .Some(id) { list.push(id) }
+        at += 48
+    }
+    list
+}
+
+/// Goes from tags to what they mark, and from a commit to its tree, until the object is of `kind`. With kind 0,
+/// until it is no tag.
+fn Repo.peel(mut r: Repo, id: Id, kind: u8, name: [u8]) -> Option<Id> needs { kit.Io } {
+    let at = id
+    loop {
+        try {
+            let (now, _) = r.store.look(at)?
+            if now == kind || (kind == 0 && now != TAG) { return .Some(at) }
+            if now == TAG || (now == COMMIT && kind != COMMIT) {
+                let o = r.store.read(at)?
+                let to = if now == TAG { header(o.data, b"object") } else { header(o.data, b"tree") }
+                if to is .Some(t) { if read_id(t) is .Some(next) {
+                    at = next
+                    continue
+                } }
+                return .None
+            }
+            if !name.is_empty() { say([b"error: ", name, b": expected ", std.bytes.of_str(kind_name(kind)), b" type, but the object dereferences to ", std.bytes.of_str(kind_name(now)), b" type\n"]) }
+            return .None
+        } catch {
+            _ => { return .None }
+        }
+    }
+}
+
+/// Where the names are tried that leave out how they begin.
+fn Repo.expand(r: Repo, name: [u8]) -> Option<Ref> needs { kit.Io } {
+    if name.is_empty() || name[0] == '-' || name[0] == '/' || name[name.len() - 1] == '/' || kit_find(name, b"..") || kit_find(name, b"@{") { return .None }
+    for c in name { if c <= ' ' || c == 127 || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' { return .None } }
+    let found: Option<Ref> = .None
+    let count: u64 = 0
+    for (before, after) in [("", ""), ("refs/", ""), ("refs/tags/", ""), ("refs/heads/", ""), ("refs/remotes/", ""), ("refs/remotes/", "/HEAD")] {
+        let full = joined([std.bytes.of_str(before), name, std.bytes.of_str(after)])
+        if before.len() == 0 && !is_top_name(name) && !name.starts_with(b"refs/") { continue }
+        if r.resolve(full) is .Some(to) {
+            count += 1
+            if count == 1 { found = .Some(Ref { name: full, id: to.id }) }
+        }
+    }
+    if count > 1 { say([b"warning: refname '", name, b"' is ambiguous.\n"]) }
+    found
+}
+
+/// Whether `name` can be a reference outside `refs`, such as `HEAD`.
+fn is_top_name(name: [u8]) -> bool {
+    for c in name { if !(c >= 'A' && c <= 'Z') && c != '_' { return false } }
+    true
+}
+
+fn kit_find(t: [u8], what: [u8]) -> bool { find_text(t, what).is_some() }
+
+fn find_text(t: [u8], what: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while at + what.len() <= t.len() {
+        at = std.bytes.find_byte(t, at, t.len(), what[0])
+        if at + what.len() > t.len() { break }
+        if t[at..at + what.len()] == what { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// One line of a reference's history: the object before and after, when, and why.
+struct Turn { old: Id, new: Id, why: std.bytes.Bytes, who: std.bytes.Bytes }
+
+fn Repo.history(r: Repo, name: [u8]) -> Option<Vec<Turn>> needs { kit.Io } {
+    let base = if name.starts_with(b"refs/") && !name.starts_with(b"refs/bisect/") && !name.starts_with(b"refs/worktree/") { r.common.view_of() } else { r.folder.view_of() }
+    let .Some(d) = slurp(joined([base, b"/logs/", name])) else { return .None }
+    let list: Vec<Turn> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let to = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = d.view_range(at, to)
+        at = to + 1
+        if line.len() < 82 { continue }
+        if read_id(line) is .Some(old) { if read_id(line[41..]) is .Some(new) {
+            let tab = std.bytes.find_byte(line, 0, line.len(), '\t')
+            list.push(Turn { old, new, why: joined([line[std.num.min(tab + 1, line.len())..]]), who: joined([line[..tab]]) })
+        } }
+    }
+    .Some(list)
+}
+
+/// The branch that `name`, a full name, is set up to follow.
+fn Repo.upstream(r: Repo, name: [u8]) -> Option<std.bytes.Bytes> {
+    if !name.starts_with(b"refs/heads/") { return .None }
+    let short = name[11..]
+    let .Some(remote) = r.setting(joined([b"branch.", short, b".remote"])) else { return .None }
+    let .Some(merge) = r.setting(joined([b"branch.", short, b".merge"])) else { return .None }
+    if remote == b"."[..] { return .Some(joined([merge])) }
+    let key = joined([b"remote.", remote, b".fetch"])
+    for s in r.settings {
+        if s.name.view_of() != key.view_of() { continue }
+        let v = s.value.view_of()
+        if v.starts_with(b"+") { v = v[1..] }
+        let colon = std.bytes.find_byte(v, 0, v.len(), ':')
+        if colon == v.len() { continue }
+        let from = v[..colon]
+        let to = v[colon + 1..]
+        if from == merge { return .Some(joined([to])) }
+        let star = std.bytes.find_byte(from, 0, from.len(), '*')
+        let other = std.bytes.find_byte(to, 0, to.len(), '*')
+        if star == from.len() || other == to.len() || merge.len() < from.len() - 1 { continue }
+        if merge.starts_with(from[..star]) && merge.ends_with(from[star + 1..]) { return .Some(joined([to[..other], merge[star..merge.len() - (from.len() - star - 1)], to[other + 1..]])) }
+    }
+    .None
+}
+
+/// The reference that `t` means, for names such as `main`, `@` and `@{-1}`.
+fn Repo.name_of(mut r: Repo, t: [u8]) -> Option<Ref> needs { kit.Io } fails { Trouble } {
+    if t == b"@"[..] { return r.expand(b"HEAD") }
+    if t.ends_with(b"}") {
+        let .Some(at) = find_text(t, b"@{") else { return .None }
+        let inside = lower(t[at + 2..t.len() - 1])
+        let base = t[..at]
+        if inside.view_of().starts_with(b"-") && base.is_empty() {
+            let .Some(n) = number(inside.view_range(1, inside.len())) else { return .None }
+            let turns = r.history(b"HEAD") ?? []
+            let k = turns.len()
+            while k > 0 && n > 0 {
+                k -= 1
+                let why = turns[k].why.view_of()
+                if !why.starts_with(b"checkout: moving from ") { continue }
+                n -= 1
+                if n > 0 { continue }
+                let rest = why[22..]
+                let name = rest[..std.bytes.find_byte(rest, 0, rest.len(), ' ')]
+                if r.resolve(joined([b"refs/heads/", name])) is .Some(to) { return .Some(Ref { name: joined([b"refs/heads/", name]), id: to.id }) }
+                if read_id(name) is .Some(id) { return .Some(Ref { name: std.bytes.Bytes.new(), id }) }
+                return .None
+            }
+            return .None
+        }
+        if inside.view_of() == b"u"[..] || inside.view_of() == b"upstream"[..] {
+            let of = std.bytes.Bytes.new()
+            if base.is_empty() || base == b"HEAD"[..] || base == b"@"[..] {
+                let .Some(b) = r.branch() else { fail sudden(b"HEAD does not point to a branch") }
+                of = b
+            } else {
+                let .Some(x) = r.name_of(base)? else { fail sudden(joined([b"no such branch: '", base, b"'"])) }
+                of = x.name
+            }
+            if !of.view_of().starts_with(b"refs/heads/") { fail sudden(joined([b"no such branch: '", base, b"'"])) }
+            let .Some(up) = r.upstream(of) else { fail sudden(joined([b"no upstream configured for branch '", of.view_range(11, of.len()), b"'"])) }
+            let .Some(to) = r.resolve(up) else { return .None }
+            return .Some(Ref { name: up, id: to.id })
+        }
+        return .None
+    }
+    r.expand(t)
+}
+
+/// The object that `t` names. `none` if there is no such name.
+fn Repo.parse(mut r: Repo, t: [u8]) -> Option<Id> needs { kit.Io } fails { Trouble } { if r.locate(t)? is .Some((id, _)) { .Some(id) } else { .None } }
+
+/// Like `parse`, with the mode if it was found in a tree.
+fn Repo.locate(mut r: Repo, t: [u8]) -> Option<(Id, u32)> needs { kit.Io } fails { Trouble } {
+    if t.is_empty() { return .None }
+    if t[0] == ':' {
+        if t.len() > 1 && t[1] == '/' { fail sudden(b"this rebuild has no search for commits by their message (':/')") }
+        let stage: u8 = 0
+        let path = t[1..]
+        if path.len() > 1 && path[1] == ':' && path[0] >= '0' && path[0] <= '3' {
+            stage = path[0] - '0'
+            path = path[2..]
+        }
+        let x = r.index()?
+        let full = r.inside(path)?
+        if x.find(full, stage) is .Some(k) { return .Some((x.entries[k].id, x.entries[k].mode)) }
+        let on_disk = r.top.len() > 0 && exists(joined([r.top, b"/", full]))
+        if x.place(full, 0) < x.entries.len() && x.entries[x.place(full, 0)].path.view_of() == full.view_of() { fail fatal(joined([b"path '", path, b"' is in the index, but not at stage ", [stage + '0'], b"\nhint: Did you mean ':", [x.entries[x.place(full, 0)].stage + '0'], b":", path, b"'?"])) }
+        if r.prefix.len() > 0 {
+            let near = joined([r.prefix, path])
+            if x.find(near, stage).is_some() { fail fatal(joined([b"path '", near, b"' is in the index, but not '", path, b"'\nhint: Did you mean ':", [stage + '0'], b":", near, b"' aka ':", [stage + '0'], b":./", path, b"'?"])) }
+        }
+        if on_disk { fail fatal(joined([b"path '", path, b"' exists on disk, but not in the index"])) }
+        fail fatal(joined([b"path '", path, b"' does not exist (neither on disk nor in the index)"]))
+    }
+    let depth: u64 = 0
+    for k in 0..t.len() {
+        if t[k] == '{' { depth += 1 }
+        if t[k] == '}' && depth > 0 { depth -= 1 }
+        if t[k] != ':' || depth > 0 { continue }
+        let .Some(id) = r.single(t[..k])? else { fail fatal(joined([b"invalid object name '", t[..k], b"'."])) }
+        let .Some(tree) = r.peel(id, TREE, t[..k]) else { return .None }
+        let path = t[k + 1..]
+        let full = r.inside(path)?
+        if r.leaf(tree, full) is .Some(l) { return .Some((l.id, l.mode)) }
+        if full.is_empty() { return .Some((tree, 0x4000)) }
+        if r.prefix.len() > 0 {
+            let near = joined([r.prefix, path])
+            if r.leaf(tree, near).is_some() { fail fatal(joined([b"path '", near, b"' exists, but not '", path, b"'\nhint: Did you mean '", t[..k], b":", near, b"' aka '", t[..k], b":./", path, b"'?"])) }
+        }
+        if r.top.len() > 0 && exists(joined([r.top, b"/", full])) { fail fatal(joined([b"path '", full, b"' exists on disk, but not in '", t[..k], b"'"])) }
+        fail fatal(joined([b"path '", full, b"' does not exist in '", t[..k], b"'"]))
+    }
+    if r.single(t)? is .Some(id) { .Some((id, 0)) } else { .None }
+}
+
+/// A path from the top. One that starts with `./` or `../` begins at the current folder.
+fn Repo.inside(r: Repo, path: [u8]) -> std.bytes.Bytes fails { Trouble } {
+    if !path.starts_with(b"./") && !path.starts_with(b"../") && path != b"."[..] && path != b".."[..] { return joined([path]) }
+    if tidy_path(r.prefix, path) is .Some(p) { return p }
+    fail sudden(joined([b"'", path, b"' is outside repository at '", r.top, b"'"]))
+}
+
+/// `path` from the folder `prefix` on, without `.` and `..`. None if it leads out.
+fn tidy_path(prefix: [u8], path: [u8]) -> Option<std.bytes.Bytes> {
+    let out = joined([prefix])
+    let at: u64 = 0
+    while at <= path.len() {
+        let to = std.bytes.find_byte(path, at, path.len(), '/')
+        let part = path[at..to]
+        let last = to == path.len()
+        at = to + 1
+        if part.is_empty() || part == b"."[..] {
+            if last { break }
+            continue
+        }
+        if part == b".."[..] {
+            if out.is_empty() { return .None }
+            out.truncate(out.len() - 1)
+            out.truncate(if std.bytes.rfind_byte(out, '/') is .Some(k) { k + 1 } else { 0 })
+        } else {
+            out.push_bytes(part)
+            if !last { out.push_byte('/') }
+        }
+        if last { break }
+    }
+    .Some(out)
+}
+
+/// The entry at `path` in a tree.
+fn Repo.leaf(mut r: Repo, tree: Id, path: [u8]) -> Option<Leaf> needs { kit.Io } {
+    let at = tree
+    let from: u64 = 0
+    loop {
+        while from < path.len() && path[from] == '/' { from += 1 }
+        if from >= path.len() { return if from == 0 { .None } else { .Some(Leaf { mode: 0x4000, name: std.bytes.Bytes.new(), id: at }) } }
+        let to = std.bytes.find_byte(path, from, path.len(), '/')
+        let found: Option<Leaf> = .None
+        try {
+            let o = r.store.read(at)?
+            if o.kind != TREE { return .None }
+            let k: u64 = 0
+            while k < o.data.len() {
+                let l = next_leaf(o.data, mut k)?
+                if l.name.view_of() == path[from..to] {
+                    found = .Some(l)
+                    break
+                }
+            }
+        } catch {
+            _ => {
+                r.store.failed = .Some(at)
+                return .None
+            }
+        }
+        let .Some(l) = found else { return .None }
+        if to == path.len() { return .Some(l) }
+        if mode_kind(l.mode) != TREE { return .None }
+        at = l.id
+        from = to + 1
+    }
+}
+
+/// A name without a path in it.
+fn Repo.single(mut r: Repo, t: [u8]) -> Option<Id> needs { kit.Io } fails { Trouble } {
+    if t.is_empty() { return .None }
+    if t.ends_with(b"}") {
+        // The last `^{`, if nothing closes before the end.
+        let k = t.len() - 1
+        while k > 0 && t[k] != '{' { k -= 1 }
+        if k > 0 && t[k - 1] == '^' {
+            let inside = t[k + 1..t.len() - 1]
+            if inside.starts_with(b"/") { fail sudden(b"this rebuild has no search for commits by their message ('^{/')") }
+            let kind = kind_of(inside)
+            if kind == 0 && !inside.is_empty() && inside != b"object"[..] { return .None }
+            let .Some(id) = r.single(t[..k - 1])? else { return .None }
+            if inside == b"object"[..] { return if r.store.has(id) { .Some(id) } else { .None } }
+            return r.peel(id, kind, t)
+        }
+    }
+    let end = t.len()
+    while end > 0 && is_digit(t[end - 1]) { end -= 1 }
+    if end > 0 && (t[end - 1] == '^' || t[end - 1] == '~') {
+        let n = if end == t.len() { 1 } else { number(t[end..]) ?? 0xFFFFFFFF }
+        let .Some(id) = r.single(t[..end - 1])? else { return .None }
+        let .Some(commit) = r.peel(id, COMMIT, t[..end - 1]) else { return .None }
+        if t[end - 1] == '^' {
+            if n == 0 { return .Some(commit) }
+            return r.parent(commit, n)
+        }
+        for _ in 0..n {
+            let .Some(up) = r.parent(commit, 1) else { return .None }
+            commit = up
+        }
+        return .Some(commit)
+    }
+    if t.len() == 40 { if read_id(t) is .Some(id) { return .Some(id) } }
+    if t.ends_with(b"}") && find_text(t, b"@{") is .Some(at) {
+        let inside = t[at + 2..t.len() - 1]
+        if number(inside) is .Some(n) {
+            let name = std.bytes.Bytes.new()
+            if at == 0 { name = r.branch() ?? joined([b"HEAD"]) } else {
+                let .Some(x) = r.name_of(t[..at])? else { return .None }
+                name = x.name
+            }
+            let .Some(turns) = r.history(name) else { return .None }
+            if turns.is_empty() {
+                if n > 0 { fail sudden(joined([b"log for ", name, b" is empty"])) }
+                return if r.resolve(name) is .Some(now) { .Some(now.id) } else { .None }
+            }
+            let short = if at > 0 { t[..at] } else if name.view_of().starts_with(b"refs/heads/") { name.view_range(11, name.len()) } else { name.view_of() }
+            if n == 0 && !turns.is_empty() { if r.resolve(name) is .Some(now) { if now.id != turns[turns.len() - 1].new {
+                let t = joined([b"warning: log for ref ", name, b" unexpectedly ended on "])
+                show_time(signed(turns[turns.len() - 1].who), .Rfc, 0, mut t)
+                say([t, b"\n"])
+                return .Some(now.id)
+            } } }
+            if n > 0 && n < turns.len() && turns[turns.len() - n].old != turns[turns.len() - 1 - n].new {
+                let t = joined([b"warning: log for ref ", name, b" has gap after "])
+                show_time(signed(turns[turns.len() - 1 - n].who), .Rfc, 0, mut t)
+                say([t, b"\n"])
+            }
+            if n < turns.len() { return .Some(turns[turns.len() - 1 - n].new) }
+            if n == turns.len() && n > 0 && turns[0].old != NULL { return .Some(turns[0].old) }
+            fail sudden(joined([b"log for '", short, b"' only has ", std.bytes.of_str("${turns.len()}"), b" entries"]))
+        }
+        let word = lower(inside)
+        if !inside.starts_with(b"-") && word.view_of() != b"u"[..] && word.view_of() != b"upstream"[..] { fail sudden(joined([b"this rebuild can't read '@{", inside, b"}'"])) }
+    }
+    if r.name_of(t)? is .Some(x) { return .Some(x.id) }
+    // What `git describe` prints.
+    let dash = std.bytes.rfind_byte(t, '-') ?? 0
+    if dash > 0 && dash + 5 < t.len() && t[dash + 1] == 'g' { if r.short(t[dash + 2..]) is .Some(id) { return .Some(id) } }
+    r.short(t)
+}
+
+fn Repo.parent(mut r: Repo, id: Id, n: u64) -> Option<Id> needs { kit.Io } {
+    try {
+        let o = r.store.read(id)?
+        let list = parents(o.data)
+        r.walked.push(id)
+        if n <= list.len() { .Some(list[n - 1]) } else { .None }
+    } catch {
+        _ => .None,
+    }
+}
+
+/// The object whose name starts with `t`, if there is only one.
+fn Repo.short(mut r: Repo, t: [u8]) -> Option<Id> needs { kit.Io } {
+    if t.len() < 4 || t.len() > 40 { return .None }
+    for c in t { if unhex(c) > 15 { return .None } }
+    let list = r.store.starting(lower(t), 1000)
+    if list.len() == 1 { return .Some(list[0]) }
+    if list.len() > 1 { say([b"error: short object ID ", t, b" is ambiguous\n"]) }
+    .None
+}

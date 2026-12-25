@@ -1,0 +1,112 @@
+/// `git [-C FOLDER] [--git-dir=FOLDER] [--no-pager] [--no-optional-locks] COMMAND ...`: looks into a
+/// repository without changing it.
+///
+/// Supports what these commands need to read:
+/// - `rev-parse`: names of objects in every form except `^{/text}` and `:/text`, and questions about folders.
+/// - `log`, `rev-list`: ranges, folders and files, orders, limits by count, date and parents, formats and
+///   dates, `--decorate`, `--left-right`, `--count`. No changes (`-p`, `--stat`), graph or search by text.
+/// - `status`: long, `--short` and `--porcelain`, with `--branch`, `-z`, `-u` and renames. No `--ignored`
+///   and no second version of the format.
+/// - `diff`: `--name-only`, `--name-status`, `--raw`, `--quiet`, `--exit-code`, with `--cached`, commits,
+///   renames, `--diff-filter` and `-z`. The changed text itself is refused.
+/// - `merge-base`, `cat-file` with its batches, `ls-tree`, `ls-files`, `show-ref`, `symbolic-ref` and
+///   `hash-object` without writing; `branch` and `tag` for listing; `config` for reading.
+///
+/// Refuses everything else with an error, above all what writes or needs a network. It never writes, not
+/// even the refreshed index that `status` of the original leaves behind.
+namespace git
+
+/// What was asked for. The words don't hold the command itself.
+struct Words { list: Vec<std.bytes.Bytes> }
+
+fn Words.count(w: Words) -> u64 { w.list.len() }
+
+fn Words.at(w: Words, k: u64) -> [u8] from { w } { w.list[k].view_of() }
+
+fn refuse(what: [u8]) -> Trouble { sudden(joined([b"this rebuild has no ", what])) }
+
+/// The part of `t` after `name`, if it starts with that.
+fn after(t: [u8], name: str) -> Option<[u8]> from { t } { if t.starts_with(std.bytes.of_str(name)) { .Some(t[name.len()..]) } else { .None } }
+
+fn is(t: [u8], name: str) -> bool { t == std.bytes.of_str(name) }
+
+fn work(text: [u8], mut out: kit.Out) -> u8 needs { kit.Io, std.tasks.Tasks } fails { Trouble } {
+    let w = Words { list: [] }
+    let at = std.bytes.find_byte(text, 0, text.len(), 0) + 1
+    let given = env(b"GIT_DIR\0") ?? std.bytes.Bytes.new()
+    let command = std.bytes.Bytes.new()
+    while at < text.len() {
+        let to = std.bytes.find_byte(text, at, text.len(), 0)
+        let t = text[at..to]
+        at = to + 1
+        if !command.is_empty() {
+            w.list.push(joined([t]))
+        } else if is(t, "-C") {
+            let end = std.bytes.find_byte(text, at, text.len(), 0)
+            if at >= text.len() { fail Trouble { message: joined([b"no directory given for '-C' option"]), status: 129 } }
+            if end > at {
+                try { let _ = kit.Sys.chdir(joined([text[at..end], b"\0"]))? } catch {
+                    std.os.Errno { code } => { fail fatal(joined([b"cannot change to '", text[at..end], b"': ", std.bytes.of_str(kit.reason(code))])) }
+                }
+            }
+            at = end + 1
+        } else if after(t, "--git-dir=") is .Some(v) {
+            given = joined([v])
+        } else if is(t, "--git-dir") {
+            let end = std.bytes.find_byte(text, at, text.len(), 0)
+            given = joined([text[std.num.min(at, end)..end]])
+            at = end + 1
+        } else if is(t, "--no-pager") || is(t, "-P") || is(t, "--no-optional-locks") {
+            continue
+        } else if t.starts_with(b"-") {
+            fail refuse(joined([b"option '", t, b"' before the command"]))
+        } else {
+            command = joined([t])
+        }
+    }
+    let c = command.view_of()
+    if c.is_empty() { fail refuse(b"use without a command") }
+    let known = false
+    for name in ["rev-parse", "status", "diff", "branch", "tag", "config", "log", "rev-list", "merge-base", "cat-file", "ls-tree", "show-ref", "symbolic-ref", "hash-object", "ls-files"] { if is(c, name) { known = true } }
+    if !known { fail refuse(joined([b"command '", c, b"'"])) }
+    let found = try Repo.find(given)
+    if found is .Err(_) && given.is_empty() {
+        // These can do without a repository.
+        let none = Repo.outside()?
+        if is(c, "config") { return none.config(w, mut out)? }
+        if is(c, "hash-object") { return none.hash_object(w, mut out)? }
+        if is(c, "diff") { fail refuse(b"way to compare files outside of a repository") }
+    }
+    let r = found?
+    if is(c, "rev-parse") { return r.rev_parse(w, mut out)? }
+    if is(c, "cat-file") { return r.cat_file(w, mut out)? }
+    if is(c, "merge-base") { return r.merge_base(w, mut out)? }
+    if is(c, "log") || is(c, "rev-list") { return r.log(w, mut out, is(c, "log"))? }
+    if is(c, "status") { return r.status(w, mut out)? }
+    if is(c, "diff") { return r.diff(w, mut out)? }
+    if is(c, "branch") || is(c, "tag") { return r.names(w, is(c, "tag"), mut out)? }
+    if is(c, "config") { return r.config(w, mut out)? }
+    if is(c, "ls-tree") { return r.ls_tree(w, mut out)? }
+    if is(c, "show-ref") { return r.show_ref(w, mut out)? }
+    if is(c, "symbolic-ref") { return r.symbolic_ref(w, mut out)? }
+    if is(c, "hash-object") { return r.hash_object(w, mut out)? }
+    r.ls_files(w, mut out)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys, std.tasks.PoolTasks } {
+        let args = kit.Args.load()
+        let out = kit.Out.new()
+        let status: u8 = 0
+        try { status = work(args.text(), mut out)? } catch {
+            t => {
+                out.flush()
+                if !t.message.is_empty() { say([t.message, b"\n"]) }
+                status = t.status.to_u8()
+            }
+        }
+        out.flush()
+        kit.finish(status)
+        0
+    }
+}

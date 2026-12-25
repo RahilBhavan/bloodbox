@@ -1,0 +1,366 @@
+/// Commands about names: `rev-parse`, `show-ref` and `symbolic-ref`.
+namespace git
+
+/// The shortest name that still means `full`.
+fn Repo.shorten(r: Repo, full: [u8], strict: bool) -> std.bytes.Bytes needs { kit.Io } {
+    let befores = ["refs/", "refs/tags/", "refs/heads/", "refs/remotes/"]
+    let k: u64 = 4
+    // The most special place first.
+    if full.starts_with(b"refs/remotes/") && full.ends_with(b"/HEAD") && full.len() > 18 { return joined([full[13..full.len() - 5]]) }
+    while k > 0 {
+        k -= 1
+        let .Some(short) = after(full, befores[k]) else { continue }
+        if short.is_empty() { continue }
+        let clash = false
+        if r.resolve(short).is_some() && is_top_name(short) { clash = true }
+        for j in 0..4 {
+            if j == k || (!strict && j > k) { continue }
+            if r.resolve(joined([std.bytes.of_str(befores[j]), short])).is_some() { clash = true }
+        }
+        if strict && r.resolve(joined([b"refs/remotes/", short, b"/HEAD"])).is_some() { clash = true }
+        if !clash { return joined([short]) }
+    }
+    joined([full])
+}
+
+enum Style { Hex, Symbolic, Full, Short { strict: bool } }
+
+/// `named` tells that `--symbolic` was there, whatever came after it.
+struct Asked { style: Style, named: bool, digits: u64, not: bool, verify: bool, quiet: bool, minus: bool, found: Vec<std.bytes.Bytes> }
+
+fn needed() -> Trouble { fatal(b"Needed a single revision") }
+
+/// Prints one name. `t` is what it was called, if anything.
+fn Repo.show_name(mut r: Repo, id: Id, t: [u8], minus: bool, mut a: Asked, mut out: kit.Out) needs { kit.Io } fails { Trouble } {
+    let line = std.bytes.Bytes.new()
+    let plain = joined([hex(id)[..if a.digits == 0 { 40 } else { r.unique(id, a.digits) }]])
+    let mark = b"^"[..if minus != a.not && !a.verify { 1 } else { 0 }]
+    match a.style {
+        .Hex => {
+            line = joined([mark, plain, b"\n"])
+        }
+        .Symbolic => { if !t.is_empty() { line = joined([mark, t, b"\n"]) } else { line = joined([mark, plain, b"\n"]) } }
+        .Full => {
+            if t.is_empty() { line = joined([mark, plain, b"\n"]) } else if r.name_of(t)? is .Some(x) { if r.resolve(x.name) is .Some(to) { line = joined([mark, to.name, b"\n"]) } }
+        }
+        .Short { strict } => {
+            if t.is_empty() { line = joined([mark, plain, b"\n"]) } else if r.name_of(t)? is .Some(x) { if r.resolve(x.name) is .Some(to) { line = joined([mark, r.shorten(to.name, strict), b"\n"]) } }
+        }
+    }
+    if a.verify {
+        a.minus = minus
+        a.found.push(line)
+    } else { out.push(line) }
+}
+
+/// Handles `t` if it's a revision or a range of them.
+fn Repo.show_revision(mut r: Repo, t: [u8], mut a: Asked, mut out: kit.Out) -> bool needs { kit.Io } fails { Trouble } {
+    if find_text(t, b"..") is .Some(k) {
+        let three = k + 2 < t.len() && t[k + 2] == '.'
+        let left = if k == 0 { b"HEAD"[..] } else { t[..k] }
+        let rest = t[k + (if three { 3 } else { 2 })..]
+        let right = if rest.is_empty() { b"HEAD"[..] } else { rest }
+        if t != b".."[..] {
+            // These don't wait for `--verify` to look at all of them.
+            let held = a.verify
+            a.verify = false
+            defer { a.verify = held }
+            if r.parse(left)? is .Some(x) { if r.parse(right)? is .Some(y) {
+                r.show_name(y, right, false, mut a, mut out)?
+                r.show_name(x, left, !three, mut a, mut out)?
+                if three {
+                    let .Some(p) = r.peel(x, COMMIT, left) else { fail fatal(joined([b"Not a valid commit name ", left])) }
+                    let .Some(q) = r.peel(y, COMMIT, right) else { fail fatal(joined([b"Not a valid commit name ", right])) }
+                    for b in r.merge_bases(p, q)? { r.show_name(b, b"", true, mut a, mut out)? }
+                }
+                return true
+            } }
+        }
+    }
+    let size = t.len()
+    if t.ends_with(b"^@") || t.ends_with(b"^!") || t.ends_with(b"^-") || (size > 3 && is_digit(t[size - 1]) && t[size - 2] == '-' && t[size - 3] == '^') {
+        let one = t[size - 1]
+        let base = if is_digit(one) { t[..size - 3] } else { t[..size - 2] }
+        if r.parse(base)? is .Some(id) {
+            let .Some(commit) = r.peel(id, COMMIT, base) else { return false }
+            let o = r.need(commit)?
+            let list = parents(o.data)
+            let only: u64 = if one == '-' { 1 } else if is_digit(one) { (one - '0').to_u64() } else { 0 }
+            if one != '@' && one != '!' && (only == 0 || only > list.len()) { return false }
+            let held = a.verify
+            a.verify = false
+            defer { a.verify = held }
+            if one != '@' { r.show_name(id, base, false, mut a, mut out)? }
+            for k in 0..list.len() { if only == 0 || k + 1 == only { r.show_name(list[k], if a.style is .Short { strict } && !a.named { std.bytes.Bytes.new() } else { joined([base, b"^", std.bytes.of_str("${k + 1}")]) }, one != '@', mut a, mut out)? } }
+            return true
+        }
+    }
+    if r.parse(t)? is .Some(id) {
+        r.show_name(id, t, false, mut a, mut out)?
+        return true
+    }
+    if t.starts_with(b"^") && t.len() > 1 { if r.parse(t[1..])? is .Some(id) {
+        r.show_name(id, t[1..], true, mut a, mut out)?
+        return true
+    } }
+    false
+}
+
+/// Reads an object that has to be there.
+fn Repo.need(mut r: Repo, id: Id) -> Object needs { kit.Io } fails { Trouble } {
+    try { r.store.read(id)? } catch {
+        Loss.Missing => { fail fatal(joined([b"bad object ", hex(id)[..]])) }
+        Loss.Broken => { fail fatal(joined([b"object ", hex(id)[..], b" is corrupt"])) }
+    }
+}
+
+fn unknown_name(t: [u8]) -> Trouble { fatal(joined([b"ambiguous argument '", t, b"': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"])) }
+
+fn yes_no(yes: bool) -> [u8] { if yes { b"true\n" } else { b"false\n" } }
+
+fn Repo.rev_parse(mut r: Repo, w: Words, mut out: kit.Out) -> u8 needs { kit.Io } fails { Trouble } {
+    let a = Asked { style: .Hex, named: false, digits: 0, not: false, verify: false, quiet: false, minus: false, found: [] }
+    let dashes = false
+    for t in w.list { if is(t, "--") { dashes = true } }
+    let k: u64 = 0
+    let plain = false
+    let files = false
+    let named: u64 = 0
+    while k < w.count() {
+        let t = w.at(k)
+        k += 1
+        if plain {
+            out.push(joined([t, b"\n"]))
+            continue
+        }
+        if files {
+            out.push(joined([t, b"\n"]))
+            if !exists(if t.starts_with(b"/") { joined([t]) } else { joined([b"./", t]) }) { fail fatal(joined([b"", t, b": no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally."])) }
+            continue
+        }
+        if is(t, "--") {
+            plain = true
+            out.push(b"--\n")
+            continue
+        }
+        if t.starts_with(b"-") && t.len() > 1 {
+            if is(t, "--verify") { a.verify = true } else if is(t, "-q") || is(t, "--quiet") { a.quiet = true } else if is(t, "--short") {
+                a.verify = true
+                a.digits = r.usual_digits()
+            } else if after(t, "--short=") is .Some(n) {
+                a.verify = true
+                a.digits = std.num.min(std.num.max(number(n) ?? 0, 4), 40)
+            } else if is(t, "--not") { a.not = !a.not } else if is(t, "--symbolic") || is(t, "--symbolic-full-name") {
+                a.named = true
+                if a.style is .Short { strict } { continue }
+                a.style = if is(t, "--symbolic") { .Symbolic } else { .Full }
+            } else if is(t, "--abbrev-ref") || is(t, "--abbrev-ref=strict") { a.style = .Short { strict: true } } else if is(t, "--abbrev-ref=loose") { a.style = .Short { strict: false } } else if is(t, "--all") || is(t, "--branches") || is(t, "--tags") || is(t, "--remotes") {
+                let start = if is(t, "--all") { b"refs/"[..] } else if is(t, "--branches") { b"refs/heads/"[..] } else if is(t, "--tags") { b"refs/tags/"[..] } else { b"refs/remotes/"[..] }
+                let held = a.verify
+                a.verify = false
+                defer { a.verify = held }
+                for x in r.refs(start) { r.show_name(x.id, if is(t, "--all") { x.name.view_of() } else { x.name.view_range(start.len(), x.name.len()) }, false, mut a, mut out)? }
+            } else if is(t, "--git-dir") { out.push(joined([r.shown, b"\n"])) } else if is(t, "--absolute-git-dir") { out.push(joined([r.folder, b"\n"])) } else if is(t, "--git-common-dir") { out.push(joined([r.near(r.common), b"\n"])) } else if is(t, "--git-path") {
+                if k >= w.count() { fail fatal(b"--git-path requires an argument") }
+                let shared = r.ref_path(w.at(k))
+                let name = w.at(k)
+                k += 1
+                let base = if name.starts_with(b"objects") || name.starts_with(b"info/") || name.starts_with(b"hooks") || is(name, "config") || is(name, "packed-refs") || (name.starts_with(b"refs/") && shared.view_of().starts_with(r.common)) { r.common.view_of() } else { r.folder.view_of() }
+                out.push(joined([if r.near(base).view_of() == b"."[..] { joined([name]) } else { joined([r.near(base), b"/", name]) }, b"\n"]))
+            } else if is(t, "--show-toplevel") {
+                if r.top.is_empty() { fail fatal(b"this operation must be run in a work tree") }
+                out.push(joined([r.top, b"\n"]))
+            } else if is(t, "--show-prefix") {
+                out.push(joined([r.prefix, b"\n"]))
+            } else if is(t, "--show-cdup") {
+                if r.top.is_empty() { continue }
+                for c in r.prefix.view_of() { if c == '/' { out.push(b"../") } }
+                out.push(b"\n")
+            } else if is(t, "--is-inside-work-tree") { out.push(yes_no(!r.top.is_empty())) } else if is(t, "--is-inside-git-dir") { out.push(yes_no(r.within)) } else if is(t, "--is-bare-repository") { out.push(yes_no(r.bare && r.top.is_empty())) } else if is(t, "--show-object-format") { out.push(b"sha1\n") } else if is(t, "--show-ref-format") { out.push(b"files\n") } else {
+                for name in ["--parseopt", "--sq", "--sq-quote", "--since", "--after", "--until", "--before", "--glob", "--exclude", "--disambiguate", "--resolve-git-dir", "--path-format", "--revs-only", "--no-revs", "--flags", "--no-flags", "--default", "--prefix", "--local-env-vars", "--shared-index-path", "--show-superproject-working-tree", "--branches", "--tags", "--remotes", "--show-object-format", "--abbrev-ref", "--output-object-format", "--exclude-hidden", "--keep-dashdash", "--stop-at-non-option", "--stuck-long"] {
+                    if after(t, name) is .Some(rest) { if rest.is_empty() || rest[0] == '=' { fail refuse(joined([b"option '", t, b"' for 'rev-parse'"])) } }
+                }
+                if a.verify { fail needed() }
+                out.push(joined([t, b"\n"]))
+            }
+            continue
+        }
+        named += 1
+        let good = false
+        let why: Option<Trouble> = .None
+        try { good = r.show_revision(t, mut a, mut out)? } catch {
+            e => {
+                if e.at_once && !a.quiet { fail e }
+                if e.at_once {
+                    // Kept quiet are only names that stand alone, and paths behind them.
+                    let from: u64 = if t[0] == '^' { 1 } else { 0 }
+                    let colon = std.bytes.find_byte(t, from, t.len(), ':')
+                    let bare = t[from..colon]
+                    if kit_find(bare, b"..") || kit_find(bare, b"~") || kit_find(bare, b"^") || e.message.view_of().ends_with(joined([b"' is outside repository at '", r.top, b"'"])) { fail e }
+                    if e.message.view_of().starts_with(b"fatal: log for") { fail Trouble { message: std.bytes.Bytes.new(), status: 128 } }
+                    why = .Some(if colon < t.len() { fatal(joined([b"invalid object name '", bare, b"'."])) } else { unknown_name(t) })
+                } else { why = .Some(e) }
+            }
+        }
+        if good { continue }
+        if a.verify {
+            if a.quiet { return 1 }
+            fail needed()
+        }
+        if dashes { fail fatal(joined([b"bad revision '", t, b"'"])) }
+        out.push(joined([t, b"\n"]))
+        if !exists(if t.starts_with(b"/") { joined([t]) } else { joined([b"./", t]) }) || t.is_empty() {
+            if why is .Some(e) { fail e }
+            // The original tries again to find out what is wrong, and says some things twice.
+            let _ = r.parse(t)?
+            fail unknown_name(t)
+        }
+        files = true
+    }
+    if a.verify {
+        if a.found.len() != 1 {
+            if a.quiet { return 1 }
+            fail needed()
+        }
+        // Only now it's clear whether `--not` holds.
+        if a.minus != a.not && !a.found[0].is_empty() { out.push(b"^") }
+        out.push(a.found[0])
+    }
+    0
+}
+
+/// `path` as it's printed: seen from the current folder if the repository is right above it.
+fn Repo.near(r: Repo, path: [u8]) -> std.bytes.Bytes needs { kit.Io } {
+    if r.shown.view_of() == b".git"[..] || r.shown.view_of() == b"."[..] {
+        if path == r.folder.view_of() { return r.shown.clone() }
+        return joined([path])
+    }
+    if r.top.is_empty() || !path.starts_with(r.top) { return joined([path]) }
+    let out = std.bytes.Bytes.new()
+    for c in r.prefix.view_of() { if c == '/' { out.push_bytes(b"../") } }
+    out.push_bytes(path[r.top.len() + 1..])
+    out
+}
+
+fn Repo.show_ref(mut r: Repo, w: Words, mut out: kit.Out) -> u8 needs { kit.Io } fails { Trouble } {
+    let head = false
+    let deref = false
+    let only = false
+    let digits: u64 = 40
+    let branches = false
+    let tags = false
+    let quiet = false
+    let verify = false
+    let there = false
+    let plain = false
+    let patterns: Vec<std.bytes.Bytes> = []
+    for t in w.list {
+        let v = t.view_of()
+        if plain || !v.starts_with(b"-") || is(v, "-") { patterns.push(t.clone()) } else if is(v, "--") { plain = true } else if is(v, "--head") { head = true } else if is(v, "-d") || is(v, "--dereference") { deref = true } else if is(v, "-s") || is(v, "--hash") { only = true } else if after(v, "--hash=") is .Some(n) {
+            only = true
+            digits = std.num.min(std.num.max(number(n) ?? 40, 4), 40)
+        } else if is(v, "--abbrev") { digits = r.usual_digits() } else if after(v, "--abbrev=") is .Some(n) { digits = std.num.min(std.num.max(number(n) ?? 40, 4), 40) } else if is(v, "--heads") || is(v, "--branches") { branches = true } else if is(v, "--tags") { tags = true } else if is(v, "-q") || is(v, "--quiet") { quiet = true } else if is(v, "--verify") { verify = true } else if is(v, "--exists") { there = true } else { fail refuse(joined([b"option '", v, b"' for 'show-ref'"])) }
+    }
+    if there {
+        if verify { fail fatal(b"options '--verify' and '--exists' cannot be used together") }
+        if patterns.len() != 1 { fail fatal(b"--exists requires a reference") }
+        match r.peek(patterns[0]) {
+            .Nothing => {
+                say([b"error: reference does not exist\n"])
+                return 2
+            }
+            _ => { return 0 }
+        }
+    }
+    let list: Vec<Ref> = []
+    if verify {
+        if patterns.is_empty() { fail fatal(b"--verify requires a reference") }
+        for p in patterns {
+            let found = false
+            if p.view_of().starts_with(b"refs/") || is_top_name(p) { if r.resolve(p) is .Some(x) {
+                if !r.store.has(x.id) { fail bad_ref(p, x.id) }
+                if !quiet { r.show_one(p, x.id, deref, only, digits, mut out) }
+                found = true
+            } }
+            if !found {
+                if quiet { return 1 }
+                fail fatal(joined([b"'", p, b"' - not a valid ref"]))
+            }
+        }
+        return 0
+    }
+    if head { if r.resolve(b"HEAD") is .Some(x) { list.push(Ref { name: joined([b"HEAD"]), id: x.id }) } }
+    for x in r.refs(b"refs/") {
+        let n = x.name.view_of()
+        if (branches || tags) && !(branches && n.starts_with(b"refs/heads/")) && !(tags && n.starts_with(b"refs/tags/")) { continue }
+        if !patterns.is_empty() {
+            let fits = false
+            for p in patterns { if n.ends_with(p) && (n.len() == p.len() || n[n.len() - p.len() - 1] == '/') { fits = true } }
+            if !fits { continue }
+        }
+        list.push(Ref { name: x.name.clone(), id: x.id })
+    }
+    let any = false
+    for x in list {
+        if !r.store.has(x.id) { fail bad_ref(x.name, x.id) }
+        any = true
+        if !quiet { r.show_one(x.name, x.id, deref, only, digits, mut out) }
+    }
+    if any { 0 } else { 1 }
+}
+
+fn bad_ref(name: [u8], id: Id) -> Trouble { fatal(joined([b"git show-ref: bad ref ", name, b" (", hex(id)[..], b")"])) }
+
+fn Repo.show_one(mut r: Repo, name: [u8], id: Id, deref: bool, only: bool, digits: u64, mut out: kit.Out) needs { kit.Io } {
+    let n = if digits < 40 { r.unique(id, digits) } else { 40 }
+    out.push(hex(id)[..n])
+    if !only {
+        out.push(b" ")
+        out.push(name)
+    }
+    out.push(b"\n")
+    if !deref { return }
+    if r.peel(id, 0, b"") is .Some(to) { if to != id {
+        out.push(hex(to)[..if digits < 40 { r.unique(to, digits) } else { 40 }])
+        // The name is here even if only digits were asked for.
+        out.push(b" ")
+        out.push(name)
+        out.push(b"^{}\n")
+    } }
+}
+
+fn Repo.symbolic_ref(mut r: Repo, w: Words, mut out: kit.Out) -> u8 needs { kit.Io } fails { Trouble } {
+    let quiet = false
+    let short = false
+    let once = false
+    let names: Vec<std.bytes.Bytes> = []
+    for t in w.list {
+        let v = t.view_of()
+        if is(v, "-q") || is(v, "--quiet") { quiet = true } else if is(v, "--short") { short = true } else if is(v, "--recurse") { once = false } else if is(v, "--no-recurse") { once = true } else if v.starts_with(b"-") { fail refuse(joined([b"option '", v, b"' for 'symbolic-ref'"])) } else { names.push(t.clone()) }
+    }
+    if names.len() != 1 { fail refuse(b"way to change references") }
+    let at = names[0].clone()
+    let steps: u64 = 0
+    while steps < 5 && (!once || steps == 0) {
+        match r.peek(at) {
+            .Name { to } => { at = to }
+            _ => { break }
+        }
+        steps += 1
+    }
+    if steps == 0 {
+        if quiet { return 1 }
+        if !good_name(at) { fail fatal(joined([b"No such ref: ", at])) }
+        fail fatal(joined([b"ref ", at, b" is not a symbolic ref"]))
+    }
+    if short { at = r.shorten(at, false) }
+    out.push(joined([at, b"\n"]))
+    0
+}
+
+/// Whether `t` could be the name of a reference.
+fn good_name(t: [u8]) -> bool {
+    if t.is_empty() || t[0] == '/' || t[0] == '.' || t[t.len() - 1] == '/' || t[t.len() - 1] == '.' || t.ends_with(b".lock") || kit_find(t, b"..") || kit_find(t, b"@{") || kit_find(t, b"//") || kit_find(t, b"/.") { return false }
+    for c in t { if c <= ' ' || c == 127 || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' { return false } }
+    true
+}

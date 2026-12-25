@@ -1,0 +1,692 @@
+/// Objects: loose files and packs.
+namespace git
+
+/// The name of an object.
+@derive(Eq, Copy)
+struct Id { b: [u8; 20] }
+
+const NULL: Id = Id { b: [0; 20] }
+
+const COMMIT: u8 = 1
+const TREE: u8 = 2
+const BLOB: u8 = 3
+const TAG: u8 = 4
+const BY_OFFSET: u8 = 6
+const BY_NAME: u8 = 7
+
+fn kind_name(kind: u8) -> str { if kind == COMMIT { "commit" } else if kind == TREE { "tree" } else if kind == BLOB { "blob" } else { "tag" } }
+
+fn kind_of(name: [u8]) -> u8 { if name == b"commit"[..] { COMMIT } else if name == b"tree"[..] { TREE } else if name == b"blob"[..] { BLOB } else if name == b"tag"[..] { TAG } else { 0 } }
+
+struct Object { kind: u8, data: Vec<u8> }
+
+/// Why an object could not be read.
+@derive(Eq, Copy)
+enum Loss { Missing, Broken }
+
+/// A message, and the status to end with.
+struct Trouble { message: std.bytes.Bytes, status: i32, at_once: bool = false }
+
+fn fatal(message: [u8]) -> Trouble { Trouble { message: kit.phrase_plain("fatal: ", message), status: 128 } }
+
+/// Trouble that ends the program even where a wrong name would be fine.
+fn sudden(message: [u8]) -> Trouble { Trouble { message: kit.phrase_plain("fatal: ", message), status: 128, at_once: true } }
+
+fn joined(parts: [[u8]]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for p in parts { b.push_bytes(p) }
+    b
+}
+
+fn digit(x: u8) -> u8 { if x < 10 { '0' + x } else { 'a' + x - 10 } }
+
+fn hex(id: Id) -> [u8; 40] {
+    let h: [u8; 40] = [0; 40]
+    for k in 0..20u64 {
+        h[2 * k] = digit(id.b[k] >> 4)
+        h[2 * k + 1] = digit(id.b[k] & 15)
+    }
+    h
+}
+
+const DIGITS: [u8; 256] = [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 255, 255, 255, 255, 255, 255, 255, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+
+/// What a hexadecimal digit stands for, or 255 if it's something else.
+@inline
+fn unhex(c: u8) -> u8 { DIGITS[c.to_u64()] }
+
+/// The name that `t` starts with, if that is 40 hexadecimal digits.
+fn read_id(t: [u8]) -> Option<Id> {
+    if t.len() < 40 { return .None }
+    let id = NULL
+    for k in 0..20u64 {
+        let a = unhex(t[2 * k])
+        let b = unhex(t[2 * k + 1])
+        if a > 15 || b > 15 { return .None }
+        id.b[k] = a * 16 + b
+    }
+    .Some(id)
+}
+
+fn raw_id(t: [u8], at: u64) -> Id {
+    let id = NULL
+    for k in 0..20u64 { id.b[k] = t[at + k] }
+    id
+}
+
+/// The first place where `a` and `b` differ decides: below 0 if `a` comes first.
+fn order(a: [u8], b: [u8]) -> i32 {
+    let n = std.num.min(a.len(), b.len())
+    for k in 0..n { if a[k] != b[k] { return if a[k] < b[k] { -1 } else { 1 } } }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+
+/// Everything in the file `path`, or none if it can't be read.
+fn slurp(path: [u8]) -> Option<std.bytes.Bytes> needs { kit.Io } {
+    try {
+        let fd = kit.open(path, 0o2000000)?
+        let b = std.bytes.Bytes.zeroed(4096)
+        let have: u64 = 0
+        loop {
+            if have == b.len() { b.resize(have * 4, 0) }
+            let got = kit.read(fd, mut b.slice_mut(have, b.len()))?
+            if got == 0 { break }
+            have += got
+        }
+        let _ = kit.Sys.close(fd)
+        b.truncate(have)
+        .Some(b)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+/// Whether there is something at `path`, even if it's a link that leads nowhere.
+fn exists(path: [u8]) -> bool needs { kit.Io } {
+    let st = std.sys.CStat { words: [0; 18] }
+    (try kit.Sys.lstat(joined([path, b"\0"]), mut st)).is_ok()
+}
+
+fn is_folder(path: [u8]) -> bool needs { kit.Io } {
+    let st = std.sys.CStat { words: [0; 18] }
+    kit.stat(path, mut st) && (std.sys.stat_mode(st).to_u32() & 0xF000) == 0x4000
+}
+
+/// The names in the folder `path`, except `.` and `..`, in no order. Empty if it can't be read.
+fn names_in(path: [u8]) -> Vec<std.bytes.Bytes> needs { kit.Io } {
+    let kinds: Vec<u8> = []
+    kinds_in(path, mut kinds)
+}
+
+/// Like `names_in`, and also says what each name is: 4 for a folder, 8 for a file, 10 for a link, and 0 if
+/// the file system doesn't tell.
+fn kinds_in(path: [u8], mut kinds: Vec<u8>) -> Vec<std.bytes.Bytes> needs { kit.Io } {
+    let list: Vec<std.bytes.Bytes> = []
+    try {
+        let fd = kit.open(path, 0o2200000)?
+        let block: [u8; 16384] = [0; 16384]
+        loop {
+            let got = kit.Sys.getdents64(fd, mut block)?.to_u64()
+            if got == 0 { break }
+            let at: u64 = 0
+            while at < got {
+                let size = block[at + 16].to_u64() | (block[at + 17].to_u64() << 8)
+                let name = block[at + 19..std.bytes.find_byte(block, at + 19, at + size, 0)]
+                if name != b"."[..] && name != b".."[..] {
+                    list.push(joined([name]))
+                    kinds.push(block[at + 18])
+                }
+                at += size
+            }
+        }
+        let _ = kit.Sys.close(fd)
+    } catch {
+        std.os.Errno { .. } => {}
+    }
+    list
+}
+
+/// A file that is mapped into memory, or read as a whole if that can't be done. Reading copies what's needed.
+struct Map { held: std.MmapTableBacking, size: u64 }
+
+fn Map.on(path: [u8]) -> Option<Map> needs { kit.Io } {
+    try {
+        let name = std.text.from_utf8_slice(path)?
+        let m = std.os.mmap_ro(name)?
+        let size = m.len()
+        return .Some(Map { held: std.MmapTableBacking.from_map(move m), size })
+    } catch { _ => {} }
+    let .Some(d) = slurp(path) else { return .None }
+    let size = d.len()
+    .Some(Map { held: std.MmapTableBacking.Mem { bytes: d }, size })
+}
+
+/// The `width` bytes at `at` as a number, the lowest first.
+@inline
+fn Map.number(m: Map, at: u64, width: u64) -> u64 {
+    match m.held {
+        .Mapped { rv } => rv.read_le(at, width),
+        .Mem { bytes } => {
+            let x: u64 = 0
+            for k in 0..width { x |= bytes.byte(at + k).to_u64() << (8 * k) }
+            x
+        }
+    }
+}
+
+fn Map.take(m: Map, at: u64, mut to: [u8]) -> bool {
+    match m.held {
+        .Mapped { rv } => rv.read_into(at, mut to),
+        .Mem { bytes } => {
+            if at + to.len() > bytes.len() { return false }
+            let _ = std.slice.copy_bytes(mut to, bytes.view_range(at, at + to.len()))
+            true
+        }
+    }
+}
+
+fn Map.word(m: Map, at: u64) -> u64 { swapped(m.number(at, 4)) >> 32 }
+
+@inline
+fn swapped(x: u64) -> u64 {
+    let y = ((x & 0x00FF00FF00FF00FF) << 8) | ((x >> 8) & 0x00FF00FF00FF00FF)
+    y = ((y & 0x0000FFFF0000FFFF) << 16) | ((y >> 16) & 0x0000FFFF0000FFFF)
+    (y << 32) | (y >> 32)
+}
+
+fn word(d: [u8], at: u64) -> u64 { (d[at].to_u64() << 24) | (d[at + 1].to_u64() << 16) | (d[at + 2].to_u64() << 8) | d[at + 3].to_u64() }
+
+/// A pack and its index. The index is a table of how many names start with up to each byte, then the
+/// sorted names, their checksums and their places in the pack.
+/// `kinds` remembers what some entries turned out to be, as their place times eight plus the kind.
+struct Pack { path: std.bytes.Bytes, index: Map, count: u64, body: Vec<Map>, kinds: Vec<u64> }
+
+fn Pack.id(p: Pack, k: u64) -> Id {
+    let id = NULL
+    let _ = p.index.take(1032 + 20 * k, mut id.b)
+    id
+}
+
+/// The first eight bytes of a name as a number.
+@inline
+fn lead(id: Id) -> u64 {
+    let x: u64 = 0
+    for k in 0..8 { x = (x << 8) | id.b[k].to_u64() }
+    x
+}
+
+/// Where the first name that isn't below `id` is.
+fn Pack.place(p: Pack, id: Id) -> u64 {
+    let first = id.b[0].to_u64()
+    let low = if first == 0 { 0 } else { p.index.word(8 + 4 * (first - 1)) }
+    let high = p.index.word(8 + 4 * first)
+    let want = lead(id)
+    let under = first << 56
+    let over = under | 0xFFFFFFFFFFFFFF
+    let turn: u64 = 0
+    while low < high {
+        // Names are spread evenly, so where one is can be guessed closely. Every other step halves what's
+        // left, in case they aren't.
+        let mid = if turn & 1 == 0 && over > under { low + std.num.min(((want - under) >> 24) * (high - low) / (((over - under) >> 24) + 1), high - low - 1) } else { (low + high) / 2 }
+        turn += 1
+        let x = swapped(p.index.number(1032 + 20 * mid, 8))
+        if x < want || (x == want && order(p.id(mid).b, id.b) < 0) {
+            low = mid + 1
+            under = x
+        } else {
+            if x == want && p.id(mid) == id { return mid }
+            high = mid
+            over = x
+        }
+    }
+    low
+}
+
+fn Pack.offset(p: Pack, k: u64) -> u64 {
+    let short = p.index.word(1032 + 24 * p.count + 4 * k)
+    if short < 0x80000000 { return short }
+    swapped(p.index.number(1032 + 28 * p.count + 8 * (short - 0x80000000), 8))
+}
+
+/// An unpacked object that others may be made from.
+struct Kept { pack: u64, offset: u64, kind: u8, data: Vec<u8> }
+
+const KEPT: u64 = 256
+const KEPT_LATER: u64 = 4096
+const KEPT_BYTES: u64 = 0x2000000
+
+const KINDS: u64 = 4096
+
+struct Store {
+    /// The folders that hold objects.
+    folders: Vec<std.bytes.Bytes>
+    packs: Vec<Pack>
+    kept: Vec<Kept>
+    /// How often something was kept, and how many bytes there are.
+    keeps: u64
+    kept_bytes: u64
+    /// Tables that every decompression uses again.
+    scratch: kit.Inflater
+    input: std.bytes.Bytes
+    /// The objects with a file of their own whose names start with each byte, once they were looked for.
+    loose: Vec<Option<Vec<Id>>>
+    /// Objects that are only in memory.
+    extra: Vec<(Id, Vec<u8>)>
+    /// A tree that couldn't be read while something was looked up in it.
+    failed: Option<Id>
+    /// The list of a pack that is damaged or of an old kind.
+    unread: Option<std.bytes.Bytes>
+}
+
+/// Takes the objects in `folder` and in the folders it refers to.
+fn Store.add(mut s: Store, folder: [u8], depth: u64) needs { kit.Io } {
+    for f in s.folders { if f.view_of() == folder { return } }
+    s.folders.push(joined([folder]))
+    for name in names_in(joined([folder, b"/pack"])) {
+        if !name.view_of().ends_with(b".idx") { continue }
+        let stem = name.view_range(0, name.len() - 4)
+        let .Some(index) = Map.on(joined([folder, b"/pack/", name])) else { continue }
+        // Only the second version, which has been the usual one since 2008.
+        if index.size < 1072 || index.word(0) != 0xff744f63 || index.word(4) != 2 || index.size < 1072 + 28 * index.word(1028) {
+            s.unread = .Some(name.clone())
+            continue
+        }
+        let count = index.word(1028)
+        s.packs.push(Pack { path: joined([folder, b"/pack/", stem, b".pack"]), index, count, body: [], kinds: [] })
+    }
+    if depth < 5 {
+        if slurp(joined([folder, b"/info/alternates"])) is .Some(list) {
+            let at: u64 = 0
+            while at < list.len() {
+                let to = std.bytes.find_byte(list, at, list.len(), '\n')
+                let line = list.view_range(at, to)
+                at = to + 1
+                if line.is_empty() || line[0] == '#' { continue }
+                if line[0] == '/' { s.add(line, depth + 1) } else { s.add(joined([folder, b"/", line]), depth + 1) }
+            }
+        }
+    }
+}
+
+fn loose_path(folder: [u8], id: Id) -> std.bytes.Bytes {
+    let h = hex(id)
+    joined([folder, b"/", h[..2], b"/", h[2..]])
+}
+
+/// Undoes the compression of `d`, which has two bytes of header and a check sum at the end. Nothing if it
+/// is damaged, or if anything but `size` bytes come out.
+fn unpack(d: [u8], size: u64, mut scratch: kit.Inflater) -> Vec<u8> fails { kit.BadStream } {
+    if d.len() < 6 { fail kit.BadStream { short: true } }
+    // Some room behind the end lets copies be done in larger pieces.
+    let out = Vec.zeroed_u8(size + 32)
+    let n = scratch.run(d[2..], mut out[..], false)?
+    let sum = 2 + scratch.consumed
+    if n != size { fail kit.BadStream { short: false } }
+    if sum + 4 > d.len() { fail kit.BadStream { short: true } }
+    out.truncate(size)
+    if kit.adler32(out) != std.bytes.load_u32_be(d, sum) { fail kit.BadStream { short: false } }
+    out
+}
+
+/// Reads an object from its own file.
+fn read_loose(d: [u8], mut scratch: kit.Inflater) -> Object fails { Loss } {
+    // The start says how long it is.
+    let start: [u8; 64] = [0; 64]
+    if d.len() < 6 { fail Loss.Broken }
+    let some: u64 = 0
+    try { some = scratch.run(d[2..], mut start[..], true)? } catch { _ => { fail Loss.Broken } }
+    let space = std.bytes.find_byte(start, 0, some, ' ')
+    let end = std.bytes.find_byte(start, 0, some, 0)
+    let kind = if space < end { kind_of(start[..space]) } else { 0 }
+    if kind == 0 || end == some { fail Loss.Broken }
+    let .Some(size) = number(start[space + 1..end]) else { fail Loss.Broken }
+    // Nothing gets more than 1032 times smaller.
+    if size > d.len() * 1032 { fail Loss.Broken }
+    let data: Vec<u8> = []
+    try { data = unpack(d, end + 1 + size, mut scratch)? } catch { _ => { fail Loss.Broken } }
+    let _ = std.slice.copy_within(mut data[..], 0, end + 1, size)
+    data.truncate(size)
+    Object { kind, data }
+}
+
+fn number(t: [u8]) -> Option<u64> {
+    if t.is_empty() || t.len() > 18 { return .None }
+    let n: u64 = 0
+    for c in t {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Where an object is in the packs.
+fn Store.locate(s: Store, id: Id) -> Option<(u64, u64)> {
+    for k in 0..s.packs.len() {
+        let at = s.packs[k].place(id)
+        if at < s.packs[k].count && s.packs[k].id(at) == id { return .Some((k, s.packs[k].offset(at))) }
+    }
+    .None
+}
+
+/// The objects with a file of their own whose names start with the byte `first`.
+fn Store.singles(mut s: Store, first: u8) needs { kit.Io } {
+    if s.loose.is_empty() {
+        // Most repositories only have a few of these folders, so one look at the names saves many.
+        for _ in 0..256 { s.loose.push(.Some([])) }
+        for f in s.folders { for name in names_in(f) { if name.len() == 2 && unhex(name.byte(0)) < 16 && unhex(name.byte(1)) < 16 { s.loose[(unhex(name.byte(0)) * 16 + unhex(name.byte(1))).to_u64()] = .None } } }
+    }
+    if s.loose[first.to_u64()].is_some() { return }
+    let list: Vec<Id> = []
+    let start = [digit(first >> 4), digit(first & 15)]
+    for f in s.folders { for name in names_in(joined([f, b"/", start])) { if name.len() == 38 { if read_id(joined([start, name])) is .Some(id) { list.push(id) } } } }
+    std.slice.sort_by(mut list, |a, b| if lead(a) < lead(b) { .Less } else if lead(a) > lead(b) { .Greater } else { ranked(a.b, b.b) })
+    s.loose[first.to_u64()] = .Some(list)
+}
+
+fn Store.has(s: Store, id: Id) -> bool needs { kit.Io } {
+    if s.locate(id).is_some() { return true }
+    for f in s.folders { if exists(loose_path(f, id)) { return true } }
+    false
+}
+
+fn Store.read(mut s: Store, id: Id) -> Object needs { kit.Io } fails { Loss } {
+    for (name, data) in s.extra { if name == id { return Object { kind: BLOB, data: data.clone() } } }
+    if s.locate(id) is .Some((pack, offset)) { return s.read_packed(pack, offset)? }
+    for f in s.folders { if slurp(loose_path(f, id)) is .Some(d) { return read_loose(d, mut s.scratch)? } }
+    // The empty tree is known without being stored.
+    if hex(id)[..] == b"4b825dc642cb6eb9a060e54bf8d69288fbee4904"[..] { return Object { kind: TREE, data: [] } }
+    fail Loss.Missing
+}
+
+/// The head of an entry in a pack: what it is, how much comes out of it, what it is made from, and where its data starts.
+@derive(Copy)
+struct Entry { kind: u8, size: u64, base: u64, name: Id, data: u64 }
+
+fn Store.entry(mut s: Store, pack: u64, offset: u64) -> Entry needs { kit.Io } fails { Loss } {
+    if s.packs[pack].body.is_empty() {
+        let .Some(m) = Map.on(s.packs[pack].path) else { fail Loss.Broken }
+        s.packs[pack].body.push(m)
+    }
+    // No entry is this close to the end: there are 20 bytes of checksum, and at least 8 of data.
+    let d: [u8; 48] = [0; 48]
+    let have = std.num.min(48, s.packs[pack].body[0].size - std.num.min(offset, s.packs[pack].body[0].size))
+    if have < 28 || !s.packs[pack].body[0].take(offset, mut d[..have]) { fail Loss.Broken }
+    let k: u64 = 1
+    let e = Entry { kind: (d[0] >> 4) & 7, size: (d[0] & 15).to_u64(), base: 0, name: NULL, data: 0 }
+    let shift: u64 = 4
+    let more = d[0] >= 128
+    while more && k < 11 {
+        e.size |= (d[k] & 127).to_u64() << shift
+        shift += 7
+        more = d[k] >= 128
+        k += 1
+    }
+    if e.kind == BY_OFFSET {
+        let back = (d[k] & 127).to_u64()
+        while d[k] >= 128 && k < 22 {
+            k += 1
+            back = ((back + 1) << 7) | (d[k] & 127).to_u64()
+        }
+        k += 1
+        if back == 0 || back > offset { fail Loss.Broken }
+        e.base = offset - back
+    } else if e.kind == BY_NAME {
+        if k + 20 > d.len() { fail Loss.Broken }
+        e.name = raw_id(d, k)
+        k += 20
+    } else if e.kind == 0 || e.kind == 5 {
+        fail Loss.Broken
+    }
+    e.data = offset + k
+    e
+}
+
+/// Copies up to `want` bytes of compressed data to `s.input`, and returns how many there are.
+fn Store.fetch(mut s: Store, pack: u64, at: u64, want: u64) -> u64 fails { Loss } {
+    let size = s.packs[pack].body[0].size
+    if at >= size { fail Loss.Broken }
+    let n = std.num.min(want, size - at)
+    if s.input.len() < n { s.input.resize(std.num.max(n, 8192), 0) }
+    if !s.packs[pack].body[0].take(at, mut s.input.slice_mut(0, n)) { fail Loss.Broken }
+    n
+}
+
+/// The data of an entry.
+fn Store.inflate(mut s: Store, pack: u64, e: Entry) -> Vec<u8> needs { kit.Io } fails { Loss } {
+    // Most data gets smaller. If not, a second try takes in more.
+    let want = e.size / 2 + 128
+    loop {
+        let n = s.fetch(pack, e.data, want)?
+        if e.size > n * 1032 && n < want { fail Loss.Broken }
+        try {
+            return unpack(s.input.view_range(0, n), e.size, mut s.scratch)?
+        } catch {
+            // Cut off in the middle, data can look damaged in any way.
+            _ => {
+                if n < want || want > 2 * e.size + 4096 { fail Loss.Broken }
+                want = want * 4
+            }
+        }
+    }
+}
+
+fn Store.read_packed(mut s: Store, pack: u64, offset: u64) -> Object needs { kit.Io } fails { Loss } {
+    // The changes to make, the last one first.
+    let changes: Vec<Vec<u8>> = []
+    let places: Vec<u64> = []
+    let at = offset
+    let o = Object { kind: 0, data: [] }
+    loop {
+        if s.kept.len() > 0 {
+            let k = slot(pack, at) % s.kept.len()
+            if s.kept[k].kind != 0 && s.kept[k].pack == pack && s.kept[k].offset == at {
+                o.kind = s.kept[k].kind
+                o.data.push_bytes(s.kept[k].data)
+                break
+            }
+        }
+        let e = s.entry(pack, at)?
+        let d = s.inflate(pack, e)?
+        if e.kind < BY_OFFSET {
+            o = Object { kind: e.kind, data: d }
+            // A commit is seldom what something else is made from.
+            if e.kind != COMMIT || changes.len() > 0 { s.keep(pack, at, o) }
+            break
+        }
+        changes.push(d)
+        places.push(at)
+        if e.kind == BY_OFFSET {
+            at = e.base
+        } else if s.locate(e.name) is .Some((other, place)) {
+            if other != pack {
+                o = s.read_packed(other, place)?
+                break
+            }
+            at = place
+        } else {
+            o = s.read(e.name)?
+            break
+        }
+    }
+    while changes.len() > 0 {
+        let k = changes.len() - 1
+        o.data = apply(o.data, changes[k])?
+        s.keep(pack, places[k], o)
+        changes.truncate(k)
+    }
+    o
+}
+
+fn slot(pack: u64, offset: u64) -> u64 { offset ^ (offset >> 12) ^ (pack * 31) }
+
+fn Store.keep(mut s: Store, pack: u64, offset: u64, o: Object) {
+    if o.data.len() > 262144 { return }
+    s.keeps += 1
+    // Room for many only once it's clear that many come.
+    if s.keeps == 1 || s.keeps == 4 * KEPT || s.kept_bytes > KEPT_BYTES {
+        let room = if s.keeps < 4 * KEPT { KEPT } else { KEPT_LATER }
+        s.kept = []
+        s.kept.reserve(room)
+        for _ in 0..room { s.kept.push(Kept { pack: 0, offset: 0, kind: 0, data: [] }) }
+        s.kept_bytes = 0
+    }
+    let k = slot(pack, offset) % s.kept.len()
+    s.kept_bytes += o.data.len()
+    s.kept_bytes -= s.kept[k].data.len()
+    s.kept[k].pack = pack
+    s.kept[k].offset = offset
+    s.kept[k].kind = o.kind
+    s.kept[k].data = []
+    s.kept[k].data.push_bytes(o.data)
+}
+
+fn varint(d: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    let shift: u64 = 0
+    while at < d.len() && shift < 63 {
+        let c = d[at]
+        at += 1
+        n |= (c & 127).to_u64() << shift
+        shift += 7
+        if c < 128 { break }
+    }
+    n
+}
+
+/// Makes a new text from `base`: `change` says which parts to copy from it and what to put in between.
+fn apply(base: [u8], change: [u8]) -> Vec<u8> fails { Loss } {
+    let at: u64 = 0
+    if varint(change, mut at) != base.len() { fail Loss.Broken }
+    let size = varint(change, mut at)
+    let out: Vec<u8> = []
+    out.reserve(size)
+    while at < change.len() {
+        let c = change[at]
+        at += 1
+        if c >= 128 {
+            let from: u64 = 0
+            let count: u64 = 0
+            for k in 0..7u8 {
+                if (c >> k) & 1 != 0 {
+                    if at >= change.len() { fail Loss.Broken }
+                    if k < 4 { from |= change[at].to_u64() << (8 * k).to_u64() } else { count |= change[at].to_u64() << (8 * (k - 4)).to_u64() }
+                    at += 1
+                }
+            }
+            if count == 0 { count = 65536 }
+            if from + count > base.len() { fail Loss.Broken }
+            out.push_bytes(base[from..from + count])
+        } else {
+            if c == 0 || at + c.to_u64() > change.len() { fail Loss.Broken }
+            out.push_bytes(change[at..at + c.to_u64()])
+            at += c.to_u64()
+        }
+    }
+    if out.len() != size { fail Loss.Broken }
+    out
+}
+
+/// The kind and size of an object, without all of its data.
+fn Store.look(mut s: Store, id: Id) -> (u8, u64) needs { kit.Io } fails { Loss } {
+    let .Some((pack, offset)) = s.locate(id) else {
+        let o = s.read(id)?
+        return (o.kind, o.data.len())
+    }
+    let e = s.entry(pack, offset)?
+    if e.kind < BY_OFFSET { return (e.kind, e.size) }
+    // The size is at the start of the changes.
+    let d: [u8; 20] = [0; 20]
+    let n = s.fetch(pack, e.data, 256)?
+    let start = s.input.view_range(2, n)
+    try { let _ = s.scratch.run(start, mut d[..std.num.min(e.size, 20)], true)? } catch { _ => { fail Loss.Broken } }
+    let at: u64 = 0
+    let _ = varint(d, mut at)
+    let size = varint(d, mut at)
+    while s.packs[pack].kinds.len() < KINDS { s.packs[pack].kinds.push(0) }
+    let kind = e.kind
+    let first = offset
+    while kind >= BY_OFFSET {
+        let known = s.packs[pack].kinds[offset % KINDS]
+        if known >> 3 == offset {
+            kind = (known & 7).to_u8()
+            break
+        }
+        if kind == BY_NAME {
+            kind = s.look(e.name)?.0
+            break
+        }
+        offset = e.base
+        e = s.entry(pack, offset)?
+        kind = e.kind
+    }
+    // Everything on the way there is of the same kind.
+    let at = first
+    while at != offset {
+        s.packs[pack].kinds[at % KINDS] = (at << 3) | kind.to_u64()
+        at = s.entry(pack, at)?.base
+    }
+    (kind, size)
+}
+
+fn ranked(a: [u8], b: [u8]) -> Ordering {
+    let o = order(a, b)
+    if o < 0 { .Less } else if o > 0 { .Greater } else { .Equal }
+}
+
+/// Every object, once each and in order.
+fn Store.all(mut s: Store) -> Vec<Id> needs { kit.Io } {
+    let list: Vec<Id> = []
+    // Everything but the files is sorted already, so this is a merge, one first byte after the other.
+    let at: Vec<u64> = []
+    for _ in s.packs { at.push(0) }
+    for first in 0..256u64 {
+        s.singles(first.to_u8())
+        let k: u64 = 0
+        loop {
+            let best: Option<Id> = .None
+            if s.loose[first] is .Some(l) { if k < l.len() { best = .Some(l[k]) } }
+            for p in 0..s.packs.len() {
+                if at[p] == s.packs[p].count { continue }
+                let id = s.packs[p].id(at[p])
+                if id.b[0].to_u64() != first { continue }
+                if best is .Some(b) { if lead(b) < lead(id) || (lead(b) == lead(id) && order(b.b, id.b) <= 0) { continue } }
+                best = .Some(id)
+            }
+            let .Some(id) = best else { break }
+            list.push(id)
+            if s.loose[first] is .Some(l) { while k < l.len() && l[k] == id { k += 1 } }
+            for p in 0..s.packs.len() { if at[p] < s.packs[p].count { if s.packs[p].id(at[p]) == id { at[p] += 1 } } }
+        }
+    }
+    list
+}
+
+/// Every object whose name starts with `digits`, once each. Stops after `most`.
+fn Store.starting(mut s: Store, digits: [u8], most: u64) -> Vec<Id> needs { kit.Io } {
+    let list: Vec<Id> = []
+    let low = NULL
+    for k in 0..std.num.min(digits.len(), 40) { low.b[k / 2] |= if k % 2 == 0 { unhex(digits[k]) << 4 } else { unhex(digits[k]) } }
+    for p in s.packs {
+        let k = p.place(low)
+        while k < p.count && list.len() < most {
+            let id = p.id(k)
+            if !starts_as(id, low, digits.len()) { break }
+            add_once(mut list, id)
+            k += 1
+        }
+    }
+    s.singles(low.b[0])
+    if s.loose[low.b[0].to_u64()] is .Some(l) { for id in l { if list.len() < most && starts_as(id, low, digits.len()) { add_once(mut list, id) } } }
+    list
+}
+
+/// Whether the first `n` digits of two names are the same.
+fn starts_as(a: Id, b: Id, n: u64) -> bool {
+    for k in 0..n / 2 { if a.b[k] != b.b[k] { return false } }
+    n % 2 == 0 || a.b[n / 2] >> 4 == b.b[n / 2] >> 4
+}
+
+priv fn add_once(mut list: Vec<Id>, id: Id) {
+    for x in list { if x == id { return } }
+    list.push(id)
+}

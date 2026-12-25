@@ -1,0 +1,436 @@
+/// Undoes DEFLATE compression (RFC 1951). Made for many small streams as well as large ones: tables are
+/// small and are built with few writes.
+namespace kit
+
+pub struct BadStream { short: bool }
+
+const WIDE: u64 = 9
+const FAR: u64 = 7
+
+/// Codes that `WIDE` or `FAR` bits can't tell apart go to a second table behind the first.
+/// An entry holds the bits it takes (0 to 7), how many more bits follow (8 to 12), what it is (13 to 15) and a value (16 to 31).
+pub struct Inflater { wide_bits: u64, far_bits: u64, wide: [u32; 1024], far: [u32; 1024], fixed: bool, lengths: [u8; 320], consumed: u64 }
+
+const PLAIN: u32 = 0x8000
+const END: u32 = 0x4000
+const DEEPER: u32 = 0x2000
+
+const LENGTHS: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const LENGTH_BITS: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const BACK: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+pub fn Inflater.new() -> Inflater { Inflater { wide_bits: WIDE, far_bits: FAR, wide: [0; 1024], far: [0; 1024], fixed: false, lengths: [0; 320], consumed: 0 } }
+
+/// What a symbol means. `sort` is 0 for lengths and letters, 1 for distances, and 2 for the lengths of codes.
+@inline
+fn meaning(symbol: u64, sort: u8) -> u32 {
+    if sort == 0 {
+        if symbol < 256 { return PLAIN | (symbol.to_u32() << 16) }
+        if symbol == 256 { return END }
+        if symbol > 285 { return 0 }
+        return (LENGTHS[symbol - 257].to_u32() << 16) | (LENGTH_BITS[symbol - 257].to_u32() << 8)
+    }
+    if sort == 1 {
+        if symbol > 29 { return 0 }
+        let more: u32 = if symbol < 4 { 0 } else { (symbol / 2 - 1).to_u32() }
+        return (BACK[symbol].to_u32() << 16) | (more << 8)
+    }
+    PLAIN | (symbol.to_u32() << 16)
+}
+
+/// Builds the table for codes of the given lengths. False if they don't make sense together.
+fn build(lengths: [u8], mut bits: u64, sort: u8, mut table: [u32; 1024]) -> bool {
+    let counts: [u16; 16] = [0; 16]
+    for l in lengths { counts[(l & 15).to_u64()] += 1 }
+    let starts: [u16; 17] = [0; 17]
+    let left: i32 = 1
+    let total: u16 = 0
+    for l in 1..16u64 {
+        left = left * 2 - counts[l].to_i32()
+        if left < 0 { return false }
+        starts[l] = total
+        total += counts[l]
+    }
+    // Only a single code, or none at all, may leave room.
+    if left > 0 && (sort == 2 || total > 1 || (sort == 0)) && !(total == 1 && counts[1] == 1) && !(sort == 1 && total == 0) { return false }
+    // Small streams have short codes, and small tables are quicker to fill.
+    if left == 0 { while bits > 1 && counts[bits] == 0 && starts[bits] == total { bits -= 1 } }
+    let sorted: [u16; 320] = [0; 320]
+    let next = starts
+    for k in 0..lengths.len() {
+        let l = (lengths[k] & 15).to_u64()
+        if l != 0 {
+            sorted[next[l].to_u64()] = k.to_u16()
+            next[l] += 1
+        }
+    }
+    let size: u64 = 1u64 << bits
+    if left > 0 { for k in 0..size { table[k] = 0 } }
+    // Codes count up with their last bit first in the stream, so each step carries from the top.
+    let code: u64 = 0
+    let at: u64 = 0
+    let filled: u64 = 1
+    for l in 1..bits + 1 {
+        // What is there so far stands for one more bit now, whichever it is.
+        let _ = std.slice.copy_within(mut table[..], filled, 0, filled)
+        filled *= 2
+        for _ in 0..counts[l] {
+            table[code] = meaning(sorted[at].to_u64(), sort) + l.to_u32()
+            at += 1
+            let bit = filled / 2
+            while code & bit != 0 { bit = bit / 2 }
+            code = if bit == 0 { 0 } else { (code & (bit - 1)) | bit }
+        }
+    }
+    if at == total.to_u64() { return true }
+    // The longer codes. Those that start the same share a table.
+    let place = size
+    let start = size
+    let deep: u64 = 0
+    for l in bits + 1..16u64 {
+        for n in 0..counts[l] {
+            if start & (size - 1) != code & (size - 1) || deep == 0 {
+                start = code & (size - 1)
+                // As many bits as it takes until the codes that start like this are used up.
+                deep = l - bits
+                let open = (1i32 << deep.to_i32()) - (counts[l] - n).to_i32()
+                while open > 0 && bits + deep < 15 {
+                    deep += 1
+                    open = open * 2 - counts[bits + deep].to_i32()
+                }
+                if place + (1u64 << deep) > 1024 { return false }
+                table[start] = DEEPER | (place.to_u32() << 16) | (deep.to_u32() << 8) | bits.to_u32()
+                place += 1u64 << deep
+            }
+            let base = place - (1u64 << deep)
+            let entry = meaning(sorted[at].to_u64(), sort) + l.to_u32()
+            let k = code >> bits
+            while k < 1u64 << deep {
+                table[base + k] = entry
+                k += 1u64 << (l - bits)
+            }
+            at += 1
+            let bit = 1u64 << (l - 1)
+            while code & bit != 0 { bit = bit / 2 }
+            code = if bit == 0 { 0 } else { (code & (bit - 1)) | bit }
+        }
+        // One bit longer, the same code goes on as it is.
+    }
+    true
+}
+
+@inline
+fn low(x: u64, n: u64) -> u64 { x & ((1u64 << n) - 1) }
+
+/// Where reading stands: bits taken from the input but not used yet.
+@derive(Copy)
+struct Taken { bits: u64, have: u64, at: u64 }
+
+@inline
+fn Taken.fill(mut t: Taken, d: [u8]) {
+    if t.at + 8 <= d.len() {
+        t.bits |= std.bytes.load_u64_le(d, t.at) << t.have
+        t.at += (63 - t.have) >> 3
+        t.have |= 56
+        return
+    }
+    while t.have < 56 {
+        // Behind the end there are only zeros. Using them is noticed later.
+        if t.at < d.len() { t.bits |= d[t.at].to_u64() << t.have }
+        t.at += 1
+        t.have += 8
+    }
+}
+
+/// Undoes the compression of the stream that `d` starts with. Returns how much was put in `out`; `consumed`
+/// is how much was read. With `part`, a full `out` ends it early.
+pub fn Inflater.run(mut z: Inflater, d: [u8], mut out: [u8], part: bool) -> u64 fails { BadStream } {
+    let t = Taken { bits: 0, have: 0, at: 0 }
+    let used: u64 = 0
+    loop {
+        t.fill(d)
+        let last = t.bits & 1 != 0
+        let sort = (t.bits >> 1) & 3
+        t.bits >>= 3
+        t.have -= 3
+        if sort == 0 {
+            // Bytes as they are, from the next whole byte on.
+            t.bits >>= t.have & 7
+            t.have -= t.have & 7
+            if t.have < 32 { t.fill(d) }
+            let n = t.bits & 0xFFFF
+            if n != ((t.bits >> 16) & 0xFFFF) ^ 0xFFFF { fail BadStream { short: t.at > d.len() } }
+            let from = t.at - t.have / 8 + 4
+            let most = std.num.min(n, out.len() - used)
+            if most < n && !part { fail BadStream { short: false } }
+            // With `part`, the rest of the block may be missing.
+            if from + most > d.len() { fail BadStream { short: true } }
+            let _ = std.slice.copy_bytes(mut out[used..used + most], d[from..from + most])
+            used += most
+            if most < n { return used }
+            t = Taken { bits: 0, have: 0, at: from + n }
+        } else {
+            if sort == 3 { fail BadStream { short: false } }
+            if sort == 1 {
+                if !z.fixed {
+                    for k in 0..288 { z.lengths[k] = if k < 144 { 8 } else if k < 256 { 9 } else if k < 280 { 7 } else { 8 } }
+                    for k in 0..32 { z.lengths[288 + k] = 5 }
+                    z.wide_bits = WIDE
+                    z.far_bits = FAR
+                    let _ = build(z.lengths[..288], mut z.wide_bits, 0, mut z.wide)
+                    let _ = build(z.lengths[288..320], mut z.far_bits, 1, mut z.far)
+                    z.fixed = true
+                }
+            } else {
+                z.fixed = false
+                z.tables(d, mut t)?
+            }
+            let done = z.block(d, mut t, mut out, mut used, part)?
+            if !done { return used }
+        }
+        if t.at - t.have / 8 > d.len() { fail BadStream { short: true } }
+        if last { break }
+    }
+    z.consumed = t.at - t.have / 8
+    used
+}
+
+/// Reads the lengths of the codes that a block uses, and builds its tables.
+fn Inflater.tables(mut z: Inflater, d: [u8], mut t: Taken) fails { BadStream } {
+    t.fill(d)
+    let many = low(t.bits, 5) + 257
+    let far = low(t.bits >> 5, 5) + 1
+    let few = low(t.bits >> 10, 4) + 4
+    t.bits >>= 14
+    t.have -= 14
+    if many > 286 || far > 30 { fail BadStream { short: t.at - t.have / 8 > d.len() } }
+    let own: [u8; 19] = [0; 19]
+    for k in 0..few {
+        if t.have < 3 { t.fill(d) }
+        own[ORDER[k].to_u64()] = low(t.bits, 3).to_u8()
+        t.bits >>= 3
+        t.have -= 3
+    }
+    let seven: u64 = 7
+    if !build(own, mut seven, 2, mut z.far) { fail BadStream { short: t.at - t.have / 8 > d.len() } }
+    let k: u64 = 0
+    let before: u8 = 0
+    while k < many + far {
+        t.fill(d)
+        // Four of these take 56 bits at most.
+        for _ in 0..4 {
+            let e = z.far[low(t.bits, seven)]
+            let n = (e & 0xFF).to_u64()
+            if n == 0 { fail BadStream { short: t.at - t.have / 8 > d.len() } }
+            t.bits >>= n
+            t.have -= n
+            let x = e >> 16
+            if x < 16 {
+                before = x.to_u8()
+                z.lengths[k] = before
+                k += 1
+            } else {
+                let again: u64 = 0
+                let what: u8 = 0
+                if x == 16 {
+                    if k == 0 { fail BadStream { short: false } }
+                    what = before
+                    again = 3 + low(t.bits, 2)
+                    t.bits >>= 2
+                    t.have -= 2
+                } else if x == 17 {
+                    again = 3 + low(t.bits, 3)
+                    t.bits >>= 3
+                    t.have -= 3
+                } else {
+                    again = 11 + low(t.bits, 7)
+                    t.bits >>= 7
+                    t.have -= 7
+                }
+                if k + again > many + far { fail BadStream { short: t.at - t.have / 8 > d.len() } }
+                for j in k..k + again { z.lengths[j] = what }
+                before = what
+                k += again
+            }
+            if k >= many + far { break }
+        }
+        if t.at > d.len() + 16 { fail BadStream { short: true } }
+    }
+    if z.lengths[256] == 0 { fail BadStream { short: false } }
+    z.wide_bits = WIDE
+    z.far_bits = FAR
+    if !build(z.lengths[..many], mut z.wide_bits, 0, mut z.wide) || !build(z.lengths[many..many + far], mut z.far_bits, 1, mut z.far) { fail BadStream { short: false } }
+}
+
+/// Decodes up to the end of a block. False if `out` is full first.
+fn Inflater.block(mut z: Inflater, d: [u8], mut t: Taken, mut out: [u8], mut used: u64, part: bool) -> bool fails { BadStream } {
+    let s = t
+    let to = used
+    let wide = z.wide_bits
+    let far = z.far_bits
+    loop {
+        s.fill(d)
+        let e = z.wide[low(s.bits, wide)]
+        // Up to three letters fit in what one filling brings, with a length and a distance after them.
+        if e & PLAIN != 0 && to + 3 <= out.len() {
+            s.bits >>= (e & 0xFF).to_u64()
+            s.have -= (e & 0xFF).to_u64()
+            out[to] = (e >> 16).to_u8()
+            to += 1
+            e = z.wide[low(s.bits, wide)]
+            if e & PLAIN != 0 {
+                s.bits >>= (e & 0xFF).to_u64()
+                s.have -= (e & 0xFF).to_u64()
+                out[to] = (e >> 16).to_u8()
+                to += 1
+                e = z.wide[low(s.bits, wide)]
+                if e & PLAIN != 0 {
+                    s.bits >>= (e & 0xFF).to_u64()
+                    s.have -= (e & 0xFF).to_u64()
+                    out[to] = (e >> 16).to_u8()
+                    to += 1
+                    if s.at > d.len() + 8 { fail BadStream { short: true } }
+                    continue
+                }
+            }
+            s.fill(d)
+        }
+        if e & DEEPER != 0 { e = z.wide[(e >> 16).to_u64() + low(s.bits >> wide, ((e >> 8) & 31).to_u64())] }
+        let n = (e & 0xFF).to_u64()
+        if n == 0 { fail BadStream { short: s.at - s.have / 8 > d.len() } }
+        s.bits >>= n
+        s.have -= n
+        if s.at > d.len() + 8 { fail BadStream { short: true } }
+        if e & PLAIN != 0 {
+            if to >= out.len() {
+                if !part { fail BadStream { short: false } }
+                used = to
+                return false
+            }
+            out[to] = (e >> 16).to_u8()
+            to += 1
+            continue
+        }
+        if e & END != 0 {
+            t = s
+            used = to
+            return true
+        }
+        let more = ((e >> 8) & 31).to_u64()
+        let size = (e >> 16).to_u64() + low(s.bits, more)
+        s.bits >>= more
+        s.have -= more
+        // A length takes 20 bits and a distance 28.
+        if s.have < 28 { s.fill(d) }
+        let f = z.far[low(s.bits, far)]
+        if f & DEEPER != 0 { f = z.far[(f >> 16).to_u64() + low(s.bits >> far, ((f >> 8) & 31).to_u64())] }
+        let m = (f & 0xFF).to_u64()
+        if m == 0 { fail BadStream { short: s.at - s.have / 8 > d.len() } }
+        s.bits >>= m
+        s.have -= m
+        let extra = ((f >> 8) & 31).to_u64()
+        let back = (f >> 16).to_u64() + low(s.bits, extra)
+        s.bits >>= extra
+        s.have -= extra
+        if back > to { fail BadStream { short: false } }
+        if to + size > out.len() {
+            if !part { fail BadStream { short: false } }
+            size = out.len() - to
+        }
+        let from = to - back
+        if back >= 16 && to + size + 16 <= out.len() {
+            // In steps that may write a little too much. What follows writes over it.
+            let k: u64 = 0
+            while k < size {
+                std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(out, from + k), mut out, to + k)
+                k += 16
+            }
+        } else if back == 1 {
+            let c = out[from]
+            for k in 0..size { out[to + k] = c }
+        } else { for k in 0..size { out[to + k] = out[from + k] } }
+        to += size
+        if to == out.len() && part {
+            used = to
+            return false
+        }
+    }
+}
+
+/// The check sum at the end of a zlib stream (RFC 1950).
+pub fn adler32(d: [u8]) -> u32 {
+    let weights: [i8; 32] = [32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+    let ones = std.simd.i8x32.splat(1)
+    let falling = std.simd.i8x32.from_array(weights)
+    let a: u64 = 1
+    let b: u64 = 0
+    let at: u64 = 0
+    while at + 32 <= d.len() {
+        // So many blocks at once that no lane overflows.
+        let many = std.num.min((d.len() - at) / 32, 170)
+        let sums = std.simd.i32x8.splat(0)
+        let before = std.simd.i32x8.splat(0)
+        let weighed = std.simd.i32x8.splat(0)
+        for _ in 0..many {
+            let v = std.simd.u8x32.load_slice(d, at)
+            before = std.simd.i32x8.wrapping_add(before, sums)
+            sums = std.simd.u8x32.usdot(sums, v, ones)
+            weighed = std.simd.u8x32.usdot(weighed, v, falling)
+            at += 32
+        }
+        b = (b + a * 32 * many + 32 * std.simd.i32x8.reduce_add(before).to_u64() + std.simd.i32x8.reduce_add(weighed).to_u64()) % 65521
+        a = (a + std.simd.i32x8.reduce_add(sums).to_u64()) % 65521
+    }
+    while at < d.len() {
+        a += d[at].to_u64()
+        b += a
+        at += 1
+    }
+    (((b % 65521) << 16) | (a % 65521)).to_u32()
+}
+
+test "check sums" {
+    let d: Vec<u8> = []
+    for k in 0..20000u64 {
+        if k < 200 || k % 997 == 0 { assert adler32(d) == std.compress.deflate.adler32(d) }
+        d.push(if k > 9000 { 255 } else { ((k.wrapping_mul(2654435761) >> 13) & 255).to_u8() })
+    }
+}
+
+test "stored, fixed and dynamic blocks" {
+    let rng = 12345u64
+    for size in [0u64, 1, 5, 100, 1000, 70000] { for spread in [2u64, 20, 256] { for level in [0u8, 1, 6, 9] {
+        let text: Vec<u8> = []
+        while text.len() < size {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            if text.len() > 50 && (rng >> 60) < 4 {
+                let back = 1 + (rng >> 33) % 50
+                for _ in 0..(rng >> 40) % 300 { text.push(text[text.len() - back]) }
+            } else { text.push(((rng >> 33) % spread).to_u8()) }
+        }
+        let packed = std.compress.deflate.deflate_level(text, level)
+        packed.push(77)
+        let z = Inflater.new()
+        let out = std.bytes.Bytes.zeroed(text.len() + 40)
+        let n = z.run(packed, mut out.slice_mut(0, text.len() + 40), false)?
+        assert n == text.len()
+        assert out.view_range(0, n) == text[..]
+        assert z.consumed == packed.len() - 1
+        // Only the start.
+        let few = std.num.min(20, n)
+        assert z.run(packed, mut out.slice_mut(0, few), true)? == few
+        assert out.view_range(0, few) == text[..few]
+        // The start of the stream is enough for the start of the text.
+        if level == 0 && packed.len() > 60 {
+            assert z.run(packed[..40], mut out.slice_mut(0, few), true)? == few
+            assert out.view_range(0, few) == text[..few]
+        }
+        // A stream that was cut off is an error, never a wrong result.
+        if packed.len() > 4 {
+            let bad = false
+            try { let _ = z.run(packed[..packed.len() - 4], mut out.slice_mut(0, text.len() + 40), false)? } catch { _ => { bad = true } }
+            assert bad
+        }
+    } } }
+}

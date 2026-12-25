@@ -1,0 +1,526 @@
+/// How commits hang together: `rev-list`, `log` and `merge-base` all walk here.
+namespace git
+
+const HIDDEN: u32 = 1
+const SEEN: u32 = 2
+const LOADED: u32 = 4
+const SAME: u32 = 8
+const LEFT: u32 = 16
+const MARK_A: u32 = 32
+const MARK_B: u32 = 64
+const STALE: u32 = 128
+const RESULT: u32 = 256
+const PASSED: u32 = 512
+const BOTTOM: u32 = 1024
+
+const SPARE: u64 = 5
+
+@derive(Copy)
+struct Node { id: Id, time: u64, tree: Id, first: u32, count: u32, flags: u32, waits: u32, text: u32 }
+
+/// The commits met so far. Others are named by their place in `nodes`.
+/// With `keep`, the text of each commit stays in `texts` until it's printed.
+struct Graph { nodes: Vec<Node>, slots: Vec<u32>, links: Vec<u32>, keep: bool, texts: Vec<Vec<u8>> }
+
+fn Graph.new() -> Graph {
+    let slots: Vec<u32> = []
+    for _ in 0..1024 { slots.push(0) }
+    Graph { nodes: [], slots, links: [], keep: false, texts: [] }
+}
+
+@inline
+fn id_hash(id: Id) -> u64 { id.b[0].to_u64() | (id.b[1].to_u64() << 8) | (id.b[2].to_u64() << 16) | (id.b[3].to_u64() << 24) }
+
+fn Graph.place(mut g: Graph, id: Id) -> u64 {
+    let mask = g.slots.len() - 1
+    let k = id_hash(id) & mask
+    while g.slots[k] != 0 {
+        let n = (g.slots[k] - 1).to_u64()
+        if g.nodes[n].id == id { return n }
+        k = (k + 1) & mask
+    }
+    g.nodes.push(Node { id, time: 0, tree: NULL, first: 0, count: 0, flags: 0, waits: 0, text: 0 })
+    g.slots[k] = g.nodes.len().to_u32()
+    if g.nodes.len() * 2 > g.slots.len() {
+        let size = g.slots.len() * 4
+        let slots: Vec<u32> = []
+        for _ in 0..size { slots.push(0) }
+        for n in 0..g.nodes.len() {
+            let j = id_hash(g.nodes[n].id) & (size - 1)
+            while slots[j] != 0 { j = (j + 1) & (size - 1) }
+            slots[j] = n.to_u32() + 1
+        }
+        g.slots = slots
+    }
+    g.nodes.len() - 1
+}
+
+/// The time in a line such as `author A <a@b> 1700000000 +0100`.
+fn line_time(line: [u8]) -> u64 {
+    let at = (std.bytes.rfind_byte(line, '>') ?? 0) + 1
+    while at < line.len() && line[at] == ' ' { at += 1 }
+    let x: u64 = 0
+    while at < line.len() && is_digit(line[at]) {
+        x = x * 10 + (line[at] - '0').to_u64()
+        at += 1
+    }
+    x
+}
+
+/// Fills in what the commit itself says.
+fn Repo.load(mut r: Repo, mut g: Graph, n: u64) needs { kit.Io } fails { Trouble } {
+    if g.nodes[n].flags & LOADED != 0 { return }
+    let id = g.nodes[n].id
+    let o = try { r.store.read(id)? } catch { _ => { fail fatal(joined([b"Could not read ", hex(id)[..]])) } }
+    if o.kind != COMMIT { fail fatal(joined([b"object ", hex(id)[..], b" is not a commit"])) }
+    g.take(n, o.data)
+    if g.keep {
+        g.texts.push(o.data)
+        g.nodes[n].text = g.texts.len().to_u32()
+    }
+}
+
+fn Graph.take(mut g: Graph, n: u64, d: [u8]) {
+    let first = g.links.len()
+    if d.len() > 45 { if read_id(d[5..]) is .Some(t) { g.nodes[n].tree = t } }
+    let at = std.bytes.find_byte(d, 0, d.len(), '\n') + 1
+    while at + 48 <= d.len() && d[at] == 'p' {
+        if read_id(d[at + 7..]) is .Some(id) {
+            let p = g.place(id)
+            g.links.push(p.to_u32())
+        }
+        at += 48
+    }
+    if header(d[std.num.min(at, d.len())..], b"committer") is .Some(line) { g.nodes[n].time = line_time(line) }
+    g.nodes[n].first = first.to_u32()
+    g.nodes[n].count = (g.links.len() - first).to_u32()
+    g.nodes[n].flags |= LOADED
+}
+
+@inline
+fn Graph.parent(g: Graph, n: u64, k: u64) -> u64 { g.links[g.nodes[n].first.to_u64() + k].to_u64() }
+
+fn Graph.parents(g: Graph, n: u64) -> u64 { g.nodes[n].count.to_u64() }
+
+/// Commits that wait for their turn: the latest first, and among equals the one that came first.
+struct Queue { heap: Vec<(u64, u64, u32)>, turn: u64 }
+
+@inline
+fn sooner(a: (u64, u64, u32), b: (u64, u64, u32)) -> bool { a.0 > b.0 || (a.0 == b.0 && a.1 < b.1) }
+
+fn Queue.push(mut q: Queue, time: u64, n: u64) {
+    q.heap.push((time, q.turn, n.to_u32()))
+    q.turn += 1
+    let k = q.heap.len() - 1
+    while k > 0 && sooner(q.heap[k], q.heap[(k - 1) / 2]) {
+        q.heap.swap(k, (k - 1) / 2)
+        k = (k - 1) / 2
+    }
+}
+
+fn Queue.pop(mut q: Queue) -> Option<u64> {
+    if q.heap.is_empty() { return .None }
+    let top = q.heap[0].2.to_u64()
+    let last = q.heap.len() - 1
+    q.heap.swap(0, last)
+    q.heap.truncate(last)
+    let k: u64 = 0
+    loop {
+        let c = 2 * k + 1
+        if c >= last { break }
+        if c + 1 < last && sooner(q.heap[c + 1], q.heap[c]) { c += 1 }
+        if !sooner(q.heap[c], q.heap[k]) { break }
+        q.heap.swap(c, k)
+        k = c
+    }
+    .Some(top)
+}
+
+/// The best common ancestors of `a` and any of `others`, latest first.
+fn Repo.common(mut r: Repo, mut g: Graph, a: u64, others: [u64]) -> Vec<u64> needs { kit.Io } fails { Trouble } {
+    let list: Vec<u64> = []
+    for b in others { if a == b {
+        list.push(a)
+        return list
+    } }
+    let q = Queue { heap: [], turn: 0 }
+    let touched: Vec<u64> = []
+    // How many entries in the queue can still lead to something new. `waits` counts those of each commit.
+    let live: u64 = 0
+    for k in 0..others.len() + 1 {
+        let n = if k == 0 { a } else { others[k - 1] }
+        r.load(mut g, n)?
+        g.nodes[n].flags |= if k == 0 { MARK_A } else { MARK_B }
+        g.nodes[n].waits += 1
+        q.push(g.nodes[n].time, n)
+        touched.push(n)
+        live += 1
+    }
+    while live > 0 {
+        let .Some(n) = q.pop() else { break }
+        g.nodes[n].waits -= 1
+        let flags = g.nodes[n].flags & (MARK_A | MARK_B | STALE)
+        if flags & STALE == 0 { live -= 1 }
+        if flags == (MARK_A | MARK_B) {
+            if g.nodes[n].flags & RESULT == 0 {
+                g.nodes[n].flags |= RESULT
+                list.push(n)
+            }
+            flags |= STALE
+        }
+        for k in 0..g.parents(n) {
+            let p = g.parent(n, k)
+            if g.nodes[p].flags & flags == flags { continue }
+            r.load(mut g, p)?
+            if flags & STALE != 0 && g.nodes[p].flags & STALE == 0 { live -= g.nodes[p].waits.to_u64() }
+            g.nodes[p].flags |= flags
+            touched.push(p)
+            q.push(g.nodes[p].time, p)
+            g.nodes[p].waits += 1
+            if g.nodes[p].flags & STALE == 0 { live += 1 }
+        }
+    }
+    let good: Vec<u64> = []
+    for n in list { if g.nodes[n].flags & STALE == 0 { good.push(n) } }
+    for n in touched {
+        g.nodes[n].flags &= ~(MARK_A | MARK_B | STALE | RESULT)
+        g.nodes[n].waits = 0
+    }
+    if good.len() > 1 {
+        // Leaves out those that another one contains.
+        let best: Vec<u64> = []
+        for x in good {
+            let inside = false
+            for y in good { if x != y && r.contains(mut g, y, x)? { inside = true } }
+            if !inside { best.push(x) }
+        }
+        std.slice.sort_by(mut best, |x, y| if g.nodes[x].time > g.nodes[y].time { .Less } else if g.nodes[x].time < g.nodes[y].time { .Greater } else { .Equal })
+        return best
+    }
+    good
+}
+
+/// Whether `old` is `new` or one of its ancestors.
+fn Repo.contains(mut r: Repo, mut g: Graph, new: u64, old: u64) -> bool needs { kit.Io } fails { Trouble } {
+    r.load(mut g, old)?
+    let stack: Vec<u64> = [new]
+    let touched: Vec<u64> = []
+    let found = false
+    while !stack.is_empty() && !found {
+        let n = stack.pop() ?? 0
+        if n == old { found = true }
+        if g.nodes[n].flags & PASSED != 0 { continue }
+        g.nodes[n].flags |= PASSED
+        touched.push(n)
+        r.load(mut g, n)?
+        for k in 0..g.parents(n) { stack.push(g.parent(n, k)) }
+    }
+    for n in touched { g.nodes[n].flags &= ~PASSED }
+    found
+}
+
+/// The best common ancestors of two commits.
+fn Repo.merge_bases(mut r: Repo, a: Id, b: Id) -> Vec<Id> needs { kit.Io } fails { Trouble } {
+    let g = Graph.new()
+    let x = g.place(a)
+    let y = g.place(b)
+    let list: Vec<Id> = []
+    for n in r.common(mut g, x, [y])? { list.push(g.nodes[n].id) }
+    list
+}
+
+/// Takes over the commits that were read to find `list`, the bases of `a` and `b`.
+fn Repo.bases_within(mut r: Repo, mut g: Graph, a: Id, b: Id) -> Vec<Id> needs { kit.Io } fails { Trouble } {
+    let own = Graph.new()
+    let x = own.place(a)
+    let y = own.place(b)
+    let list: Vec<Id> = []
+    for n in r.common(mut own, x, [y])? { list.push(own.nodes[n].id) }
+    for k in 0..own.nodes.len() {
+        let from = own.nodes[k]
+        let n = g.place(from.id)
+        if from.flags & LOADED == 0 || g.nodes[n].flags & LOADED != 0 { continue }
+        let first = g.links.len()
+        for j in 0..own.parents(k) {
+            let p = g.place(own.nodes[own.parent(k, j)].id)
+            g.links.push(p.to_u32())
+        }
+        g.nodes[n].tree = from.tree
+        g.nodes[n].time = from.time
+        g.nodes[n].first = first.to_u32()
+        g.nodes[n].count = from.count
+        g.nodes[n].flags |= LOADED
+    }
+    list
+}
+
+/// What was read to understand a name is known from then on, and passes on that it's hidden. This only
+/// matters when clocks were wrong, but then it does.
+fn Repo.know_walked(mut r: Repo, mut g: Graph) needs { kit.Io } fails { Trouble } {
+    let keep = g.keep
+    g.keep = false
+    for k in 0..r.walked.len() {
+        let n = g.place(r.walked[k])
+        r.load(mut g, n)?
+    }
+    g.keep = keep
+    r.walked = []
+}
+
+fn Repo.commit_named(mut r: Repo, t: [u8]) -> Id needs { kit.Io } fails { Trouble } {
+    let .Some(id) = r.parse(t)? else { fail fatal(joined([b"Not a valid object name ", t])) }
+    let .Some(c) = r.peel(id, COMMIT, b"") else {
+        if r.peel(id, 0, b"") is .Some(x) {
+            let kind: u8 = try { r.store.look(x)?.0 } catch { _ => 0 }
+            if kind != 0 { say([b"error: object ", hex(x)[..], b" is a ", std.bytes.of_str(kind_name(kind)), b", not a commit\n"]) }
+        }
+        fail fatal(joined([b"Not a valid commit name ", t]))
+    }
+    c
+}
+
+fn Repo.merge_base(mut r: Repo, w: Words, mut out: kit.Out) -> u8 needs { kit.Io } fails { Trouble } {
+    let all = false
+    let ancestor = false
+    let independent = false
+    let names: Vec<std.bytes.Bytes> = []
+    for t in w.list {
+        let v = t.view_of()
+        if is(v, "-a") || is(v, "--all") { all = true } else if is(v, "--is-ancestor") { ancestor = true } else if is(v, "--independent") { independent = true } else if v.starts_with(b"-") { fail refuse(joined([b"option '", v, b"' for 'merge-base'"])) } else { names.push(t.clone()) }
+    }
+    if names.len() < 2 && !independent { fail refuse(b"use of 'merge-base' with fewer than two commits") }
+    if ancestor && names.len() != 2 { fail fatal(b"--is-ancestor takes exactly two commits") }
+    let g = Graph.new()
+    let list: Vec<u64> = []
+    if independent { names.reverse() }
+    for n in names { list.push(g.place(r.commit_named(n)?)) }
+    if independent { list.reverse() }
+    if ancestor {
+        return if r.contains(mut g, list[1], list[0])? { 0 } else { 1 }
+    }
+    if independent {
+        for i in 0..list.len() {
+            let keep = true
+            for j in 0..list.len() { if i != j && (if list[i] == list[j] { j < i } else { r.contains(mut g, list[j], list[i])? }) { keep = false } }
+            if keep { out.push(joined([hex(g.nodes[list[i]].id)[..], b"\n"])) }
+        }
+        return 0
+    }
+    let best = r.common(mut g, list[0], list[1..])?
+    if best.is_empty() { return 1 }
+    for n in best {
+        out.push(joined([hex(g.nodes[n].id)[..], b"\n"]))
+        if !all { break }
+    }
+    0
+}
+
+/// Which commits to walk through, and in what order.
+struct Walk {
+    starts: Vec<u64>
+    limited: bool = false
+    skip: u64 = 0
+    most: u64 = 0xFFFFFFFFFFFFFFFF
+    first_parent: bool = false
+    least_parents: u64 = 0
+    most_parents: u64 = 0xFFFFFFFF
+    reverse: bool = false
+    topo: bool = false
+    by_date: bool = false
+    alone: bool = false
+    sides: bool = false
+    since: u64 = 0
+    until: u64 = 0xFFFFFFFFFFFFFFFF
+    paths: Vec<std.bytes.Bytes>
+    full: bool = false
+    authors: Vec<std.bytes.Bytes>
+}
+
+/// The walk while it goes on.
+struct March { queue: Queue, list: Vec<u64>, at: u64, ready: bool, skipped: u64, shown: u64 }
+
+/// Marks everything that a hidden commit leads to and that was met already.
+fn Graph.hide(mut g: Graph, n: u64) {
+    let stack: Vec<u64> = [n]
+    while !stack.is_empty() {
+        let x = stack.pop() ?? 0
+        for k in 0..g.parents(x) {
+            let p = g.parent(x, k)
+            if g.nodes[p].flags & HIDDEN != 0 { continue }
+            g.nodes[p].flags |= HIDDEN
+            if g.nodes[p].flags & LOADED != 0 { stack.push(p) }
+        }
+    }
+}
+
+/// Compares `n` with its parents at the paths asked for. Returns the one to follow if it's the only one.
+fn Repo.follow(mut r: Repo, mut g: Graph, a: Walk, n: u64) -> Option<u64> needs { kit.Io } fails { Trouble } {
+    if !a.paths.is_empty() {
+        // A commit counts if it differs from every parent. One that doesn't leads on only to a parent it equals.
+        let count = if a.first_parent { std.num.min(g.parents(n), 1) } else { g.parents(n) }
+        if count == 0 { if r.trees_same(g.nodes[n].tree, NULL, a.paths)? { g.nodes[n].flags |= SAME } }
+        // Parents that the walk leaves out only count if there are no others.
+        let inside: u64 = 0
+        let changed = false
+        let changed_outside = false
+        for k in 0..count {
+            let p = g.parent(n, k)
+            r.load(mut g, p)?
+            let counts = g.nodes[p].flags & (HIDDEN | BOTTOM) != HIDDEN
+            if counts { inside += 1 }
+            if r.trees_same(g.nodes[n].tree, g.nodes[p].tree, a.paths)? {
+                if !a.full && counts {
+                    g.nodes[n].flags |= SAME
+                    return .Some(p)
+                }
+            } else if counts { changed = true } else { changed_outside = true }
+        }
+        if count > 0 && !(if inside > 0 { changed } else { changed_outside }) { g.nodes[n].flags |= SAME }
+    }
+    .None
+}
+
+/// Puts the parents of `n` in the queue, unless the paths asked for tell which one to follow.
+fn Repo.advance(mut r: Repo, mut g: Graph, a: Walk, mut m: March, n: u64) needs { kit.Io } fails { Trouble } {
+    let hidden = g.nodes[n].flags & HIDDEN != 0
+    if hidden { g.hide(n) }
+    let only: Option<u64> = if hidden { .None } else { r.follow(mut g, a, n)? }
+    for k in 0..g.parents(n) {
+        let p = g.parent(n, k)
+        if only is .Some(x) { if x != p { continue } }
+        let left = g.nodes[n].flags & LEFT
+        g.nodes[p].flags |= left
+        if g.nodes[p].flags & SEEN == 0 {
+            r.load(mut g, p)?
+            g.nodes[p].flags |= SEEN | (g.nodes[n].flags & HIDDEN)
+            if g.nodes[p].flags & HIDDEN != 0 { g.hide(p) }
+            m.queue.push(g.nodes[p].time, p)
+        }
+        if a.first_parent && !hidden { break }
+    }
+}
+
+fn Repo.begin(mut r: Repo, mut g: Graph, a: Walk) -> March needs { kit.Io } fails { Trouble } {
+    let m = March { queue: Queue { heap: [], turn: 0 }, list: [], at: 0, ready: false, skipped: 0, shown: 0 }
+    for n in a.starts {
+        r.load(mut g, n)?
+        if g.nodes[n].flags & SEEN != 0 { continue }
+        g.nodes[n].flags |= SEEN
+        if g.nodes[n].flags & HIDDEN != 0 { g.hide(n) }
+        if a.alone { m.list.push(n) } else { m.queue.push(g.nodes[n].time, n) }
+    }
+    if a.alone {
+        let kept: Vec<u64> = []
+        for n in m.list {
+            if g.nodes[n].flags & HIDDEN != 0 || g.nodes[n].time < a.since { continue }
+            let _ = r.follow(mut g, a, n)?
+            kept.push(n)
+        }
+        std.slice.sort_by(mut kept, |x, y| if g.nodes[x].time > g.nodes[y].time { .Less } else if g.nodes[x].time < g.nodes[y].time { .Greater } else { .Equal })
+        m.list = kept
+        m.ready = true
+        return m
+    }
+    if !a.limited { return m }
+    // Everything is known before the first one is printed. When only hidden commits are left, a few more are
+    // still looked at, in case a clock was wrong. The original does the same.
+    let latest: u64 = 0xFFFFFFFFFFFFFFFF
+    let spare = SPARE
+    loop {
+        let .Some(n) = m.queue.pop() else { break }
+        let time = g.nodes[n].time
+        if time < a.since { g.nodes[n].flags |= HIDDEN }
+        r.advance(mut g, a, mut m, n)?
+        if g.nodes[n].flags & HIDDEN == 0 {
+            latest = time
+            m.list.push(n)
+            continue
+        }
+        if m.queue.heap.is_empty() { break }
+        let open = latest <= m.queue.heap[0].0
+        if !open { for e in m.queue.heap { if g.nodes[e.2.to_u64()].flags & HIDDEN == 0 {
+            open = true
+            break
+        } } }
+        if open { spare = SPARE } else {
+            spare -= 1
+            if spare == 0 { break }
+        }
+    }
+    let kept: Vec<u64> = []
+    for n in m.list { if g.nodes[n].flags & HIDDEN == 0 {
+        if a.full && !a.paths.is_empty() {
+            // Parents that turned out to be hidden since then count no longer.
+            g.nodes[n].flags &= ~SAME
+            let _ = r.follow(mut g, a, n)?
+        }
+        kept.push(n)
+    } }
+    m.list = kept
+    if a.topo || a.by_date { m.list = g.sorted(m.list, a.by_date, a.first_parent) }
+    m.ready = true
+    m
+}
+
+/// Children before their parents.
+fn Graph.sorted(mut g: Graph, list: Vec<u64>, by_date: bool, first_parent: bool) -> Vec<u64> {
+    for n in list { g.nodes[n].waits = 1 }
+    for n in list { for k in 0..g.parents(n) {
+        let p = g.parent(n, k)
+        if g.nodes[p].waits > 0 { g.nodes[p].waits += 1 }
+        if first_parent { break }
+    } }
+    let q = Queue { heap: [], turn: 0 }
+    let stack: Vec<u64> = []
+    for n in list { if g.nodes[n].waits == 1 { if by_date { q.push(g.nodes[n].time, n) } else { stack.push(n) } } }
+    stack.reverse()
+    let out: Vec<u64> = []
+    loop {
+        let n: u64 = 0
+        if by_date {
+            let .Some(x) = q.pop() else { break }
+            n = x
+        } else {
+            if stack.is_empty() { break }
+            n = stack.pop() ?? 0
+        }
+        for k in 0..g.parents(n) {
+            let p = g.parent(n, k)
+            if g.nodes[p].waits > 0 {
+                g.nodes[p].waits -= 1
+                if g.nodes[p].waits == 1 { if by_date { q.push(g.nodes[p].time, p) } else { stack.push(p) } }
+            }
+            if first_parent { break }
+        }
+        g.nodes[n].waits = 0
+        out.push(n)
+    }
+    out
+}
+
+/// The next commit to print.
+fn Repo.step(mut r: Repo, mut g: Graph, a: Walk, mut m: March) -> Option<u64> needs { kit.Io } fails { Trouble } {
+    if m.shown >= a.most { return .None }
+    loop {
+        let n: u64 = 0
+        if m.ready {
+            if m.at >= m.list.len() { return .None }
+            n = m.list[m.at]
+            m.at += 1
+        } else {
+            let .Some(x) = m.queue.pop() else { return .None }
+            n = x
+            if g.nodes[n].time < a.since { continue }
+            r.advance(mut g, a, mut m, n)?
+        }
+        if g.nodes[n].flags & SAME != 0 { continue }
+        let count = g.parents(n)
+        if count < a.least_parents || count > a.most_parents || g.nodes[n].time > a.until { continue }
+        if m.skipped < a.skip {
+            m.skipped += 1
+            continue
+        }
+        m.shown += 1
+        return .Some(n)
+    }
+}

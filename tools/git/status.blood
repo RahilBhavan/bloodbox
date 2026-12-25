@@ -1,0 +1,570 @@
+/// `status`, `diff` without the changed text, and lists of `branch` and `tag`.
+namespace git
+
+fn Repo.head_tree(mut r: Repo) -> Id needs { kit.Io } fails { Trouble } {
+    let .Some(x) = r.resolve(b"HEAD") else { return NULL }
+    let .Some(tree) = r.peel(x.id, TREE, b"") else { fail fatal(b"bad object HEAD") }
+    tree
+}
+
+/// Where a branch stands compared with the one it follows.
+enum Standing { Alone, Gone { name: std.bytes.Bytes }, Apart { name: std.bytes.Bytes, ahead: u64, behind: u64 } }
+
+fn Repo.standing(mut r: Repo, branch: [u8]) -> Standing needs { kit.Io } fails { Trouble } {
+    let .Some(up) = r.upstream(branch) else { return .Alone }
+    let name = r.shorten(up, false)
+    let .Some(there) = r.resolve(up) else { return .Gone { name } }
+    let .Some(here) = r.resolve(branch) else { return .Gone { name } }
+    if here.id == there.id { return .Apart { name, ahead: 0, behind: 0 } }
+    let g = Graph.new()
+    let a = Walk { starts: [], paths: [], authors: [], limited: true }
+    let bases = r.merge_bases(here.id, there.id)?
+    r.start_at(mut g, mut a, here.id, b"", LEFT)?
+    r.start_at(mut g, mut a, there.id, b"", 0)?
+    for b in bases { r.start_at(mut g, mut a, b, b"", HIDDEN)? }
+    let m = r.begin(mut g, a)?
+    let ahead: u64 = 0
+    let behind: u64 = 0
+    loop {
+        let .Some(n) = r.step(mut g, a, mut m)? else { break }
+        if g.nodes[n].flags & LEFT != 0 { ahead += 1 } else { behind += 1 }
+    }
+    .Apart { name, ahead, behind }
+}
+
+/// What a detached `HEAD` was last set to, and whether it still is there.
+fn Repo.detached(mut r: Repo) -> Option<(std.bytes.Bytes, bool)> needs { kit.Io } {
+    let .Some(head) = r.resolve(b"HEAD") else { return .None }
+    let d = slurp(joined([r.folder, b"/logs/HEAD"])) ?? std.bytes.Bytes.new()
+    let end = d.len()
+    while end > 0 {
+        let start = if std.bytes.rfind_byte(d.view_range(0, end - 1), '\n') is .Some(k) { k + 1 } else { 0 }
+        let line = d.view_range(start, end)
+        end = start
+        let why = line[std.num.min(std.bytes.find_byte(line, 0, line.len(), '\t') + 1, line.len())..]
+        while why.ends_with(b"\n") { why = why[..why.len() - 1] }
+        if !why.starts_with(b"checkout: moving from ") || line.len() < 82 { continue }
+        let .Some(new) = read_id(line[41..]) else { continue }
+        let .Some(cut) = find_text(why, b" to ") else { continue }
+        let from = cut
+        while find_text(why[from + 4..], b" to ") is .Some(more) { from += 4 + more }
+        let name = why[from + 4..]
+        let shown = joined([hex(new)[..r.unique(new, r.usual_digits())]])
+        if r.expand(name) is .Some(x) {
+            let same = x.id == new || r.peel(x.id, COMMIT, b"") == .Some(new)
+            if same {
+                let to = r.resolve(x.name)
+                let full = if to is .Some(y) { y.name.clone() } else { x.name.clone() }
+                shown = if full.view_of().starts_with(b"refs/tags/") { joined([full.view_range(10, full.len())]) } else if full.view_of().starts_with(b"refs/remotes/") { joined([full.view_range(13, full.len())]) } else { full }
+            }
+        }
+        return .Some((shown, new == head.id))
+    }
+    .None
+}
+
+struct Line { path: std.bytes.Bytes, from: std.bytes.Bytes, x: u8, y: u8 }
+
+fn conflict_codes(mask: u8) -> (u8, u8) {
+    if mask == 1 { return ('D', 'D') }
+    if mask == 2 { return ('A', 'U') }
+    if mask == 3 { return ('U', 'D') }
+    if mask == 4 { return ('U', 'A') }
+    if mask == 5 { return ('D', 'U') }
+    if mask == 6 { return ('A', 'A') }
+    ('U', 'U')
+}
+
+fn advice(on: bool, text: str, mut out: kit.Out) needs { kit.Io } { if on { out.push(joined([b"  (", std.bytes.of_str(text), b")\n"])) } }
+
+/// How a path is shown in `status`: from the current folder on.
+fn Repo.near_path(r: Repo, path: [u8]) -> std.bytes.Bytes { if r.prefix.is_empty() { joined([path]) } else { relative(path, r.prefix) } }
+
+/// In the short form, a path with a space also gets quotes.
+fn Repo.short_path(r: Repo, path: [u8]) -> std.bytes.Bytes {
+    let q = r.quoted(path)
+    if q.is_empty() || q.byte(0) == '"' || std.bytes.find_byte(q, 0, q.len(), ' ') == q.len() { q } else { joined([b"\"", q, b"\""]) }
+}
+
+fn Repo.status(mut r: Repo, w: Words, mut out: kit.Out) -> u8 needs { kit.Io, std.tasks.Tasks } fails { Trouble } {
+    if r.top.is_empty() { fail fatal(b"this operation must be run in a work tree") }
+    let short = r.flag(b"status.short") == .Some(true)
+    let branch = r.flag(b"status.branch") == .Some(true)
+    let zero = false
+    let plain = false
+    let long = false
+    let renames = r.flag(b"status.renames") ?? (r.flag(b"diff.renames") ?? true)
+    let extra: u8 = 'n'
+    if r.setting(b"status.showuntrackedfiles") is .Some(v) { extra = if is(v, "all") || is(v, "true") { 'a' } else if is(v, "no") || is(v, "false") { 'o' } else { 'n' } }
+    let near = r.flag(b"status.relativepaths") ?? true
+    let k: u64 = 0
+    while k < w.count() {
+        let t = w.at(k)
+        if !t.starts_with(b"-") { break }
+        k += 1
+        if is(t, "--") { break }
+        if is(t, "--short") {
+            short = true
+            long = false
+        } else if is(t, "--branch") { branch = true } else if is(t, "--no-branch") { branch = false } else if is(t, "--long") {
+            short = false
+            plain = false
+            long = true
+        } else if is(t, "--porcelain") || is(t, "--porcelain=v1") || is(t, "--porcelain=1") {
+            short = true
+            plain = true
+            long = false
+        } else if is(t, "--null") { zero = true } else if is(t, "--no-renames") { renames = false } else if is(t, "--renames") { renames = true } else if is(t, "--untracked-files") || is(t, "--untracked-files=all") { extra = 'a' } else if is(t, "--untracked-files=no") { extra = 'o' } else if is(t, "--untracked-files=normal") { extra = 'n' } else if after(t, "-u") is .Some(v) {
+            if v.is_empty() || is(v, "all") { extra = 'a' } else if is(v, "no") { extra = 'o' } else if is(v, "normal") { extra = 'n' } else { fail fatal(joined([b"Invalid untracked files mode '", v, b"'"])) }
+        } else if t[1] == '-' { fail refuse(joined([b"option '", t, b"' for 'status'"])) } else {
+            for c in t[1..] { if c == 's' {
+                short = true
+                long = false
+            } else if c == 'b' { branch = true } else if c == 'z' { zero = true } else { fail refuse(joined([b"option '", t, b"' for 'status'"])) } }
+        }
+    }
+    if zero && long { fail fatal(b"options '--long' and '-z' cannot be used together") }
+    if zero && !short {
+        short = true
+        plain = true
+    }
+    if plain || zero { near = !plain && near && !zero }
+    if plain { near = false }
+    let paths: Vec<std.bytes.Bytes> = []
+    r.take_paths(w, k, false, mut paths)?
+    let x = r.index()?
+    let staged = r.staged(r.head_tree()?, x, paths)?
+    if renames { r.find_renames(mut staged)? }
+    let unstaged = r.unstaged(x, paths)?
+    // One line for each path that something is known about.
+    let lines: Vec<Line> = []
+    for c in staged {
+        if c.kind == 'U' {
+            let mask: u8 = 0
+            for e in x.entries[x.place(c.path, 0)..] {
+                if e.path.view_of() != c.path.view_of() { break }
+                mask |= 1 << (e.stage - 1)
+            }
+            let (a, b) = conflict_codes(mask)
+            lines.push(Line { path: c.path.clone(), from: std.bytes.Bytes.new(), x: a, y: b })
+        } else { lines.push(Line { path: c.path.clone(), from: c.from.clone(), x: c.kind, y: ' ' }) }
+    }
+    for c in unstaged {
+        let known = false
+        for k in 0..lines.len() { if lines[k].path.view_of() == c.path.view_of() {
+            known = true
+            if lines[k].y == ' ' { lines[k].y = c.kind }
+        } }
+        if !known && c.kind != 'U' { lines.push(Line { path: c.path.clone(), from: std.bytes.Bytes.new(), x: ' ', y: c.kind }) }
+    }
+    std.slice.sort_by(mut lines, |a, b| ranked(a.path, b.path))
+    let unknown = if extra == 'o' { [] } else { r.hunt(x, extra == 'a', true, paths) }
+    let head = r.branch()
+    let some = r.resolve(b"HEAD").is_some()
+    if short {
+        let end: u8 = if zero { 0 } else { '\n' }
+        if branch {
+            out.push(b"## ")
+            if head is .Some(h) {
+                if !some { out.push(b"No commits yet on ") }
+                out.push(if h.view_of().starts_with(b"refs/heads/") { h.view_range(11, h.len()) } else { h.view_of() })
+                match r.standing(h)? {
+                    .Alone => {}
+                    .Gone { name } => { out.push(joined([b"...", name, if some { b" [gone]"[..] } else { b" [gone]" }])) }
+                    .Apart { name, ahead, behind } => {
+                        out.push(joined([b"...", name]))
+                        if ahead > 0 && behind > 0 { out.push(std.bytes.of_str(" [ahead $ahead, behind $behind]")) } else if ahead > 0 { out.push(std.bytes.of_str(" [ahead $ahead]")) } else if behind > 0 { out.push(std.bytes.of_str(" [behind $behind]")) }
+                    }
+                }
+            } else { out.push(b"HEAD (no branch)") }
+            out.push([end])
+        }
+        for l in lines {
+            out.push([l.x, l.y, ' '])
+            if zero {
+                out.push(joined([l.path, b"\0"]))
+                if !l.from.is_empty() { out.push(joined([l.from, b"\0"])) }
+                continue
+            }
+            if !l.from.is_empty() { out.push(joined([r.short_path(if near { r.near_path(l.from) } else { l.from.clone() }), b" -> "])) }
+            out.push(joined([r.short_path(if near { r.near_path(l.path) } else { l.path.clone() }), b"\n"]))
+        }
+        for p in unknown { out.push(joined([b"?? ", if zero { p.clone() } else { r.short_path(if near { r.near_path(p) } else { p.clone() }) }, [end]])) }
+        return 0
+    }
+    for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "BISECT_LOG", "sequencer"] { if exists(joined([r.folder, b"/", std.bytes.of_str(name)])) { fail refuse(b"long 'status' while a merge, rebase, pick or bisection goes on") } }
+    if r.flag(b"status.showstash") == .Some(true) || r.flag(b"core.sparsecheckout") == .Some(true) || r.flag(b"status.submodulesummary") == .Some(true) { fail refuse(b"long 'status' with stashes, sparse files or submodules") }
+    let hints = r.flag(b"advice.statushints") ?? true
+    if head is .Some(h) {
+        out.push(joined([b"On branch ", if h.view_of().starts_with(b"refs/heads/") { h.view_range(11, h.len()) } else { h.view_of() }, b"\n"]))
+        let shown = some
+        if some { match r.standing(h)? {
+            .Alone => { shown = false }
+            .Gone { name } => {
+                out.push(joined([b"Your branch is based on '", name, b"', but the upstream is gone.\n"]))
+                advice(hints, "use \"git branch --unset-upstream\" to fixup", mut out)
+            }
+            .Apart { name, ahead, behind } => {
+                if ahead == 0 && behind == 0 { out.push(joined([b"Your branch is up to date with '", name, b"'.\n"])) } else if behind == 0 {
+                    out.push(joined([b"Your branch is ahead of '", name, std.bytes.of_str("' by $ahead commit${if ahead == 1 { "" } else { "s" }}.\n")]))
+                    advice(hints, "use \"git push\" to publish your local commits", mut out)
+                } else if ahead == 0 {
+                    out.push(joined([b"Your branch is behind '", name, std.bytes.of_str("' by $behind commit${if behind == 1 { "" } else { "s" }}, and can be fast-forwarded.\n")]))
+                    advice(hints, "use \"git pull\" to update your local branch", mut out)
+                } else {
+                    out.push(joined([b"Your branch and '", name, std.bytes.of_str("' have diverged,\nand have $ahead and $behind different commits each, respectively.\n")]))
+                    advice(hints, "use \"git pull\" if you want to integrate the remote branch with yours", mut out)
+                }
+            }
+        } }
+        if shown { out.push(b"\n") }
+    } else if r.detached() is .Some((name, at)) { out.push(joined([if at { b"HEAD detached at "[..] } else { b"HEAD detached from " }, name, b"\n"])) } else { out.push(b"Not currently on any branch.\n") }
+    if !some { out.push(b"\nNo commits yet\n\n") }
+    let ready = false
+    let clash = false
+    let both_gone = false
+    let one_gone = false
+    let present = false
+    let dirty = false
+    let lost = false
+    for l in lines {
+        if is_clash(l) {
+            clash = true
+            if l.x == 'D' && l.y == 'D' { both_gone = true } else if l.x == 'D' || l.y == 'D' { one_gone = true } else { present = true }
+            continue
+        }
+        if l.x != ' ' { ready = true }
+        if l.y != ' ' { dirty = true }
+        if l.y == 'D' { lost = true }
+    }
+    if ready {
+        out.push(b"Changes to be committed:\n")
+        if some { advice(hints, "use \"git restore --staged <file>...\" to unstage", mut out) } else { advice(hints, "use \"git rm --cached <file>...\" to unstage", mut out) }
+        for l in lines { if l.x != ' ' && !is_clash(l) { r.long_line(l.x, l.path, l.from, near, mut out) } }
+        out.push(b"\n")
+    }
+    if clash {
+        out.push(b"Unmerged paths:\n")
+        if some { advice(hints, "use \"git restore --staged <file>...\" to unstage", mut out) } else { advice(hints, "use \"git rm --cached <file>...\" to unstage", mut out) }
+        if !both_gone { if one_gone { advice(hints, "use \"git add/rm <file>...\" as appropriate to mark resolution", mut out) } else { advice(hints, "use \"git add <file>...\" to mark resolution", mut out) } } else if !one_gone && !present { advice(hints, "use \"git rm <file>...\" to mark resolution", mut out) } else { advice(hints, "use \"git add/rm <file>...\" as appropriate to mark resolution", mut out) }
+        for l in lines { if is_clash(l) {
+            let label = if l.x == 'D' && l.y == 'D' { "both deleted:    " } else if l.x == 'A' && l.y == 'U' { "added by us:     " } else if l.x == 'U' && l.y == 'D' { "deleted by them: " } else if l.x == 'U' && l.y == 'A' { "added by them:   " } else if l.x == 'D' { "deleted by us:   " } else if l.x == 'A' { "both added:      " } else { "both modified:   " }
+            out.push(joined([b"\t", std.bytes.of_str(label), r.quoted(if near { r.near_path(l.path) } else { l.path.clone() }), b"\n"]))
+        } }
+        out.push(b"\n")
+    }
+    if dirty {
+        out.push(b"Changes not staged for commit:\n")
+        if lost { advice(hints, "use \"git add/rm <file>...\" to update what will be committed", mut out) } else { advice(hints, "use \"git add <file>...\" to update what will be committed", mut out) }
+        advice(hints, "use \"git restore <file>...\" to discard changes in working directory", mut out)
+        for l in lines { if l.y != ' ' && !is_clash(l) { r.long_line(l.y, l.path, b"", near, mut out) } }
+        out.push(b"\n")
+    }
+    if !unknown.is_empty() {
+        out.push(b"Untracked files:\n")
+        advice(hints, "use \"git add <file>...\" to include in what will be committed", mut out)
+        for p in unknown { out.push(joined([b"\t", r.quoted(if near { r.near_path(p) } else { p.clone() }), b"\n"])) }
+        out.push(b"\n")
+    } else if extra == 'o' && ready { out.push(if hints { b"Untracked files not listed (use -u option to show untracked files)\n"[..] } else { b"Untracked files not listed\n"[..] }) }
+    if ready { return 0 }
+    if dirty || clash { out.push(if hints { b"no changes added to commit (use \"git add\" and/or \"git commit -a\")\n"[..] } else { b"no changes added to commit\n"[..] }) } else if !unknown.is_empty() { out.push(if hints { b"nothing added to commit but untracked files present (use \"git add\" to track)\n"[..] } else { b"nothing added to commit but untracked files present\n"[..] }) } else if !some { out.push(if hints { b"nothing to commit (create/copy files and use \"git add\" to track)\n"[..] } else { b"nothing to commit\n"[..] }) } else if extra == 'o' { out.push(if hints { b"nothing to commit (use -u to show untracked files)\n"[..] } else { b"nothing to commit\n"[..] }) } else { out.push(b"nothing to commit, working tree clean\n") }
+    0
+}
+
+fn is_clash(l: Line) -> bool { l.x == 'U' || l.y == 'U' || (l.x == 'D' && l.y == 'D' && l.from.is_empty()) || (l.x == 'A' && l.y == 'A') }
+
+fn Repo.long_line(r: Repo, kind: u8, path: std.bytes.Bytes, from: [u8], near: bool, mut out: kit.Out) needs { kit.Io } {
+    let label = if kind == 'A' { "new file:   " } else if kind == 'D' { "deleted:    " } else if kind == 'R' { "renamed:    " } else if kind == 'T' { "typechange: " } else { "modified:   " }
+    out.push(joined([b"\t", std.bytes.of_str(label)]))
+    if !from.is_empty() { out.push(joined([r.quoted(if near { r.near_path(from) } else { joined([from]) }), b" -> "])) }
+    out.push(joined([r.quoted(if near { r.near_path(path) } else { path.clone() }), b"\n"]))
+}
+
+/// Prints changes. `form` is `n` for names, `s` for names with what happened, and `r` for everything.
+fn Repo.show_changes(mut r: Repo, list: Vec<Change>, form: u8, digits: u64, zero: bool, mut out: kit.Out) needs { kit.Io } {
+    let line = std.bytes.Bytes.new()
+    let end: u8 = if zero { 0 } else { '\n' }
+    let gap: u8 = if zero { 0 } else { '\t' }
+    for c in list {
+        line.clear()
+        if form == 'r' {
+            line.push_byte(':')
+            push_mode(c.old_mode, mut line)
+            line.push_byte(' ')
+            push_mode(c.mode, mut line)
+            line.push_byte(' ')
+            for id in [c.old, c.id] {
+                let n = if digits == 40 { 40 } else if id == NULL { digits } else { r.unique(id, digits) }
+                line.push_bytes(hex(id)[..n])
+                line.push_byte(' ')
+            }
+        }
+        if form != 'n' {
+            line.push_byte(c.kind)
+            if c.kind == 'R' {
+                let s = c.score * 100 / WHOLE
+                line.push_byte('0' + (s / 100).to_u8())
+                line.push_byte('0' + (s / 10 % 10).to_u8())
+                line.push_byte('0' + (s % 10).to_u8())
+            }
+            line.push_byte(gap)
+            if !c.from.is_empty() {
+                line.push_bytes(if zero { c.from.clone() } else { r.quoted(c.from) })
+                line.push_byte(gap)
+            }
+        }
+        line.push_bytes(if zero { c.path.clone() } else { r.quoted(c.path) })
+        line.push_byte(end)
+        out.push(line)
+    }
+}
+
+fn Repo.diff(mut r: Repo, w: Words, mut out: kit.Out) -> u8 needs { kit.Io, std.tasks.Tasks } fails { Trouble } {
+    let form: u8 = 0
+    let zero = false
+    let cached = false
+    let renames = r.flag(b"diff.renames") ?? true
+    let digits = r.usual_digits()
+    let code = false
+    let filter = std.bytes.Bytes.new()
+    let trees: Vec<Id> = []
+    let dashes = w.count()
+    let k = w.count()
+    while k > 0 {
+        k -= 1
+        if is(w.at(k), "--") { dashes = k }
+    }
+    while k < w.count() {
+        let t = w.at(k)
+        k += 1
+        if k - 1 == dashes { break }
+        if t.starts_with(b"-") && t.len() > 1 {
+            let next: u8 = if is(t, "--name-only") { 'n' } else if is(t, "--name-status") { 's' } else if is(t, "--raw") { 'r' } else if is(t, "--quiet") { 'q' } else { 0 }
+            if next == 'q' {
+                code = true
+                form = 'q'
+            } else if next != 0 {
+                if form != 0 && form != next { fail refuse(b"way to print changes in two forms at once") }
+                form = next
+            } else if is(t, "-z") { zero = true } else if is(t, "--cached") || is(t, "--staged") { cached = true } else if is(t, "--no-renames") { renames = false } else if is(t, "-M") || is(t, "--find-renames") { renames = true } else if is(t, "--exit-code") { code = true } else if is(t, "--no-abbrev") || is(t, "--full-index") {
+                if is(t, "--no-abbrev") { digits = 40 }
+            } else if after(t, "--abbrev=") is .Some(n) { digits = std.num.min(std.num.max(number(n) ?? 7, 4), 40) } else if after(t, "--diff-filter=") is .Some(f) { filter.push_bytes(f) } else if is(t, "--no-ext-diff") || is(t, "--no-color") { continue } else { fail refuse(joined([b"option '", t, b"' for 'diff'"])) }
+            continue
+        }
+        if find_text(t, b"..") is .Some(at) { if t != b".."[..] {
+            let three = at + 2 < t.len() && t[at + 2] == '.'
+            let left = if at == 0 { b"HEAD"[..] } else { t[..at] }
+            let rest = t[at + (if three { 3 } else { 2 })..]
+            let right = if rest.is_empty() { b"HEAD"[..] } else { rest }
+            if r.parse(left)? is .Some(a) { if r.parse(right)? is .Some(b) {
+                let from = a
+                if three {
+                    let bases = r.merge_bases(r.commit_named(left)?, r.commit_named(right)?)?
+                    if bases.is_empty() { fail fatal(joined([t, b": no merge base"])) }
+                    if bases.len() > 1 { say([b"warning: ", t, b": multiple merge bases, using ", hex(bases[0])[..], b"\n"]) }
+                    from = bases[0]
+                }
+                let .Some(p) = r.peel(from, TREE, b"") else { fail refuse(b"way to compare two files") }
+                let .Some(q) = r.peel(b, TREE, b"") else { fail refuse(b"way to compare two files") }
+                trees.push(p)
+                trees.push(q)
+                continue
+            } }
+        } }
+        let why: Option<Trouble> = .None
+        let id: Option<Id> = .None
+        try { id = r.parse(t)? } catch {
+            e => {
+                if e.at_once || dashes < w.count() { fail e }
+                why = .Some(e)
+            }
+        }
+        if id is .Some(a) {
+            if dashes == w.count() && r.mixed_up(t) { fail fatal(joined([b"ambiguous argument '", t, b"': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"])) }
+            if !r.store.has(a) { fail fatal(joined([b"bad object ", t])) }
+            let .Some(p) = r.peel(a, TREE, b"") else { fail refuse(b"way to compare two files") }
+            trees.push(p)
+            continue
+        }
+        if dashes < w.count() { fail fatal(joined([b"bad revision '", t, b"'"])) }
+        if !r.on_disk(t) {
+            if why is .Some(e) { fail e }
+            fail unknown_name(t)
+        }
+        k -= 1
+        break
+    }
+    let paths: Vec<std.bytes.Bytes> = []
+    r.take_paths(w, k, dashes == w.count(), mut paths)?
+    if form == 0 { fail refuse(b"way to print changed lines yet; there are '--name-only', '--name-status', '--raw' and '--quiet'") }
+    if trees.len() > 2 || (trees.len() == 2 && cached) { fail refuse(b"way to compare more than two trees") }
+    let list: Vec<Change> = []
+    if trees.len() == 2 {
+        r.compare_trees(trees[0], trees[1], b"", paths, mut list)?
+        sort_changes(mut list)
+    } else {
+        if r.top.is_empty() && !cached { fail fatal(b"this operation must be run in a work tree") }
+        let x = r.index()?
+        if cached { list = r.staged(if trees.is_empty() { r.head_tree()? } else { trees[0] }, x, paths)? } else if trees.is_empty() { list = r.unstaged(x, paths)? } else { list = r.against_disk(trees[0], x, paths)? }
+    }
+    if renames { r.find_disk_renames(mut list)? }
+    if form == 'r' && trees.len() < 2 && !cached {
+        // The original only works out the names of files on disk when it has a reason to read them.
+        let gone = false
+        for c in list { if c.kind == 'D' { gone = true } }
+        for k in 0..list.len() {
+            if list[k].id != NULL || list[k].mode == 0 || list[k].mode & 0xF000 == 0xE000 || !(if list[k].kind == 'U' { renames && gone } else { code }) { continue }
+            if contents(joined([r.top, b"/", list[k].path]), list[k].mode == 0xA000) is .Some(d) { list[k].id = object_id(BLOB, d) }
+        }
+    }
+    if !filter.is_empty() {
+        let kept: Vec<Change> = []
+        let only = false
+        for c in filter.view_of() { if c >= 'A' && c <= 'Z' { only = true } }
+        for c in list {
+            let yes = std.bytes.find_byte(filter, 0, filter.len(), c.kind) < filter.len()
+            let no = std.bytes.find_byte(filter, 0, filter.len(), c.kind + 32) < filter.len()
+            if (only && !yes) || no { continue }
+            kept.push(Change { kind: c.kind, path: c.path.clone(), from: c.from.clone(), old_mode: c.old_mode, mode: c.mode, old: c.old, id: c.id, score: c.score })
+        }
+        list = kept
+    }
+    if form != 'q' { r.show_changes(list, form, digits, zero, mut out) }
+    if code && !list.is_empty() { 1 } else { 0 }
+}
+
+/// Files on disk that are not in the index as they are now get a name, so that they can be compared. The
+/// original does the same, and shows it.
+fn Repo.find_disk_renames(mut r: Repo, mut list: Vec<Change>) needs { kit.Io } fails { Trouble } {
+    let gone = false
+    for c in list { if c.kind == 'D' { gone = true } }
+    if !gone { return }
+    for k in 0..list.len() {
+        if list[k].kind != 'A' || list[k].id != NULL || list[k].mode & 0xF000 == 0xE000 { continue }
+        let .Some(d) = contents(joined([r.top, b"/", list[k].path]), list[k].mode & 0xF000 == 0xA000) else { continue }
+        let id = object_id(BLOB, d)
+        let data: Vec<u8> = []
+        data.push_bytes(d)
+        r.store.extra.push((id, data))
+        list[k].id = id
+    }
+    r.find_renames(mut list)?
+    r.store.extra = []
+}
+
+/// What `HEAD` holds in the other working trees.
+fn Repo.elsewhere(r: Repo) -> Vec<std.bytes.Bytes> needs { kit.Io } {
+    let list: Vec<std.bytes.Bytes> = []
+    let folders: Vec<std.bytes.Bytes> = [r.common.clone()]
+    for name in names_in(joined([r.common, b"/worktrees"])) { folders.push(joined([r.common, b"/worktrees/", name])) }
+    for f in folders {
+        if f.view_of() == r.folder.view_of() || (r.bare && f.view_of() == r.common.view_of()) { continue }
+        if slurp(joined([f, b"/HEAD"])) is .Some(d) { list.push(d) }
+    }
+    list
+}
+
+/// The branches that other working trees are on.
+fn Repo.used_elsewhere(r: Repo) -> Vec<std.bytes.Bytes> needs { kit.Io } {
+    let list: Vec<std.bytes.Bytes> = []
+    for d in r.elsewhere() { if d.view_of().starts_with(b"ref: ") { list.push(joined([trimmed(d.view_range(5, d.len()))])) } }
+    list
+}
+
+/// The commits that other working trees are on.
+fn Repo.other_heads(r: Repo) -> Vec<Id> needs { kit.Io } {
+    let list: Vec<Id> = []
+    for d in r.elsewhere() {
+        if d.view_of().starts_with(b"ref: ") {
+            if r.resolve(trimmed(d.view_range(5, d.len()))) is .Some(x) { list.push(x.id) }
+        } else if read_id(trimmed(d)) is .Some(id) { list.push(id) }
+    }
+    list
+}
+
+/// Lists branches or tags.
+fn Repo.names(mut r: Repo, w: Words, tags: bool, mut out: kit.Out) -> u8 needs { kit.Io } fails { Trouble } {
+    let all = false
+    let remote = false
+    let list = false
+    let fold = false
+    let patterns: Vec<std.bytes.Bytes> = []
+    let what = if tags { b"tag"[..] } else { b"branch"[..] }
+    if r.setting(joined([what, b".sort"])).is_some() || r.setting(b"column.ui").is_some() || r.setting(joined([b"column.", what])).is_some() { fail refuse(b"way to sort names or print them in columns") }
+    for t in w.list {
+        let v = t.view_of()
+        if is(v, "-l") || is(v, "--list") { list = true } else if !tags && (is(v, "-a") || is(v, "--all")) { all = true } else if !tags && (is(v, "-r") || is(v, "--remotes")) { remote = true } else if is(v, "-i") || is(v, "--ignore-case") { fold = true } else if is(v, "--no-color") || is(v, "--no-column") { continue } else if !tags && is(v, "--show-current") {
+            if r.branch() is .Some(b) { if b.view_of().starts_with(b"refs/heads/") { out.push(joined([b.view_range(11, b.len()), b"\n"])) } }
+            return 0
+        } else if v.starts_with(b"-") { fail refuse(joined([b"option '", v, b"' for '", what, b"'"])) } else { patterns.push(if fold { lower(t) } else { t.clone() }) }
+    }
+    if !patterns.is_empty() && !list { fail refuse(joined([b"way to make a ", what])) }
+    if fold { fail refuse(b"way to list names regardless of case") }
+    let current = r.branch()
+    let elsewhere = r.used_elsewhere()
+    if !tags && !remote && current.is_none() && patterns.is_empty() {
+        out.push(b"* (")
+        if r.detached() is .Some((name, at)) { out.push(joined([if at { b"HEAD detached at "[..] } else { b"HEAD detached from " }, name])) } else { out.push(b"no branch") }
+        out.push(b")\n")
+    }
+    for x in r.refs(b"refs/") {
+        let n = x.name.view_of()
+        let here = n.starts_with(b"refs/heads/")
+        let there = n.starts_with(b"refs/remotes/")
+        if if tags { !n.starts_with(b"refs/tags/") } else { !((here && !remote) || (there && (remote || all))) } { continue }
+        let short = if tags { n[10..] } else if here { n[11..] } else { n[13..] }
+        let good = patterns.is_empty()
+        for p in patterns { if fits(p, short, false) { good = true } }
+        if !good { continue }
+        if !tags {
+            let mine = if current is .Some(b) { b.view_of() == n } else { false }
+            let used = false
+            for b in elsewhere { if b.view_of() == n { used = true } }
+            out.push(if mine { b"* " } else if used { b"+ " } else { b"  " })
+        }
+        if there && all { out.push(b"remotes/") }
+        out.push(short)
+        if there { if r.peek(n) is .Name { to } { out.push(joined([b" -> ", if to.view_of().starts_with(b"refs/remotes/") { to.view_range(13, to.len()) } else { to.view_of() }])) } }
+        out.push(b"\n")
+    }
+    0
+}
+
+fn Repo.config(r: Repo, w: Words, mut out: kit.Out) -> u8 needs { kit.Io } fails { Trouble } {
+    let every = false
+    let list = false
+    let end: u8 = '\n'
+    let names: Vec<std.bytes.Bytes> = []
+    for t in w.list {
+        let v = t.view_of()
+        if is(v, "--get") { continue } else if is(v, "--get-all") { every = true } else if is(v, "--list") || is(v, "-l") { list = true } else if is(v, "-z") || is(v, "--null") { end = 0 } else if v.starts_with(b"-") || is(v, "get") || is(v, "list") { fail refuse(joined([b"option '", v, b"' for 'config'"])) } else { names.push(t.clone()) }
+    }
+    if list {
+        if !names.is_empty() { fail refuse(b"way to list only some settings") }
+        for s in r.settings { out.push(joined([s.name, if s.bare { std.bytes.Bytes.new() } else if end == 0 { joined([b"\n"]) } else { joined([b"="]) }, s.value, [end]])) }
+        return 0
+    }
+    if names.len() != 1 { fail refuse(b"way to change settings") }
+    let t = names[0].view_of()
+    let first = std.bytes.find_byte(t, 0, t.len(), '.')
+    let last = std.bytes.rfind_byte(t, '.') ?? 0
+    if first == t.len() || first == 0 {
+        say([b"error: key does not contain a section: ", t, b"\n"])
+        return 1
+    }
+    if last + 1 == t.len() {
+        say([b"error: key does not contain variable name: ", t, b"\n"])
+        return 1
+    }
+    // What stands between the first and the last dot keeps its case.
+    let key = joined([lower(t[..first]), t[first..last], lower(t[last..])])
+    let any = false
+    if every { for s in r.settings { if s.name.view_of() == key.view_of() {
+        out.push(joined([s.value, [end]]))
+        any = true
+    } } } else if r.setting(key) is .Some(v) {
+        out.push(joined([v, [end]]))
+        any = true
+    }
+    if any { 0 } else { 1 }
+}

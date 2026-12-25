@@ -1,0 +1,226 @@
+/// Files that the index doesn't know, and patterns such as those in `.gitignore`.
+namespace git
+
+/// Whether a character class that starts at `at`, after the bracket, holds `c`. Moves `at` behind it.
+fn in_brackets(p: [u8], mut at: u64, c: u8) -> Option<bool> {
+    let not = at < p.len() && (p[at] == '!' || p[at] == '^')
+    if not { at += 1 }
+    let hit = false
+    let first = true
+    while at < p.len() && (p[at] != ']' || first) {
+        first = false
+        if p[at] == '[' && at + 1 < p.len() && p[at + 1] == ':' {
+            let end = std.bytes.find_byte(p, at + 2, p.len(), ']')
+            if end < p.len() && end > at + 2 && p[end - 1] == ':' {
+                if kit.in_class(p[at + 2..end - 1], c) { hit = true }
+                at = end + 1
+                continue
+            }
+        }
+        if p[at] == '\\' && at + 1 < p.len() { at += 1 }
+        let low = p[at]
+        at += 1
+        if at + 1 < p.len() && p[at] == '-' && p[at + 1] != ']' {
+            at += 1
+            if p[at] == '\\' && at + 1 < p.len() { at += 1 }
+            if c >= low && c <= p[at] { hit = true }
+            at += 1
+        } else if c == low { hit = true }
+    }
+    if at >= p.len() { return .None }
+    at += 1
+    .Some(hit != not)
+}
+
+/// Whether `t` matches the pattern `p`. With `path`, only `**` goes past a slash.
+fn fits(p: [u8], t: [u8], path: bool) -> bool {
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < p.len() {
+        let c = p[i]
+        if c == '*' {
+            let from = i
+            while i < p.len() && p[i] == '*' { i += 1 }
+            let deep = !path
+            if path && i - from == 2 && (from == 0 || p[from - 1] == '/') && (i == p.len() || p[i] == '/') {
+                deep = true
+                // `**/` can also stand for no folder at all.
+                if i < p.len() && fits(p[i + 1..], t[k..], path) { return true }
+            }
+            if i == p.len() { return deep || std.bytes.find_byte(t, k, t.len(), '/') == t.len() }
+            for j in k..t.len() + 1 {
+                if fits(p[i..], t[j..], path) { return true }
+                if j < t.len() && t[j] == '/' && !deep { return false }
+            }
+            return false
+        }
+        if k >= t.len() { return false }
+        i += 1
+        if c == '?' { if path && t[k] == '/' { return false } } else if c == '[' {
+            let .Some(yes) = in_brackets(p, mut i, t[k]) else { return false }
+            if !yes || (path && t[k] == '/') { return false }
+        } else {
+            if c == '\\' {
+                if i >= p.len() { return false }
+                c = p[i]
+                i += 1
+            }
+            if c != t[k] { return false }
+        }
+        k += 1
+    }
+    k == t.len()
+}
+
+/// One pattern. `base` is the folder of its file, with a slash at the end.
+struct Rule { base: std.bytes.Bytes, text: std.bytes.Bytes, not: bool, folder: bool, name: bool }
+
+fn add_rules(d: [u8], base: [u8], mut to: Vec<Rule>) {
+    let at: u64 = 0
+    if d.starts_with(b"\xEF\xBB\xBF") { at = 3 }
+    while at < d.len() {
+        let end = line_end(d, at)
+        let line = d[at..end]
+        at = end + 1
+        if line.ends_with(b"\r") && end < d.len() { line = line[..line.len() - 1] }
+        if line.is_empty() || line[0] == '#' { continue }
+        while line.ends_with(b" ") {
+            // Every backslash before the space counts.
+            let n: u64 = 0
+            while n + 1 < line.len() && line[line.len() - 2 - n] == '\\' { n += 1 }
+            if n % 2 == 1 { break }
+            line = line[..line.len() - 1]
+        }
+        let not = line.starts_with(b"!")
+        if not { line = line[1..] }
+        let folder = line.ends_with(b"/")
+        if folder { line = line[..line.len() - 1] }
+        if line.is_empty() { continue }
+        let name = std.bytes.find_byte(line, 0, line.len(), '/') == line.len()
+        if line[0] == '/' { line = line[1..] }
+        to.push(Rule { base: joined([base]), text: joined([line]), not, folder, name })
+    }
+}
+
+/// What the rules say about `path`: ignored or not, or nothing.
+fn verdict(rules: Vec<Rule>, path: [u8], folder: bool) -> Option<bool> {
+    let k = rules.len()
+    while k > 0 {
+        k -= 1
+        let u = rules[k]
+        if (u.folder && !folder) || !path.starts_with(u.base) { continue }
+        if if u.name { fits(u.text, last_name(path), false) } else { fits(u.text, path[u.base.len()..], true) } { return .Some(!u.not) }
+    }
+    .None
+}
+
+/// Looks for files that the index doesn't know. `all` lists the files in unknown folders one by one.
+struct Hunt { rules: Vec<Rule>, all: bool, standard: bool, found: Vec<std.bytes.Bytes>, paths: Vec<std.bytes.Bytes> }
+
+fn Repo.hunt(r: Repo, x: Index, all: bool, standard: bool, paths: Vec<std.bytes.Bytes>) -> Vec<std.bytes.Bytes> needs { kit.Io } {
+    let h = Hunt { rules: [], all, standard, found: [], paths: [] }
+    for p in paths { h.paths.push(p.clone()) }
+    if standard {
+        let place: Option<std.bytes.Bytes> = .None
+        if r.setting(b"core.excludesfile") is .Some(p) { place = .Some(if p.starts_with(b"~/") { joined([env(b"HOME\0") ?? std.bytes.Bytes.new(), p[1..]]) } else { joined([p]) }) } else if env(b"XDG_CONFIG_HOME\0") is .Some(d) { place = .Some(joined([d, b"/git/ignore"])) } else if env(b"HOME\0") is .Some(d) { place = .Some(joined([d, b"/.config/git/ignore"])) }
+        if place is .Some(p) { if slurp(p) is .Some(d) { add_rules(d, b"", mut h.rules) } }
+        if slurp(joined([r.common, b"/info/exclude"])) is .Some(d) { add_rules(d, b"", mut h.rules) }
+    }
+    if r.miss_folder(x, h) { return [] }
+    let _ = r.enter(x, b"", false, false, mut h)
+    std.slice.sort_by(mut h.found, |a, b| ranked(a, b))
+    let list: Vec<std.bytes.Bytes> = []
+    for f in h.found { list.push(f.clone()) }
+    list
+}
+
+/// Tells, and returns true, if the folder that all paths have in common can't be read. As in the original, that only happens
+/// from the second level on, and if there is something at the first.
+fn Repo.miss_folder(r: Repo, x: Index, h: Hunt) -> bool needs { kit.Io } {
+    if h.paths.is_empty() { return false }
+    let n = h.paths[0].len()
+    for p in h.paths {
+        let k: u64 = 0
+        while k < std.num.min(n, p.len()) && p.byte(k) == h.paths[0].byte(k) { k += 1 }
+        n = k
+    }
+    let .Some(last) = std.bytes.rfind_byte(h.paths[0].view_range(0, n), '/') else { return false }
+    let path = h.paths[0].view_range(0, last + 1)
+    let first = std.bytes.find_byte(path, 0, path.len(), '/')
+    let top = joined([r.top, b"/", path[..first]])
+    let k = x.place(path[..first], 0)
+    if k < x.entries.len() && x.entries[k].path.view_of() == path[..first] { return false }
+    if first == last || path[..first] == b".git"[..] || !is_folder(top) || exists(joined([top, b"/.git"])) || verdict(h.rules, path[..first], true) == .Some(true) { return false }
+    r.try_folder(path)
+}
+
+/// Says so if the folder `path` can't be read.
+fn Repo.try_folder(r: Repo, path: [u8]) -> bool needs { kit.Io } {
+    let code: i32 = 0
+    try {
+        let _ = kit.Sys.close(kit.open(joined([r.top, b"/", path]), 0o2200000)?)
+    } catch {
+        std.os.Errno { code: c } => { code = c }
+    }
+    if code != 0 { warn_folder(path, code) }
+    code != 0
+}
+
+fn warn_folder(path: [u8], code: i32) needs { kit.Io } { say([b"warning: could not open directory '", path, b"': ", std.bytes.of_str(kit.reason(code)), b"\n"]) }
+
+/// Looks through the folder `base`. In an unknown folder, `probe` only asks whether there's anything.
+fn Repo.enter(r: Repo, x: Index, base: [u8], ignored: bool, probe: bool, mut h: Hunt) -> bool needs { kit.Io } {
+    let keep = h.rules.len()
+    let any = false
+    let st = std.sys.CStat { words: [0; 18] }
+    let kinds: Vec<u8> = []
+    let names = kinds_in(joined([r.top, b"/", base]), mut kinds)
+    if names.is_empty() { let _ = r.try_folder(base) }
+    if h.standard { for name in names { if name.view_of() == b".gitignore"[..] { if slurp(joined([r.top, b"/", base, name])) is .Some(d) { add_rules(d, base, mut h.rules) } } } }
+    for j in 0..names.len() {
+        let name = names[j].clone()
+        if any && probe { break }
+        if name.view_of() == b".git"[..] { continue }
+        let path = joined([base, name])
+        let kind = kinds[j].to_u32() << 12
+        if kind == 0 {
+            if !(try kit.Sys.lstat(joined([r.top, b"/", path, b"\0"]), mut st)).is_ok() { continue }
+            kind = std.sys.stat_mode(st).to_u32() & 0xF000
+        }
+        let folder = kind == 0x4000
+        if !folder && kind != 0x8000 && kind != 0xA000 { continue }
+        if !wanted(path, folder, h.paths) { continue }
+        let k = x.place(path, 0)
+        if k < x.entries.len() && x.entries[k].path.view_of() == path.view_of() { continue }
+        let drop = if verdict(h.rules, path, folder) is .Some(yes) { yes } else { ignored }
+        if ignored { drop = true }
+        if !folder {
+            if drop { continue }
+            any = true
+            if !probe { h.found.push(path) }
+            continue
+        }
+        let inner = joined([path, b"/"])
+        let j = x.place(inner, 0)
+        let known = j < x.entries.len() && x.entries[j].path.view_of().starts_with(inner)
+        if known {
+            let _ = r.enter(x, inner, drop, false, mut h)
+            continue
+        }
+        if drop { continue }
+        if is_repository(joined([r.top, b"/", inner, b".git"])) || follow_file(joined([r.top, b"/", inner, b".git"])).is_some() {
+            any = true
+            if !probe { h.found.push(inner) }
+            continue
+        }
+        // Only a part of the folder was asked for, so it's not listed as a whole.
+        let part = false
+        for p in h.paths { if p.len() > inner.len() && p.view_of().starts_with(inner) { part = true } }
+        if (h.all || part) && !probe { if r.enter(x, inner, false, false, mut h) { any = true } } else if r.enter(x, inner, false, true, mut h) {
+            any = true
+            if !probe { h.found.push(inner) }
+        }
+    }
+    h.rules.truncate(keep)
+    any
+}

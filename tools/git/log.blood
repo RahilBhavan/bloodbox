@@ -1,0 +1,834 @@
+/// Commands that print commits: `rev-list` and `log`.
+namespace git
+
+@derive(Eq, Copy)
+enum Shape { Hash, Oneline, Short, Medium, Full, Fuller, Reference, Raw, User }
+
+@derive(Eq, Copy)
+enum When { Usual, Iso, Strict, Rfc, Short, Raw, Unix, Relative }
+
+/// How commits are printed.
+struct Look {
+    shape: Shape
+    format: std.bytes.Bytes
+    /// Whether every commit ends with a line end, or there is only one between two.
+    ends: bool = true
+    log: bool = false
+    brief: bool = false
+    digits: u64 = 40
+    when: When = .Usual
+    /// Whether somebody asked for this way to print dates.
+    dated: bool = false
+    decorate: u8 = 0
+    parents: bool = false
+    sides: bool = false
+    stamp: bool = false
+    zero: bool = false
+    names: Vec<(Id, std.bytes.Bytes)>
+    people: Vec<Person>
+    now: u64 = 0
+}
+
+/// One line of `.mailmap`: what to print for whom.
+struct Person { name: std.bytes.Bytes, mail: std.bytes.Bytes, old_name: std.bytes.Bytes, old_mail: std.bytes.Bytes }
+
+/// The parts of a line such as `author A <a@b> 1700000000 +0100`.
+struct Signed { name: std.bytes.Bytes, mail: std.bytes.Bytes, time: u64, zone: i64, digits: std.bytes.Bytes }
+
+fn trim(t: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = t.len()
+    while from < to && (t[from] == ' ' || (t[from] >= 9 && t[from] <= 13)) { from += 1 }
+    while to > from && (t[to - 1] == ' ' || (t[to - 1] >= 9 && t[to - 1] <= 13)) { to -= 1 }
+    t[from..to]
+}
+
+fn signed(line: [u8]) -> Signed {
+    let open = std.bytes.find_byte(line, 0, line.len(), '<')
+    let close = std.bytes.rfind_byte(line, '>') ?? line.len()
+    let s = Signed { name: joined([trim(line[..open])]), mail: joined([if open < close { line[open + 1..close] } else { line[..0] }]), time: line_time(line), zone: 0, digits: joined([b"+0000"]) }
+    let space = std.bytes.rfind_byte(line, ' ') ?? 0
+    let zone = line[std.num.min(space + 1, line.len())..]
+    if zone.len() >= 5 && (zone[0] == '+' || zone[0] == '-') { if number(zone[1..]) is .Some(n) {
+        s.zone = if zone[0] == '-' { 0 - n.to_i64() } else { n.to_i64() }
+        s.digits = joined([zone])
+    } }
+    s
+}
+
+fn Repo.load_people(r: Repo, mut to: Vec<Person>) needs { kit.Io } {
+    if r.top.is_empty() || r.flag(b"log.mailmap") == .Some(false) { return }
+    let .Some(d) = slurp(joined([r.top, b"/.mailmap"])) else { return }
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = d.view_range(at, end)
+        at = end + 1
+        if line.is_empty() || line[0] == '#' { continue }
+        let a = std.bytes.find_byte(line, 0, line.len(), '<')
+        let b = std.bytes.find_byte(line, a, line.len(), '>')
+        if b == line.len() { continue }
+        let c = std.bytes.find_byte(line, b, line.len(), '<')
+        let e = std.bytes.find_byte(line, c, line.len(), '>')
+        let name = joined([trim(line[..a])])
+        let mail = joined([trim(line[a + 1..b])])
+        if e == line.len() { to.push(Person { name, mail: std.bytes.Bytes.new(), old_name: std.bytes.Bytes.new(), old_mail: mail }) } else { to.push(Person { name, mail, old_name: joined([trim(line[b + 1..c])]), old_mail: joined([trim(line[c + 1..e])]) }) }
+    }
+}
+
+/// Puts the name and address that `.mailmap` gives in place of those in `s`.
+fn renamed(mut s: Signed, people: Vec<Person>) {
+    if people.is_empty() { return }
+    let mail = lower(s.mail)
+    let name = lower(s.name)
+    for exact in [true, false] {
+        // Later lines add to earlier ones for the same person.
+        let new_name = std.bytes.Bytes.new()
+        let new_mail = std.bytes.Bytes.new()
+        let hit = false
+        for p in people {
+            if lower(p.old_mail).view_of() != mail.view_of() || p.old_name.is_empty() == exact { continue }
+            if exact && lower(p.old_name).view_of() != name.view_of() { continue }
+            hit = true
+            if !p.name.is_empty() { new_name = p.name.clone() }
+            if !p.mail.is_empty() { new_mail = p.mail.clone() }
+        }
+        if hit {
+            if !new_name.is_empty() { s.name = new_name }
+            if !new_mail.is_empty() { s.mail = new_mail }
+            return
+        }
+    }
+}
+
+const DAYS: [str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// Appends `x` with at least two digits.
+fn two(x: i64, mut to: std.bytes.Bytes) {
+    if x < 10 { to.push_byte('0') }
+    to.push_bytes(std.bytes.of_str("$x"))
+}
+
+fn plural(x: u64, unit: str, mut to: std.bytes.Bytes) { to.push_bytes(std.bytes.of_str("$x $unit${if x == 1 { "" } else { "s" }}")) }
+
+fn show_age(time: u64, now: u64, mut to: std.bytes.Bytes) {
+    if now < time {
+        to.push_bytes(b"in the future")
+        return
+    }
+    let d = now - time
+    if d < 90 { plural(d, "second", mut to) } else {
+        d = (d + 30) / 60
+        if d < 90 { plural(d, "minute", mut to) } else {
+            d = (d + 30) / 60
+            if d < 36 { plural(d, "hour", mut to) } else {
+                d = (d + 12) / 24
+                if d < 14 { plural(d, "day", mut to) } else if d < 70 { plural((d + 3) / 7, "week", mut to) } else if d < 365 { plural((d + 15) / 30, "month", mut to) } else if d < 1825 {
+                    let months = (d * 24 + 365) / 730
+                    plural(months / 12, "year", mut to)
+                    if months % 12 != 0 {
+                        to.push_bytes(b", ")
+                        plural(months % 12, "month", mut to)
+                    }
+                } else { plural((d + 183) / 365, "year", mut to) }
+            }
+        }
+    }
+    to.push_bytes(b" ago")
+}
+
+fn show_time(s: Signed, when: When, now: u64, mut to: std.bytes.Bytes) {
+    if when == .Unix || when == .Raw {
+        to.push_bytes(std.bytes.of_str("${s.time}"))
+        if when == .Raw {
+            to.push_byte(' ')
+            to.push_bytes(s.digits)
+        }
+        return
+    }
+    if when == .Relative { return show_age(s.time, now, mut to) }
+    let size = if s.zone < 0 { 0 - s.zone } else { s.zone }
+    let shift = (size / 100 * 60 + size % 100) * 60
+    let t = s.time.to_i64() + (if s.zone < 0 { 0 - shift } else { shift })
+    let day = if t >= 0 { t / 86400 } else { (t - 86399) / 86400 }
+    let clock = t - day * 86400
+    // Years that start in March have their leap day at the end.
+    let z = day + 719468
+    let era = z / 146097
+    let of_era = z - era * 146097
+    let year = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365
+    let of_year = of_era - (365 * year + year / 4 - year / 100)
+    let part = (5 * of_year + 2) / 153
+    let date = of_year - (153 * part + 2) / 5 + 1
+    let month = if part < 10 { part + 3 } else { part - 9 }
+    year += era * 400 + (if month <= 2 { 1 } else { 0 })
+    let name = DAYS[(((day % 7) + 7) % 7).to_u64()]
+    if when == .Usual || when == .Rfc {
+        to.push_bytes(std.bytes.of_str(name))
+        if when == .Rfc { to.push_bytes(std.bytes.of_str(", $date ${MONTHS[(month - 1).to_u64()]} $year ")) } else { to.push_bytes(std.bytes.of_str(" ${MONTHS[(month - 1).to_u64()]} $date ")) }
+    } else {
+        to.push_bytes(std.bytes.of_str("$year-"))
+        two(month, mut to)
+        to.push_byte('-')
+        two(date, mut to)
+        if when == .Short { return }
+        to.push_byte(if when == .Strict { 'T' } else { ' ' })
+    }
+    two(clock / 3600, mut to)
+    to.push_byte(':')
+    two(clock / 60 % 60, mut to)
+    to.push_byte(':')
+    two(clock % 60, mut to)
+    if when == .Usual { to.push_bytes(std.bytes.of_str(" $year")) }
+    if when == .Strict {
+        if s.zone == 0 { to.push_byte('Z') } else {
+            to.push_byte(if s.zone < 0 { '-' } else { '+' })
+            two(size / 100, mut to)
+            to.push_byte(':')
+            two(size % 100, mut to)
+        }
+        return
+    }
+    to.push_byte(' ')
+    to.push_byte(if s.zone < 0 { '-' } else { '+' })
+    two(size / 100, mut to)
+    two(size % 100, mut to)
+}
+
+/// Where the line at `at` ends, and where the next one starts.
+fn line_end(d: [u8], at: u64) -> u64 { std.bytes.find_byte(d, at, d.len(), '\n') }
+
+fn is_blank(t: [u8]) -> bool { trim(t).is_empty() }
+
+fn rtrim(t: [u8]) -> [u8] {
+    let to = t.len()
+    while to > 0 && (t[to - 1] == ' ' || (t[to - 1] >= 9 && t[to - 1] <= 13)) { to -= 1 }
+    t[..to]
+}
+
+/// Where the first line with text starts.
+fn skip_blank(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() {
+        let end = line_end(d, at)
+        if !is_blank(d[at..end]) { return at }
+        at = end + 1
+    }
+    d.len()
+}
+
+/// Appends the first paragraph as one line, and returns where it ends.
+fn subject(d: [u8], mut to: std.bytes.Bytes) -> u64 {
+    let at = skip_blank(d, 0)
+    let first = true
+    while at < d.len() {
+        let end = line_end(d, at)
+        if is_blank(d[at..end]) { return at }
+        if !first { to.push_byte(' ') }
+        first = false
+        to.push_bytes(rtrim(d[at..end]))
+        at = end + 1
+    }
+    d.len()
+}
+
+/// Appends a line with its tabs turned into spaces, up to the next multiple of eight.
+fn expanded(line: [u8], mut to: std.bytes.Bytes) {
+    let column: u64 = 0
+    for c in line {
+        if c == '\t' {
+            let n = 8 - column % 8
+            for _ in 0..n { to.push_byte(' ') }
+            column += n
+        } else {
+            to.push_byte(c)
+            if c & 0xC0 != 0x80 { column += 1 }
+        }
+    }
+}
+
+/// Appends the message, set in by four columns. With `short`, only its first paragraph.
+fn body(d: [u8], short: bool, tabs: bool, mut to: std.bytes.Bytes) {
+    let at = skip_blank(d, 0)
+    let gap: u64 = 0
+    while at < d.len() {
+        let end = line_end(d, at)
+        let line = rtrim(d[at..end])
+        at = end + 1
+        if line.is_empty() {
+            if short { break }
+            gap += 1
+            continue
+        }
+        for _ in 0..gap { to.push_bytes(b"    \n") }
+        gap = 0
+        to.push_bytes(b"    ")
+        if tabs { expanded(line, mut to) } else { to.push_bytes(line) }
+        to.push_byte('\n')
+    }
+}
+
+/// A subject as a file name.
+fn slug(t: [u8], mut to: std.bytes.Bytes) {
+    let start = to.len()
+    let gap = false
+    for k in 0..t.len() {
+        let c = t[k]
+        if is_letter(c) || is_digit(c) || c == '.' || c == '_' {
+            if gap && to.len() > start { to.push_byte('-') }
+            gap = false
+            if c == '.' && k + 1 < t.len() && t[k + 1] == '.' { continue }
+            to.push_byte(c)
+        } else { gap = true }
+    }
+    while to.len() > start && (to.byte(to.len() - 1) == '.' || to.byte(to.len() - 1) == '-') { to.truncate(to.len() - 1) }
+}
+
+/// Appends the names that lead to `id`.
+fn Look.names_of(l: Look, id: Id, before: str, end: str, mut to: std.bytes.Bytes) {
+    let first = true
+    for (x, name) in l.names {
+        if x != id { continue }
+        to.push_bytes(std.bytes.of_str(if first { before } else { ", " }))
+        to.push_bytes(name)
+        first = false
+    }
+    if !first { to.push_bytes(std.bytes.of_str(end)) }
+}
+
+/// Collects what names each commit has, in the order in which they are printed.
+fn Repo.load_names(mut r: Repo, mut l: Look, full: bool) needs { kit.Io } {
+    let refs = r.refs(b"refs/")
+    let current = r.branch()
+    let head = r.resolve(b"HEAD")
+    if head is .Some(x) {
+        let t = joined([b"HEAD"])
+        if current is .Some(b) {
+            t.push_bytes(b" -> ")
+            t.push_bytes(if full || !b.view_of().starts_with(b"refs/heads/") { b.view_of() } else { b.view_range(11, b.len()) })
+        }
+        l.names.push((x.id, t))
+    }
+    let k = refs.len()
+    while k > 0 {
+        k -= 1
+        let n = refs[k].name.view_of()
+        if current is .Some(b) { if b.view_of() == n { continue } }
+        let t = std.bytes.Bytes.new()
+        if n.starts_with(b"refs/tags/") {
+            t = joined([b"tag: ", if full { n } else { n[10..] }])
+        } else if n.starts_with(b"refs/heads/") { t = joined([if full { n } else { n[11..] }]) } else if n.starts_with(b"refs/remotes/") { t = joined([if full { n } else { n[13..] }]) } else if n == b"refs/stash"[..] { t = joined([n]) } else { continue }
+        l.names.push((refs[k].id, t.clone()))
+        if r.peel(refs[k].id, 0, b"") is .Some(to) { if to != refs[k].id { l.names.push((to, t)) } }
+    }
+}
+
+fn Repo.push_id(mut r: Repo, id: Id, digits: u64, mut to: std.bytes.Bytes) needs { kit.Io } { to.push_bytes(hex(id)[..if digits < 40 { r.unique(id, digits) } else { 40 }]) }
+
+/// Fills in a format of the caller's.
+fn Repo.fill(mut r: Repo, l: Look, n: Node, mark: u8, parents: Vec<Id>, d: [u8], mut to: std.bytes.Bytes) needs { kit.Io } fails { Trouble } {
+    let f = l.format.view_of()
+    let split = find_text(d, b"\n\n") ?? d.len()
+    let text = d[std.num.min(split + 2, d.len())..]
+    let usual = r.usual_digits()
+    let k: u64 = 0
+    while k < f.len() {
+        let c = f[k]
+        k += 1
+        if c != '%' || k >= f.len() {
+            to.push_byte(c)
+            continue
+        }
+        let modifier: u8 = 0
+        if f[k] == '+' || f[k] == '-' || f[k] == ' ' {
+            modifier = f[k]
+            k += 1
+            if k >= f.len() { break }
+        }
+        let back = k
+        let start = to.len()
+        let x = f[k]
+        k += 1
+        let known = true
+        if x == '%' && modifier == 0 { to.push_byte('%') } else if x == 'n' { to.push_byte('\n') } else if x == 'H' { r.push_id(n.id, 40, mut to) } else if x == 'h' { r.push_id(n.id, usual, mut to) } else if x == 'T' { r.push_id(n.tree, 40, mut to) } else if x == 't' { r.push_id(n.tree, usual, mut to) } else if x == 'P' || x == 'p' {
+            for j in 0..parents.len() {
+                if j > 0 { to.push_byte(' ') }
+                r.push_id(parents[j], if x == 'P' { 40 } else { usual }, mut to)
+            }
+        } else if x == 's' { let _ = subject(text, mut to) } else if x == 'f' {
+            let at = skip_blank(text, 0)
+            slug(text[at..std.num.max(at, line_end(text, at))], mut to)
+        } else if x == 'b' {
+            let t = std.bytes.Bytes.new()
+            let at = skip_blank(text, subject(text, mut t))
+            to.push_bytes(text[at..])
+        } else if x == 'B' { to.push_bytes(text) } else if x == 'd' { l.names_of(n.id, " (", ")", mut to) } else if x == 'D' { l.names_of(n.id, "", "", mut to) } else if x == 'm' { to.push_byte(mark) } else if x == 'e' {
+            if header(d[..split], b"encoding") is .Some(e) { to.push_bytes(e) }
+        } else if x == 'x' && k + 2 <= f.len() && unhex(f[k]) < 16 && unhex(f[k + 1]) < 16 {
+            to.push_byte(unhex(f[k]) * 16 + unhex(f[k + 1]))
+            k += 2
+        } else if (x == 'a' || x == 'c') && k < f.len() {
+            let y = f[k]
+            k += 1
+            let s = signed(header(d[..split], if x == 'a' { b"author"[..] } else { b"committer"[..] }) ?? b"")
+            if y == 'N' || y == 'E' || y == 'L' { renamed(mut s, l.people) }
+            if y == 'n' || y == 'N' { to.push_bytes(s.name) } else if y == 'e' || y == 'E' { to.push_bytes(s.mail) } else if y == 'l' || y == 'L' { to.push_bytes(s.mail.view_range(0, std.bytes.find_byte(s.mail, 0, s.mail.len(), '@'))) } else if y == 'd' { show_time(s, l.when, l.now, mut to) } else if y == 'D' { show_time(s, .Rfc, 0, mut to) } else if y == 'i' { show_time(s, .Iso, 0, mut to) } else if y == 'I' { show_time(s, .Strict, 0, mut to) } else if y == 't' { show_time(s, .Unix, 0, mut to) } else if y == 's' { show_time(s, .Short, 0, mut to) } else if y == 'r' { show_time(s, .Relative, l.now, mut to) } else {
+                k -= 1
+                known = false
+            }
+        } else if x == 'C' {
+            // Output never goes to a terminal in colour here, so colours that depend on that are left out.
+            let rest = f[k..]
+            let some = false
+            for name in ["red", "green", "blue", "reset"] { if after(rest, name).is_some() && !some {
+                k += name.len()
+                some = true
+            } }
+            if !some && !rest.is_empty() && rest[0] == '(' {
+                let close = std.bytes.find_byte(rest, 0, rest.len(), ')')
+                if rest.starts_with(b"(always") { fail refuse(b"colours") }
+                if close < rest.len() {
+                    k += close + 1
+                    some = true
+                }
+            }
+            known = some
+        } else if x == '<' || x == '>' || x == 'w' || x == 'G' || x == 'g' || x == 'N' || x == 'S' || x == '(' || (x >= '1' && x <= '9') { fail refuse(joined([b"format '%", [x], b"'"])) } else { known = false }
+        if !known {
+            // With such a character in between, what isn't known stands for itself.
+            if modifier != 0 { k = back } else { to.push_bytes([37, x]) }
+            continue
+        }
+        if modifier == '-' && to.len() == start { while to.len() > 0 && to.byte(to.len() - 1) == '\n' { to.truncate(to.len() - 1) } }
+        if (modifier == '+' || modifier == ' ') && to.len() > start {
+            let t = joined([to.view_range(start, to.len())])
+            to.truncate(start)
+            to.push_byte(if modifier == '+' { '\n' } else { ' ' })
+            to.push_bytes(t)
+        }
+    }
+}
+
+fn person_line(title: [u8], line: [u8], l: Look, mut to: std.bytes.Bytes) -> Signed {
+    let s = signed(line)
+    renamed(mut s, l.people)
+    to.push_bytes(title)
+    to.push_bytes(s.name)
+    to.push_bytes(b" <")
+    to.push_bytes(s.mail)
+    to.push_bytes(b">\n")
+    s
+}
+
+/// Appends one commit. `first` is whether nothing was printed before.
+fn Repo.show_commit(mut r: Repo, mut l: Look, mut g: Graph, k: u64, first: bool, mut to: std.bytes.Bytes) needs { kit.Io } fails { Trouble } {
+    let n = g.nodes[k]
+    let mark: u8 = if n.flags & HIDDEN != 0 { '-' } else if n.flags & LEFT != 0 { '<' } else { '>' }
+    let digits = if l.brief { if l.digits < 40 { l.digits } else { r.usual_digits() } } else { 40 }
+    let line: u8 = if l.zero { 0 } else { '\n' }
+    let user = l.shape == .User
+    if l.log && !first && !l.ends { to.push_byte(line) }
+    if l.log && !first && l.ends && !user && l.shape != .Oneline && l.shape != .Reference { to.push_byte(line) }
+    if l.stamp { to.push_bytes(std.bytes.of_str("${n.time} ")) }
+    let titled = if l.log { !user && l.shape != .Reference } else { true }
+    if titled {
+        if l.shape != .Oneline && l.shape != .Hash { to.push_bytes(b"commit ") }
+        if l.sides {
+            to.push_byte(mark)
+            if l.log { to.push_byte(' ') }
+        }
+        r.push_id(n.id, digits, mut to)
+        if l.parents { for j in 0..g.parents(k) {
+            to.push_byte(' ')
+            r.push_id(g.nodes[g.parent(k, j)].id, if l.log { digits } else { 40 }, mut to)
+        } }
+        if l.decorate > 0 { l.names_of(n.id, " (", ")", mut to) }
+        to.push_byte(if l.shape == .Oneline { ' ' } else { '\n' })
+    }
+    if l.shape == .Hash { return }
+    let own: Vec<u8> = []
+    if n.text > 0 { std.mem.swap(mut own, mut g.texts[(n.text - 1).to_u64()]) } else { own = r.need(n.id)?.data }
+    let d = own[..]
+    let list = parents(d)
+    if user || l.shape == .Reference {
+        let start = to.len()
+        if user {
+            let t = std.bytes.Bytes.new()
+            r.fill(l, n, mark, list, d, mut t)?
+            to.push_bytes(t)
+        } else {
+            r.push_id(n.id, r.usual_digits(), mut to)
+            to.push_bytes(b" (")
+            let _ = subject(d[std.num.min((find_text(d, b"\n\n") ?? d.len()) + 2, d.len())..], mut to)
+            to.push_bytes(b", ")
+            show_time(signed(header(d, b"author") ?? b""), if l.when == .Usual && !l.dated { .Short } else { l.when }, l.now, mut to)
+            to.push_byte(')')
+        }
+        if !user || (if l.log { l.ends && !l.format.is_empty() } else { to.len() > start }) { to.push_byte(line) }
+        return
+    }
+    let split = find_text(d, b"\n\n") ?? d.len()
+    if header(d[..split], b"encoding") is .Some(e) { if lower(e).view_of() != b"utf-8"[..] { fail refuse(joined([b"way to read text in ", e])) } }
+    let text = d[std.num.min(split + 2, d.len())..]
+    if l.shape == .Oneline {
+        let _ = subject(text, mut to)
+        to.push_byte(line)
+        return
+    }
+    if l.shape == .Raw {
+        let at: u64 = 0
+        while at < std.num.min(split + 1, d.len()) {
+            let end = line_end(d, at)
+            if !d[at..end].starts_with(b"encoding ") {
+                to.push_bytes(d[at..end])
+                to.push_byte('\n')
+            }
+            at = end + 1
+        }
+    } else {
+        if list.len() > 1 {
+            to.push_bytes(b"Merge:")
+            for p in list {
+                to.push_byte(' ')
+                r.push_id(p, r.usual_digits(), mut to)
+            }
+            to.push_byte('\n')
+        }
+        let a = header(d[..split], b"author") ?? b""
+        let c = header(d[..split], b"committer") ?? b""
+        if l.shape == .Fuller {
+            let s = person_line(b"Author:     ", a, l, mut to)
+            to.push_bytes(b"AuthorDate: ")
+            show_time(s, l.when, l.now, mut to)
+            to.push_byte('\n')
+            let e = person_line(b"Commit:     ", c, l, mut to)
+            to.push_bytes(b"CommitDate: ")
+            show_time(e, l.when, l.now, mut to)
+            to.push_byte('\n')
+        } else {
+            let s = person_line(b"Author: ", a, l, mut to)
+            if l.shape == .Full { let _ = person_line(b"Commit: ", c, l, mut to) }
+            if l.shape == .Medium {
+                to.push_bytes(b"Date:   ")
+                show_time(s, l.when, l.now, mut to)
+                to.push_byte('\n')
+            }
+        }
+    }
+    let start = to.len()
+    to.push_byte('\n')
+    body(text, l.shape == .Short, l.log && l.shape != .Short && l.shape != .Raw, mut to)
+    if to.len() == start + 1 { to.truncate(start) }
+    if !l.log { to.push_byte(line) }
+}
+
+fn shape_of(t: [u8], mut l: Look) -> bool {
+    if t.is_empty() || is(t, "medium") { l.shape = .Medium } else if is(t, "oneline") { l.shape = .Oneline } else if is(t, "short") { l.shape = .Short } else if is(t, "full") { l.shape = .Full } else if is(t, "fuller") { l.shape = .Fuller } else if is(t, "reference") { l.shape = .Reference } else if is(t, "raw") { l.shape = .Raw } else if after(t, "format:") is .Some(f) {
+        l.shape = .User
+        l.format = joined([f])
+        l.ends = false
+    } else if after(t, "tformat:") is .Some(f) {
+        l.shape = .User
+        l.format = joined([f])
+        l.ends = true
+    } else if std.bytes.find_byte(t, 0, t.len(), '%') < t.len() {
+        l.shape = .User
+        l.format = joined([t])
+        l.ends = true
+    } else { return false }
+    true
+}
+
+fn when_of(t: [u8]) -> When fails { Trouble } {
+    if is(t, "default") { .Usual } else if is(t, "iso") || is(t, "iso8601") { .Iso } else if is(t, "iso-strict") || is(t, "iso8601-strict") { .Strict } else if is(t, "rfc") || is(t, "rfc2822") { .Rfc } else if is(t, "short") { .Short } else if is(t, "raw") { .Raw } else if is(t, "unix") { .Unix } else if is(t, "relative") { .Relative } else {
+        for name in ["local", "human", "format", "auto", "default-", "iso-local", "iso8601-", "rfc-", "rfc2822-", "short-", "raw-", "unix-", "relative-"] { if after(t, name).is_some() { fail refuse(joined([b"date format '", t, b"'"])) } }
+        fail fatal(joined([b"unknown date format ", t]))
+    }
+}
+
+/// A time that was asked for: seconds, or so many units ago.
+fn moment(t: [u8], now: u64) -> u64 fails { Trouble } {
+    let v = if t.starts_with(b"@") { t[1..] } else { t }
+    if number(v) is .Some(n) { if n >= 100000000 || v.len() < t.len() { return n } }
+    let at: u64 = 0
+    while at < t.len() && is_digit(t[at]) { at += 1 }
+    if number(t[..at]) is .Some(n) { if at < t.len() && (t[at] == ' ' || t[at] == '.') && (t.ends_with(b" ago") || t.ends_with(b".ago")) {
+        let unit = t[at + 1..t.len() - 4]
+        if unit.ends_with(b"s") { unit = unit[..unit.len() - 1] }
+        let size: u64 = if is(unit, "second") { 1 } else if is(unit, "minute") { 60 } else if is(unit, "hour") { 3600 } else if is(unit, "day") { 86400 } else if is(unit, "week") { 604800 } else { 0 }
+        if size > 0 { return now - std.num.min(now, n * size) }
+    } }
+    fail refuse(joined([b"way to read the date '", t, b"'"]))
+}
+
+fn either(t: [u8], a: str, b: str) -> Option<[u8]> from { t } { if after(t, a) is .Some(v) { .Some(v) } else { after(t, b) } }
+
+fn count_of(t: [u8], name: str) -> u64 fails { Trouble } {
+    if t.starts_with(b"-") { if number(t[1..]).is_some() { return 0xFFFFFFFFFFFFFFFF } }
+    number(t) ?? fail fatal(joined([b"'", t, b"': not an integer"]))
+}
+
+/// Puts the commit that `id` leads to at the start of the walk.
+fn Repo.start_at(mut r: Repo, mut g: Graph, mut a: Walk, id: Id, t: [u8], flags: u32) needs { kit.Io } fails { Trouble } {
+    let .Some(c) = r.peel(id, COMMIT, b"") else {
+        if !r.store.has(id) { fail fatal(joined([b"bad object ", t])) }
+        // Trees and files have no history.
+        return
+    }
+    let n = g.place(c)
+    g.nodes[n].flags |= flags
+    if flags & HIDDEN != 0 {
+        g.nodes[n].flags |= BOTTOM
+        a.limited = true
+        a.alone = false
+    }
+    a.starts.push(n)
+}
+
+/// Takes `t` as a revision or a range. False if it's neither.
+fn Repo.take_revision(mut r: Repo, mut g: Graph, mut a: Walk, t: [u8], not: bool) -> bool needs { kit.Io } fails { Trouble } {
+    let shown: u32 = if not { HIDDEN } else { 0 }
+    let hidden: u32 = if not { 0 } else { HIDDEN }
+    if find_text(t, b"..") is .Some(k) { if t != b".."[..] {
+        let three = k + 2 < t.len() && t[k + 2] == '.'
+        let left = if k == 0 { b"HEAD"[..] } else { t[..k] }
+        let rest = t[k + (if three { 3 } else { 2 })..]
+        let right = if rest.is_empty() { b"HEAD"[..] } else { rest }
+        if r.parse(left)? is .Some(x) { if r.parse(right)? is .Some(y) {
+            if three {
+                let p = r.commit_named(left)?
+                let q = r.commit_named(right)?
+                r.start_at(mut g, mut a, p, left, shown | LEFT)?
+                r.start_at(mut g, mut a, q, right, shown)?
+                for b in r.bases_within(mut g, p, q)? { r.start_at(mut g, mut a, b, t, hidden)? }
+            } else {
+                r.start_at(mut g, mut a, x, left, hidden)?
+                r.start_at(mut g, mut a, y, right, shown)?
+            }
+            return true
+        } }
+    } }
+    let size = t.len()
+    if t.ends_with(b"^@") || t.ends_with(b"^!") || t.ends_with(b"^-") || (size > 3 && is_digit(t[size - 1]) && t[size - 2] == '-' && t[size - 3] == '^') {
+        let one = t[size - 1]
+        let base = if is_digit(one) { t[..size - 3] } else { t[..size - 2] }
+        if r.parse(base)? is .Some(id) {
+            let .Some(commit) = r.peel(id, COMMIT, base) else { return false }
+            let list = parents(r.need(commit)?.data)
+            r.walked.push(commit)
+            let only: u64 = if one == '-' { 1 } else if is_digit(one) { (one - '0').to_u64() } else { 0 }
+            if one != '@' && one != '!' && (only == 0 || only > list.len()) { return false }
+            for k in 0..list.len() { if only == 0 || k + 1 == only { r.start_at(mut g, mut a, list[k], t, if one == '@' { shown } else { hidden })? } }
+            if one != '@' { r.start_at(mut g, mut a, commit, t, shown)? }
+            return true
+        }
+    }
+    let hide = t.starts_with(b"^") && size > 1
+    let name = if hide { t[1..] } else { t }
+    if r.parse(name)? is .Some(id) {
+        r.start_at(mut g, mut a, id, name, if hide { hidden } else { shown })?
+        return true
+    }
+    false
+}
+
+fn given_hidden(g: Graph, a: Walk) -> bool {
+    for n in a.starts { if g.nodes[n].flags & HIDDEN != 0 { return true } }
+    false
+}
+
+/// Whether a revision could also be meant as a file. Only counts among the files.
+fn Repo.mixed_up(r: Repo, t: [u8]) -> bool needs { kit.Io } { !r.top.is_empty() && !r.within && r.on_disk(t) }
+
+fn Repo.on_disk(r: Repo, t: [u8]) -> bool needs { kit.Io } { !t.is_empty() && exists(if t.starts_with(b"/") { joined([t]) } else { joined([b"./", t]) }) }
+
+/// Reads the words from `k` on as paths.
+fn Repo.take_paths(r: Repo, w: Words, from: u64, checked: bool, mut to: Vec<std.bytes.Bytes>) needs { kit.Io } fails { Trouble } {
+    for k in from..w.count() {
+        let t = w.at(k)
+        if checked && !r.on_disk(t) { fail fatal(joined([t, b": no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally."])) }
+        for c in t { if c == '*' || c == '?' || c == '[' || c == '\\' { fail refuse(b"patterns for paths") } }
+        if t.starts_with(b":") { fail refuse(b"patterns for paths") }
+        let .Some(p) = tidy_path(r.prefix, t) else { fail fatal(joined([t, b": '", t, b"' is outside repository at '", r.top, b"'"])) }
+        // An empty one means everything.
+        if p.is_empty() {
+            to.clear()
+            return
+        }
+        to.push(p)
+    }
+}
+
+fn Repo.log(mut r: Repo, w: Words, mut out: kit.Out, log: bool) -> u8 needs { kit.Io } fails { Trouble } {
+    let a = Walk { starts: [], paths: [], authors: [] }
+    let g = Graph.new()
+    let clock: [i64; 1] = [0]
+    let now = std.num.max(kit.Sys.time(mut clock), 0).to_u64()
+    let l = Look { shape: if log { .Medium } else { .Hash }, format: std.bytes.Bytes.new(), names: [], people: [], log, now }
+    let count = false
+    let not = false
+    let given = false
+    let dashes = w.count()
+    let quiet = false
+    let k = w.count()
+    while k > 0 {
+        k -= 1
+        if is(w.at(k), "--") { dashes = k }
+    }
+    if log {
+        if r.setting(b"format.pretty") is .Some(t) { if !shape_of(t, mut l) { fail refuse(joined([b"format '", t, b"'"])) } }
+        if r.setting(b"log.date") is .Some(t) {
+            l.when = when_of(t)?
+            l.dated = true
+        }
+        l.brief = r.flag(b"log.abbrevcommit") == .Some(true)
+        if r.setting(b"log.decorate") is .Some(t) { l.decorate = if is(t, "full") { 2 } else if is(t, "short") || r.flag(b"log.decorate") == .Some(true) { 1 } else { 0 } }
+        if r.resolve(b"refs/notes/commits").is_some() { fail refuse(b"way to show notes") }
+    }
+    k = 0
+    while k < w.count() {
+        let t = w.at(k)
+        k += 1
+        if k - 1 == dashes { break }
+        if t.starts_with(b"-") && t.len() > 1 {
+            // Options that take the next word as well.
+            let v = joined([t])
+            for name in ["-n", "--max-count", "--skip", "--since", "--after", "--until", "--before", "--date", "--min-age", "--max-age"] { if is(t, name) {
+                if k >= w.count() { fail if t.len() == 2 { Trouble { message: joined([b"error: -n requires an argument"]), status: 128 } } else { fatal( joined([b"Option '", t[2..], b"' requires a value"])) } }
+                v = joined([if t.len() == 2 { b"--max-count"[..] } else { t }, b"=", w.at(k)])
+                k += 1
+                break
+            } }
+            let o = v.view_of()
+            if after(o, "--max-count=") is .Some(n) {
+                a.most = count_of(n, "")?
+                a.alone = false
+            } else if (o[1] == 'n' && o.len() > 2) || is_digit(o[1]) {
+                let from: u64 = if o[1] == 'n' { 2 } else { 1 }
+                a.most = count_of(o[from..], "")?
+                a.alone = false
+            } else if after(o, "--skip=") is .Some(n) { a.skip = count_of(n, "")? } else if either(o, "--since=", "--after=") is .Some(n) {
+                a.since = moment(n, now)?
+                a.limited = true
+            } else if after(o, "--max-age=") is .Some(n) {
+                a.since = count_of(n, "")?
+                a.limited = true
+            } else if either(o, "--until=", "--before=") is .Some(n) {
+                a.until = moment(n, now)?
+                a.limited = true
+            } else if after(o, "--min-age=") is .Some(n) {
+                a.until = count_of(n, "")?
+                a.limited = true
+            } else if is(o, "--all") || is(o, "--branches") || is(o, "--tags") || is(o, "--remotes") {
+                given = true
+                let start = if is(o, "--all") { b"refs/"[..] } else if is(o, "--branches") { b"refs/heads/"[..] } else if is(o, "--tags") { b"refs/tags/"[..] } else { b"refs/remotes/"[..] }
+                for x in r.refs(start) { r.start_at(mut g, mut a, x.id, x.name, if not { HIDDEN } else { 0 })? }
+                if is(o, "--all") { 
+                    if r.resolve(b"HEAD") is .Some(x) { r.start_at(mut g, mut a, x.id, b"HEAD", if not { HIDDEN } else { 0 })? }
+                    for id in r.other_heads() { r.start_at(mut g, mut a, id, b"HEAD", if not { HIDDEN } else { 0 })? }
+                }
+            } else if is(o, "--not") { not = !not } else if is(o, "--first-parent") { a.first_parent = true } else if is(o, "--merges") { a.least_parents = 2 } else if is(o, "--no-merges") { a.most_parents = 1 } else if after(o, "--min-parents=") is .Some(n) { a.least_parents = count_of(n, "")? } else if after(o, "--max-parents=") is .Some(n) { a.most_parents = count_of(n, "")? } else if is(o, "--no-min-parents") { a.least_parents = 0 } else if is(o, "--no-max-parents") { a.most_parents = 0xFFFFFFFF } else if is(o, "--reverse") { a.reverse = !a.reverse } else if is(o, "--topo-order") {
+                a.topo = true
+                a.by_date = false
+                a.limited = true
+            } else if is(o, "--date-order") {
+                a.by_date = true
+                a.limited = true
+            } else if is(o, "--full-history") { a.full = true } else if is(o, "--no-walk") || is(o, "--no-walk=sorted") { a.alone = true } else if is(o, "--parents") { l.parents = true } else if is(o, "--left-right") {
+                l.sides = true
+                a.limited = true
+            } else if is(o, "--count") && !log { count = true } else if is(o, "--quiet") && !log { quiet = true } else if is(o, "--timestamp") && !log { l.stamp = true } else if is(o, "--oneline") {
+                l.shape = .Oneline
+                l.brief = true
+            } else if either(o, "--pretty=", "--format=") is .Some(f) {
+                if !shape_of(f, mut l) {
+                    if o[2] == 'f' && f.is_empty() { l.shape = .User } else { fail if r.setting(joined([b"pretty.", f])).is_some() || is(f, "email") || is(f, "mboxrd") { refuse(joined([b"format '", f, b"'"])) } else { fatal(joined([b"invalid --pretty format: ", f])) } }
+                }
+                if o[2] == 'f' && f.is_empty() {
+                    l.shape = .User
+                    l.format.clear()
+                    l.ends = true
+                }
+            } else if is(o, "--pretty") { l.shape = .Medium } else if is(o, "--abbrev-commit") { l.brief = true } else if is(o, "--no-abbrev-commit") { l.brief = false } else if is(o, "--abbrev") { l.digits = 40 } else if after(o, "--abbrev=") is .Some(n) {
+                l.digits = std.num.min(std.num.max(count_of(n, "")?, 4), 40)
+                r.digits = l.digits
+            } else if after(o, "--date=") is .Some(f) {
+                l.when = when_of(f)?
+                l.dated = true
+            } else if is(o, "--decorate") || is(o, "--decorate=short") { l.decorate = 1 } else if is(o, "--decorate=full") { l.decorate = 2 } else if is(o, "--no-decorate") || is(o, "--decorate=no") || is(o, "--decorate=auto") { l.decorate = 0 } else if is(o, "--no-patch") || is(o, "-s") || is(o, "--no-color") || is(o, "--no-notes") || is(o, "--no-show-signature") { continue } else { fail refuse(joined([b"option '", o, b"' for '", if log { b"log"[..] } else { b"rev-list"[..] }, b"'"])) }
+            continue
+        }
+        let why: Option<Trouble> = .None
+        let good = false
+        try { good = r.take_revision(mut g, mut a, t, not)? } catch {
+            e => {
+                if e.at_once || dashes < w.count() { fail e }
+                why = .Some(e)
+            }
+        }
+        if good {
+            given = true
+            r.know_walked(mut g)?
+            if dashes == w.count() && r.mixed_up(t) { fail fatal(joined([b"ambiguous argument '", t, b"': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"])) }
+            continue
+        }
+        if dashes < w.count() || t.starts_with(b"^") { fail fatal(joined([b"bad revision '", t, b"'"])) }
+        if !r.on_disk(t) {
+            if why is .Some(e) { fail e }
+            let _ = r.parse(t)?
+            fail unknown_name(t)
+        }
+        k -= 1
+        break
+    }
+    r.take_paths(w, k, dashes == w.count(), mut a.paths)?
+    if a.starts.is_empty() && !given {
+        if !log { fail refuse(b"use of 'rev-list' without a revision") }
+        if r.resolve(b"HEAD") is .Some(x) { r.start_at(mut g, mut a, x.id, b"HEAD", 0)? } else {
+            let b = r.branch() ?? joined([b"refs/heads/HEAD"])
+            fail fatal(joined([b"your current branch '", b.view_range(if b.view_of().starts_with(b"refs/heads/") { 11 } else { 0 }, b.len()), b"' does not have any commits yet"]))
+        }
+    }
+    if l.parents && !a.paths.is_empty() { fail refuse(b"way to combine '--parents' with paths") }
+    if a.alone && (!a.paths.is_empty() || (not || given_hidden(g, a))) { fail refuse(b"way to combine '--no-walk' with paths or hidden commits") }
+    let wants = l.shape == .User && (kit_find(l.format, b"%d") || kit_find(l.format, b"%D") || kit_find(l.format, b"%+d") || kit_find(l.format, b"%-d") || kit_find(l.format, b"% d") || kit_find(l.format, b"%+D") || kit_find(l.format, b"%-D") || kit_find(l.format, b"% D"))
+    if wants || (l.decorate > 0 && l.shape != .User) { r.load_names(mut l, l.decorate == 2) }
+    if l.shape != .Hash && l.shape != .Oneline { r.load_people(mut l.people) }
+    g.keep = l.shape != .Hash && !count && !quiet
+    let m = r.begin(mut g, a)?
+    let text = std.bytes.Bytes.new()
+    let first = true
+    let sides: [u64; 2] = [0, 0]
+    let order: Vec<u64> = []
+    loop {
+        let .Some(n) = r.step(mut g, a, mut m)? else { break }
+        if quiet && !count { continue }
+        if a.reverse && !count {
+            order.push(n)
+            continue
+        }
+        if count {
+            sides[if g.nodes[n].flags & LEFT != 0 { 0 } else { 1 }] += 1
+            continue
+        }
+        r.show_commit(mut l, mut g, n, first, mut text)?
+        first = false
+        if text.len() > 32768 {
+            out.push(text)
+            text.clear()
+        }
+    }
+    while !order.is_empty() {
+        let n = order.pop() ?? 0
+        r.show_commit(mut l, mut g, n, first, mut text)?
+        first = false
+        if text.len() > 32768 {
+            out.push(text)
+            text.clear()
+        }
+    }
+    out.push(text)
+    if count { out.push(std.bytes.of_str(if l.sides { "${sides[0]}\t${sides[1]}\n" } else { "${sides[0] + sides[1]}\n" })) }
+    0
+}
