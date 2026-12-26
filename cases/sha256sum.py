@@ -50,7 +50,7 @@ def PREPARE(folder):
 
 CHECKS = [['-c','valid','short'], ['-c','short','valid'], [], ['-','-','|plain.txt'], ['--','-dash.txt'], ['-b','missing','folder','plain.txt'],
           ['--binary','--text','plain.txt'], ['--text','--tag'], ['--tag','-b'], ['-zc'], ['-bc'],
-          ['-ct'], ['--tag','-c'], ['--bad'], ['-x'], ['--st'], ['--zero=yes'], ['>full'],
+          ['-ct'], ['--tag','-c'], ['--bad'], ['-x'], ['--st'], ['--zero=yes'], ['--help=x'], ['--version=x'], ['>full'],
           ['-cw','|plain.txt'], ['-c','dash','<plain.txt'], ['-c','valid','wrong','tagged'],
           ['--check','--strict','--quiet','--status','--warn','--ignore-missing','combined']]
 CHECKS += [['-t','--tag','--ignore-missing'], ['-cz','--tag','-bt'], ['--tag','-t','-b'],
