@@ -1,0 +1,133 @@
+/// Decimal digits, least significant first. A value is the integer in digits times ten to the power scale.
+/// Keep exact digits until rounding to the 64 significant bits of the original's extended precision.
+namespace kit
+
+pub struct Decimal {
+    digits: Vec<u8>
+    scale: i64 = 0
+}
+
+pub fn Decimal.times(mut a: Decimal, factor: u64, extra: u64) {
+    let carry = extra
+    for k in 0..a.digits.len() {
+        carry += a.digits[k].to_u64() * factor
+        a.digits[k] = (carry % 10).to_u8()
+        carry /= 10
+    }
+    while carry != 0 {
+        a.digits.push((carry % 10).to_u8())
+        carry /= 10
+    }
+}
+
+/// Multiplication by a negative power of two uses 5/10 for each half.
+pub fn Decimal.shift(mut a: Decimal, bits: i64) {
+    let left = bits
+    while left > 0 {
+        let n = if left > 59 { 59 } else { left }
+        a.times(1u64 << n.to_u64(), 0)
+        left -= n
+    }
+    while left < 0 {
+        let factor: u64 = 1
+        while left < 0 && factor < 100000000000000000 {
+            factor *= 5
+            a.scale -= 1
+            left += 1
+        }
+        a.times(factor, 0)
+    }
+}
+
+pub fn Decimal.point(a: Decimal) -> i64 { a.digits.len().to_i64() + a.scale }
+
+pub fn Decimal.at(a: Decimal, index: i64) -> u8 {
+    if index < 0 || index >= a.digits.len().to_i64() { 0 } else { a.digits[a.digits.len() - 1 - index.to_u64()] }
+}
+
+pub fn Decimal.below(a: Decimal, boundary: [u8]) -> bool {
+    if a.point() != boundary.len().to_i64() { return a.point() < boundary.len().to_i64() }
+    for k in 0..boundary.len() {
+        let c = a.at(k.to_i64()) + '0'
+        if c != boundary[k] { return c < boundary[k] }
+    }
+    false
+}
+
+pub fn Decimal.tail(a: Decimal, from: i64) -> bool {
+    let k = from
+    while k < a.digits.len().to_i64() {
+        if a.at(k) != 0 { return true }
+        k += 1
+    }
+    false
+}
+
+pub fn Decimal.up(a: Decimal, keep: i64) -> bool {
+    let c = a.at(keep)
+    c > 5 || (c == 5 && (a.at(keep - 1) & 1 != 0 || a.tail(keep + 1)))
+}
+
+/// Round once, ties to even. Carrying past the first digit changes the exponent for %g.
+pub fn Decimal.round(mut a: Decimal, keep: i64) {
+    if keep >= a.digits.len().to_i64() { return }
+    let more = a.up(keep)
+    if keep <= 0 {
+        a.scale = a.point() - keep
+        a.digits.clear()
+        if more { a.digits.push(1) }
+        return
+    }
+    let cut = a.digits.len() - keep.to_u64()
+    let carry: u8 = if more { 1 } else { 0 }
+    for k in 0..keep.to_u64() {
+        let n = a.digits[k + cut] + carry
+        a.digits[k] = n % 10
+        carry = n / 10
+    }
+    a.digits.truncate(keep.to_u64())
+    if carry > 0 { a.digits.push(1) }
+    a.scale += cut.to_i64()
+}
+
+pub fn decimal_exponent(mut s: std.bytes.Bytes, c: u8, n: i64) {
+    s.push_byte(c)
+    s.push_byte(if n < 0 { '-' } else { '+' })
+    let mag = if n < 0 { 0 - n } else { n }
+    if mag < 10 && (c | 32) == 'e' { s.push_byte('0') }
+    s.push_u64(mag.to_u64())
+}
+
+pub fn decimal_text(mut s: std.bytes.Bytes, code: u8, places: u64, alternate: bool, bits: u64, power: i64) {
+    let a = Decimal { digits: [] }
+    a.times(1, bits)
+    if bits != 0 { a.shift(power) }
+    let precision: i64 = places.to_i64()
+    let kind = code | 32
+    if kind == 'g' && precision == 0 { precision = 1 }
+    let keep = if kind == 'f' { a.point() + precision } else if kind == 'e' { precision + 1 } else { precision }
+    a.round(keep)
+    let point: i64 = if a.digits.is_empty() { 1 } else { a.point() }
+    let scientific = kind == 'e' || (kind == 'g' && (point <= -4 || point > precision))
+    let before = if scientific { 1 } else { point }
+    if kind == 'g' {
+        precision -= before
+        if !alternate {
+            if precision > a.digits.len().to_i64() - before { precision = a.digits.len().to_i64() - before }
+            while precision > 0 && a.at(before + precision - 1) == 0 { precision -= 1 }
+        }
+    }
+    if before <= 0 { s.push_byte('0') }
+    let k: i64 = 0
+    while k < before {
+        s.push_byte('0' + a.at(k))
+        k += 1
+    }
+    if precision > 0 || alternate { s.push_byte('.') }
+    k = 0
+    while k < precision {
+        s.push_byte('0' + a.at(before + k))
+        k += 1
+    }
+    if scientific { decimal_exponent(mut s, if code < 'a' { 'E' } else { 'e' }, point - 1) }
+}

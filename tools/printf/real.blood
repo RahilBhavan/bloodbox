@@ -1,72 +1,4 @@
-/// Decimal digits, least significant first. A value is the integer in digits times ten to the power scale.
-/// Keep exact digits until rounding to the 64 significant bits of the original's extended precision.
 namespace printf
-
-struct Decimal {
-    digits: Vec<u8>
-    scale: i64 = 0
-}
-
-fn Decimal.times(mut a: Decimal, factor: u64, extra: u64) {
-    let carry = extra
-    for k in 0..a.digits.len() {
-        carry += a.digits[k].to_u64() * factor
-        a.digits[k] = (carry % 10).to_u8()
-        carry /= 10
-    }
-    while carry != 0 {
-        a.digits.push((carry % 10).to_u8())
-        carry /= 10
-    }
-}
-
-/// Multiplication by a negative power of two uses 5/10 for each half.
-fn Decimal.shift(mut a: Decimal, bits: i64) {
-    let left = bits
-    while left > 0 {
-        let n = if left > 59 { 59 } else { left }
-        a.times(1u64 << n.to_u64(), 0)
-        left -= n
-    }
-    while left < 0 {
-        let factor: u64 = 1
-        while left < 0 && factor < 100000000000000000 {
-            factor *= 5
-            a.scale -= 1
-            left += 1
-        }
-        a.times(factor, 0)
-    }
-}
-
-fn Decimal.point(a: Decimal) -> i64 { a.digits.len().to_i64() + a.scale }
-
-fn Decimal.at(a: Decimal, index: i64) -> u8 {
-    if index < 0 || index >= a.digits.len().to_i64() { 0 } else { a.digits[a.digits.len() - 1 - index.to_u64()] }
-}
-
-fn Decimal.below(a: Decimal, boundary: [u8]) -> bool {
-    if a.point() != boundary.len().to_i64() { return a.point() < boundary.len().to_i64() }
-    for k in 0..boundary.len() {
-        let c = a.at(k.to_i64()) + '0'
-        if c != boundary[k] { return c < boundary[k] }
-    }
-    false
-}
-
-fn Decimal.tail(a: Decimal, from: i64) -> bool {
-    let k = from
-    while k < a.digits.len().to_i64() {
-        if a.at(k) != 0 { return true }
-        k += 1
-    }
-    false
-}
-
-fn Decimal.up(a: Decimal, keep: i64) -> bool {
-    let c = a.at(keep)
-    c > 5 || (c == 5 && (a.at(keep - 1) & 1 != 0 || a.tail(keep + 1)))
-}
 
 struct Real {
     negative: bool = false
@@ -76,7 +8,7 @@ struct Real {
     range: bool = false
 }
 
-fn Decimal.binary(mut a: Decimal, offset: i64) -> Real {
+fn binary(mut a: kit.Decimal, offset: i64) -> Real {
     let x = Real {}
     if a.digits.is_empty() { return x }
     // Start within a few shifts of [2^63,2^64), then compare with the exact boundaries.
@@ -131,7 +63,7 @@ fn parse_real(d: [u8]) -> (Real, u64) {
     let seen = false
     let point = false
     let scale: i64 = 0
-    let a = Decimal { digits: [] }
+    let a = kit.Decimal { digits: [] }
     let omitted: i64 = 0
     let sticky = false
     while at < d.len() {
@@ -176,14 +108,14 @@ fn parse_real(d: [u8]) -> (Real, u64) {
         a.scale = scale
         scale = 0
     }
-    (a.binary(scale), at)
+    (binary(mut a, scale), at)
 }
 
 fn Printer.read_real(mut p: Printer, d: [u8]) -> Real needs { kit.Io } {
     if p.character(d) is .Some(c) {
-        let a = Decimal { digits: [] }
+        let a = kit.Decimal { digits: [] }
         a.times(1, c)
-        return a.binary(0)
+        return binary(mut a, 0)
     }
     let (neg, start) = sign(d)
     let (x, used) = parse_real(d[start..])
@@ -192,70 +124,6 @@ fn Printer.read_real(mut p: Printer, d: [u8]) -> Real needs { kit.Io } {
     else if start + used < d.len() { p.problem(d, "value not completely converted") }
     x.negative = neg && used > 0
     x
-}
-
-/// Round once, ties to even. Carrying past the first digit changes the exponent for %g.
-fn Decimal.round(mut a: Decimal, keep: i64) {
-    if keep >= a.digits.len().to_i64() { return }
-    let more = a.up(keep)
-    if keep <= 0 {
-        a.scale = a.point() - keep
-        a.digits.clear()
-        if more { a.digits.push(1) }
-        return
-    }
-    let cut = a.digits.len() - keep.to_u64()
-    let carry: u8 = if more { 1 } else { 0 }
-    for k in 0..keep.to_u64() {
-        let n = a.digits[k + cut] + carry
-        a.digits[k] = n % 10
-        carry = n / 10
-    }
-    a.digits.truncate(keep.to_u64())
-    if carry > 0 { a.digits.push(1) }
-    a.scale += cut.to_i64()
-}
-
-fn exponent(mut s: std.bytes.Bytes, c: u8, n: i64) {
-    s.push_byte(c)
-    s.push_byte(if n < 0 { '-' } else { '+' })
-    let mag = if n < 0 { 0 - n } else { n }
-    if mag < 10 && (c | 32) == 'e' { s.push_byte('0') }
-    s.push_u64(mag.to_u64())
-}
-
-fn decimal_text(mut s: std.bytes.Bytes, f: Field, x: Real) {
-    let a = Decimal { digits: [] }
-    a.times(1, x.bits)
-    if x.bits != 0 { a.shift(x.power) }
-    let precision: i64 = if f.precise { f.precision.to_i64() } else { 6 }
-    let kind = f.kind | 32
-    if kind == 'g' && precision == 0 { precision = 1 }
-    let keep = if kind == 'f' { a.point() + precision } else if kind == 'e' { precision + 1 } else { precision }
-    a.round(keep)
-    let point: i64 = if a.digits.is_empty() { 1 } else { a.point() }
-    let scientific = kind == 'e' || (kind == 'g' && (point <= -4 || point > precision))
-    let before = if scientific { 1 } else { point }
-    if kind == 'g' {
-        precision -= before
-        if !f.alternate {
-            if precision > a.digits.len().to_i64() - before { precision = a.digits.len().to_i64() - before }
-            while precision > 0 && a.at(before + precision - 1) == 0 { precision -= 1 }
-        }
-    }
-    if before <= 0 { s.push_byte('0') }
-    let k: i64 = 0
-    while k < before {
-        s.push_byte('0' + a.at(k))
-        k += 1
-    }
-    if precision > 0 || f.alternate { s.push_byte('.') }
-    k = 0
-    while k < precision {
-        s.push_byte('0' + a.at(before + k))
-        k += 1
-    }
-    if scientific { exponent(mut s, if f.kind < 'a' { 'E' } else { 'e' }, point - 1) }
 }
 
 fn hexadecimal(mut s: std.bytes.Bytes, f: Field, x: Real) {
@@ -283,7 +151,7 @@ fn hexadecimal(mut s: std.bytes.Bytes, f: Field, x: Real) {
         bits <<= 4
         s.push_byte(hex(bits >> 60, upper))
     }
-    exponent(mut s, if upper { 'P' } else { 'p' }, power)
+    kit.decimal_exponent(mut s, if upper { 'P' } else { 'p' }, power)
 }
 
 fn Printer.real(mut p: Printer, field: Field, d: [u8], given: bool) needs { kit.Io } {
@@ -310,7 +178,7 @@ fn Printer.real(mut p: Printer, field: Field, d: [u8], given: bool) needs { kit.
         lead[len + 1] = if f.kind == 'A' { 'X' } else { 'x' }
         len += 2
         hexadecimal(mut s, f, x)
-    } else { decimal_text(mut s, f, x) }
+    } else { kit.decimal_text(mut s, f.kind, if f.precise { f.precision } else { 6 }, f.alternate, x.bits, x.power) }
     if f.local_digits && x.special == 0 {
         // The C locale has empty alternative digits for floating conversions.
         // Width is counted before substitution, including zero padding.
