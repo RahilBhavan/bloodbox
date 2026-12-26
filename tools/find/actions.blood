@@ -83,7 +83,7 @@ fn check_format(d: [u8]) needs { kit.Io } {
             at += 1
             while at < d.len() && ((d[at] >= '0' && d[at] <= '9') || d[at] == '-' || d[at] == '+' || d[at] == '#' || d[at] == ' ' || d[at] == '.') { at += 1 }
             if at == d.len() { die(b"error: % at end of format string") }
-            let codes = b"%pPfHhdyYlsmbkiDnUGMACTugact"
+            let codes = b"%pPfHhdyYlsmbkiDnUGMACTugactFS"
             if std.bytes.find_byte(codes, 0, codes.len(), d[at]) == codes.len() {
                 kit.complain(message("warning: unrecognized format directive `%", d[at..at + 1], "'"))
             }
@@ -199,6 +199,11 @@ fn Walk.show(mut w: Walk, n: Node, d: [u8], parent: i32, name: [u8], path: [u8],
             'y' => field.push_byte(t),
             'Y' => field.push_byte(if t == 'l' { other_kind(parent, name, false) } else { t }),
             'l' => { if t == 'l' { field.push_bytes(link_text(path)) } }
+            'F' => w.fs(st.words[0].to_u64(), mut field),
+            'S' => {
+                sparse(mut field, st.words[8], std.sys.stat_size(st), limit)
+                limit = std.u64.MAX
+            }
             's' => field.push_u64(std.sys.stat_size(st).to_u64()),
             'i' => field.push_u64(st.words[1].to_u64()),
             'D' => field.push_u64(st.words[0].to_u64()),

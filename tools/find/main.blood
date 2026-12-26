@@ -1,6 +1,6 @@
 /// find [-HLP] [-Olevel] [PATH...] [EXPRESSION] in the C locale.
 /// Supports !, parentheses, AND, OR, comma, depth limits, -xdev, -follow, -files0-from,
-/// name/path/link globs, basic and extended regexes, type, permissions, access, size,
+/// name/path/link globs, basic and extended regexes, type, -fstype, permissions, access, size,
 /// inode, link count, local owners, times, -samefile, -empty, -prune, -quit,
 /// print, -ls, -fls and file output, -exec, -execdir, -ok, -okdir and -delete. Unknown predicates are errors.
 namespace find
@@ -36,6 +36,7 @@ const DELETE: u8 = 28
 const EXEC: u8 = 29
 const UNKNOWN_OWNER: u8 = 30
 const LIST: u8 = 31
+const FSTYPE: u8 = 32
 const HERE: i32 = -100
 
 @derive(Copy)

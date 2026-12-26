@@ -129,7 +129,10 @@ fn Plan.primary(mut p: Plan, text: [u8], token: kit.Span) -> u64 needs { kit.Io 
     p.previous = token
     let n = Node {}
     if d == b"-true"[..] || d == b"-noleaf"[..] || d == b"-nowarn"[..] { return p.add(n) }
-    if d.len() == 8 && d.starts_with(b"-newer") {
+    if d == b"-fstype"[..] {
+        n.kind = FSTYPE
+        n.arg = p.argument(d)
+    } else if d.len() == 8 && d.starts_with(b"-newer") {
         let arg = p.argument(d)
         n = p.reference(d, arg.of(text))
     } else if d == b"-nouser"[..] || d == b"-nogroup"[..] {

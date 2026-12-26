@@ -10,6 +10,9 @@ struct Walk {
     users: std.bytes.Bytes = std.bytes.Bytes.new()
     groups: std.bytes.Bytes = std.bytes.Bytes.new()
     zone: Option<kit.Zone> = .None
+    device: u64 = std.u64.MAX
+    mounts: std.bytes.Bytes = std.bytes.Bytes.new()
+    fsname: std.bytes.Bytes = std.bytes.Bytes.new()
     matcher: kit.Matcher
     pending: Vec<std.bytes.Bytes> = []
 }
@@ -215,6 +218,11 @@ fn Walk.eval(mut w: Walk, p: Plan, text: [u8], i: u64, parent: i32, name: [u8], 
         GID => n.accept(std.sys.stat_gid(st).to_u64()),
         SAME => (st.words[0], st.words[1]) == (n.seconds, n.nanos),
         NEWER => (st.words[n.left], st.words[n.left + 1]) > (n.seconds, n.nanos),
+        FSTYPE => {
+            let tmp = std.bytes.Bytes.new()
+            w.fs(st.words[0].to_u64(), mut tmp)
+            tmp.view_of() == arg
+        }
         UNKNOWN_OWNER => {
             let tmp = std.bytes.Bytes.new()
             !w.owner(n.fold, st, mut tmp)

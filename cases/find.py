@@ -15,6 +15,8 @@ def PREPARE(folder):
                        ('space name', b'no newline'), ('line\nbreak', b''), ('.hidden/.a', b'abc')]:
         with open(p('tree/'+name), 'wb') as out:
             out.write(data)
+    with open(p('tree/sparse'), 'wb') as out:
+        out.truncate(1048576)
     os.chmod(p('tree/a.txt'), 0o751)
     os.link(p('tree/a.txt'), p('tree/hard'))
     os.mkfifo(p('tree/pipe'))
@@ -28,7 +30,7 @@ def PREPARE(folder):
         out.write(b'tree/sub\0tree/link\0')
 
 
-TESTS = [['-name','*.txt'], ['-iname','*.txt'], ['-name','[a-z]*'], ['-name','[[:upper:]]*'],
+TESTS = [['-fstype','tmpfs'], ['-fstype','unknown'], ['-name','*.txt'], ['-iname','*.txt'], ['-name','[a-z]*'], ['-name','[[:upper:]]*'],
          ['-path','*/sub/*'], ['-iwholename','*B.TXT'], ['-lname','*'], ['-ilname','A*'],
          ['-type','f,d'], ['-type','p'], ['-xtype','l'], ['-xtype','d'], ['-empty'],
          ['-perm','751'], ['-perm','/111'], ['-perm','-u+r'], ['-links','+1'], ['-size','0c'],
@@ -37,7 +39,7 @@ TESTS = [['-name','*.txt'], ['-iname','*.txt'], ['-name','[a-z]*'], ['-name','[[
          ['-user','root'], ['-group','root'], ['-nouser'], ['-nogroup'], ['-uid','+1'],
          ['-newermt','@1'], ['-newerct','@1'], ['-newermm','tree/a.txt'], ['-mtime','+10'], ['-mmin','-60'], ['-true'], ['-false'], ['-regex','.*[.]txt'],
          ['-iregex','.*[.]TXT'], ['-type','l'], ['-type','d'], ['-type','f']]
-FORMATS = ['%#m %04m %+d %05d %.4m %.1d %08s %-6d\\n', '%t|%TY-%Tm-%Td %TH:%TM:%TS|%T+|%Ts|%TF|%TN|%Tz|%u|%g\\n', '%p\\n', '%P:%H:%f:%h:%d:%y:%Y:%l\\n', '%m %M %s %b %k %i %n %D %U %G\\n',
+FORMATS = ['%F:%S:%10S:%.2S\\n', '%#m %04m %+d %05d %.4m %.1d %08s %-6d\\n', '%t|%TY-%Tm-%Td %TH:%TM:%TS|%T+|%Ts|%TF|%TN|%Tz|%u|%g\\n', '%p\\n', '%P:%H:%f:%h:%d:%y:%Y:%l\\n', '%m %M %s %b %k %i %n %D %U %G\\n',
            '%10s %-14f %.3p %%\\t%p\\0', '%p\\cend', '%T@ %C@\\n']
 CHECKS = [[], ['.'], ['tree/'], ['tree','missing','tree/a.txt'], ['missing'], ['tree/a.txt/'],
           ['tree','-ls'], ['-files0-from','invalid-roots'], ['tree','-exec','echo','x{}','{}','+'],

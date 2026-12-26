@@ -1,0 +1,99 @@
+namespace find
+
+// Match the device number rather than a pathname. Bind mounts may have several names.
+fn filesystem(table: [u8], dev: u64, mut out: std.bytes.Bytes) {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000)
+    let minor = (dev & 255) | ((dev >> 12) & 0xffffff00)
+    let key = std.bytes.Bytes.new()
+    key.push_u64(major)
+    key.push_byte(':')
+    key.push_u64(minor)
+    let at: u64 = 0
+    while at < table.len() {
+        let end = std.bytes.find_byte(table, at, table.len(), 10)
+        let k = at
+        for _ in 0..2u64 { k = std.num.min(std.bytes.find_byte(table, k, end, ' ') + 1, end) }
+        if table[k..std.bytes.find_byte(table, k, end, ' ')] == key.view_of() {
+            while k + 3 < end {
+                if table[k..k + 3] == b" - "[..] {
+                    k += 3
+                    out.push_bytes(table[k..std.bytes.find_byte(table, k, end, ' ')])
+                    return
+                }
+                k += 1
+            }
+        }
+        at = end + 1
+    }
+    out.push_str("unknown")
+}
+
+fn Walk.fs(mut w: Walk, dev: u64, mut out: std.bytes.Bytes) needs { kit.Io } {
+    if dev != w.device {
+        if w.mounts.is_empty() { w.mounts = read_table(b"/proc/self/mountinfo") }
+        w.device = dev
+        w.fsname.clear()
+        filesystem(w.mounts, dev, mut w.fsname)
+    }
+    out.push_bytes(w.fsname)
+}
+
+// %S uses the general floating-point format, with six significant digits by default.
+fn sparse(mut out: std.bytes.Bytes, blocks: i64, size: i64, limit: u64) {
+    if size == 0 {
+        out.push_byte('1')
+        return
+    }
+    if blocks == 0 {
+        out.push_byte('0')
+        return
+    }
+    let count = if limit == std.u64.MAX { 6u64 } else { std.num.max(1u64, std.num.min(limit, 15u64)) }
+    let x = blocks.to_f64() * 512.0 / size.to_f64()
+    let power: i64 = 0
+    while x < 1.0 { x *= 10.0
+        power -= 1
+    }
+    while x >= 10.0 { x /= 10.0
+        power += 1
+    }
+    let scale: u64 = 1
+    for _ in 1..count { scale *= 10 }
+    x *= scale.to_f64()
+    let n = x.to_u64()
+    let remainder = x - n.to_f64()
+    if remainder > 0.5 || (remainder == 0.5 && n % 2 == 1) { n += 1 }
+    if n == scale * 10 {
+        n = scale
+        power += 1
+    }
+    let digits = std.bytes.Bytes.new()
+    digits.push_u64(n)
+    let end = digits.len()
+    while end > 1 && digits.byte(end - 1) == '0' { end -= 1 }
+    let exp = power < -4 || power >= count.to_i64()
+    let point = if exp { 1i64 } else { power + 1 }
+    if point <= 0 {
+        out.push_str("0.")
+        for _ in point..0 { out.push_byte('0') }
+        out.push_bytes(digits.view_range(0, end))
+    } else {
+        for k in 0..std.num.max(point.to_u64(), end) {
+            if k == point.to_u64() { out.push_byte('.') }
+            out.push_byte(if k < end { digits.byte(k) } else { '0' })
+        }
+    }
+    if exp {
+        out.push_byte('e')
+        out.push_byte(if power < 0 { '-' } else { '+' })
+        let mag = if power < 0 { 0 - power } else { power }
+        if mag < 10 { out.push_byte('0') }
+        out.push_i64(mag)
+    }
+}
+
+test "mount type follows the device field, including high minor bits" {
+    let out = std.bytes.Bytes.new()
+    filesystem(b"1 0 0:4 / / rw - tmpfs none rw\n2 1 8:257 / /dir ro shared:1 - ext4 disk ro\n", 0x100801, mut out)
+    assert out.view_of() == b"ext4"[..]
+}
