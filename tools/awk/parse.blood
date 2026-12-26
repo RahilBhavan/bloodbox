@@ -46,6 +46,8 @@ const RECORD: u8 = 170
 const BEGINFILE: u8 = 171
 const ENDFILE: u8 = 172
 const RETURN: u8 = 173
+const APPEND: u8 = 174
+const GETLINE: u8 = 175
 
 @derive(Copy)
 struct Node {
@@ -71,6 +73,7 @@ struct Program {
     functions: Vec<Function> = []
     op: u8 = 0
     line: u64 = 1
+    printing: bool = false
     phase: u8 = RECORD
     start: u64 = 0
     at: u64 = 0
@@ -158,8 +161,8 @@ fn Program.scan(mut p: Program, src: [u8]) needs { kit.Io } {
         k += 1
     } else if k < src.len() {
         let pair = src[k - 1..k + 1]
-        let pairs = ["||","&&","==","!=","<=",">=","!~","+=","-=","*=","/=","%=","^=","++","--","**"]
-        let codes = [OR,AND,EQ,NE,LE,GE,UNMATCH,ADD,SUB,MUL,DIV,MOD,POWER,INC,DEC,'^']
+        let pairs = ["||","&&","==","!=","<=",">=","!~","+=","-=","*=","/=","%=","^=","++","--","**",">>"]
+        let codes = [OR,AND,EQ,NE,LE,GE,UNMATCH,ADD,SUB,MUL,DIV,MOD,POWER,INC,DEC,'^',APPEND]
         for i in 0..pairs.len() {
             if pair == std.bytes.of_str(pairs[i]).view_of() {
                 p.op = codes[i]
@@ -244,7 +247,10 @@ fn Program.prefix(mut p: Program, src: [u8]) -> u64 needs { kit.Io } {
     if op != '(' && op != QUOTED && op != LITERAL && op != ID && op != '$' && op != '+' && op != '-' && op != '!' && op != INC && op != DEC { p.syntax(src) }
     p.scan(src)
     if op == '(' {
+        let old = p.printing
+        p.printing = false
         let first = p.list(src)
+        p.printing = old
         p.expect(src, ')')
         if p.nodes[first].next != 0 { return p.node(Node { op: ',', a: first }) }
         return first
@@ -255,6 +261,11 @@ fn Program.prefix(mut p: Program, src: [u8]) -> u64 needs { kit.Io } {
     }
     if op == ID {
         let word = src[start..end]
+        if word == b"getline"[..] {
+            let dest = if p.op == ID || p.op == '$' { p.prefix(src) } else { 0u64 }
+            let file = if p.eat(src, '<') { p.expr(src, 8) } else { 0u64 }
+            return p.node(Node { op: GETLINE, a: dest, b: file })
+        }
         let name = p.intern(word)
         if p.eat(src, '[') {
             let key = p.list(src)
@@ -263,8 +274,11 @@ fn Program.prefix(mut p: Program, src: [u8]) -> u64 needs { kit.Io } {
         }
         if p.op == '(' && (p.start == end || builtin(word)) {
             p.scan(src)
+            let old = p.printing
+            p.printing = false
             let args = if p.op == ')' { 0u64 } else { p.list(src) }
             p.expect(src, ')')
+            p.printing = old
             return p.node(Node { op: CALL, a: name, b: args })
         }
         if word == b"length"[..] { return p.node(Node { op: CALL, a: name }) }
@@ -283,6 +297,7 @@ fn Program.expr(mut p: Program, src: [u8], min: u8) -> u64 needs { kit.Io } {
     loop {
         let op = p.op
         if op == ID || op == LITERAL || op == QUOTED || op == '$' || op == '(' || op == '!' { op = CAT }
+        if op == '>' && p.printing { break }
         let power = precedence(op)
         if power < min { break }
         if op != CAT { p.scan(src) }
@@ -394,9 +409,17 @@ fn Program.statement(mut p: Program, src: [u8]) -> u64 needs { kit.Io } {
         let a: u64 = 0
         if !boundary(p.op) {
             if op == PRINT || op == FORMAT {
-                a = p.list(src)
+                p.printing = true
+                if p.op != '>' && p.op != APPEND { a = p.list(src) }
+                p.printing = false
                 if p.nodes[a].op == ',' { a = p.nodes[a].a }
             } else if op == DELETE || op == RETURN || op == EXIT { a = p.expr(src, 1) }
+        }
+        if (op == PRINT || op == FORMAT) && (p.op == '>' || p.op == APPEND) {
+            let mode = p.op
+            p.scan(src)
+            let file = p.expr(src, 1)
+            return p.node(Node { op, a, b: file, c: mode.to_u64() })
         }
         return p.node(Node { op, a })
     }

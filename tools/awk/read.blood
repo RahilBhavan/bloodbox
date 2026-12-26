@@ -1,103 +1,236 @@
 namespace awk
 
-fn Run.file(mut r: Run, p: Program, name: [u8], index: u64) -> u8 needs { Effects } {
-    r.vars[FILENAME] = string(name)
-    r.vars[ARGIND] = num(index.to_f64())
-    r.vars[FNR] = num(0.0)
-    let fd: i32 = 0
-    try {
-        if name != b"-"[..] { fd = kit.open(name, 0)? }
-        defer { if fd != 0 { let _ = kit.Sys.close(fd) } }
-        let st = std.sys.stat_of(0, 0)
-        let _ = std.os.Libc.fstat(fd, mut st)?
-        if std.sys.stat_mode(st).to_u32() & 0xf000 == 0x4000 {
-            let m = kit.phrase_plain("warning: command line argument `", name)
-            m.push_str("' is a directory: skipped")
-            kit.complain(m)
-            return 0
+struct Reader {
+    fd: i32
+    name: std.bytes.Bytes = std.bytes.Bytes.new()
+    tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0
+    eof: bool = false
+}
+
+struct Writer { fd: i32, name: std.bytes.Bytes }
+
+fn Run.redirect(mut r: Run, name: [u8], append: bool, data: [u8]) needs { kit.Io } {
+    if name.is_empty() { r.fatal(b"expression for `>' redirection has null string value") }
+    let fd: i32 = -1
+    for writer in r.writers {
+        if writer.fd >= 0 && writer.name.view_of() == name { fd = writer.fd
+            break
         }
+    }
+    try {
+        if fd < 0 {
+            let path = kit.phrase_plain("", name)
+            path.push_byte(0)
+            fd = kit.Sys.open(path, if append { 0o2002101 } else { 0o2001101 }, 0o666)?
+            r.writers.push(Writer { fd, name: kit.phrase_plain("", name) })
+        }
+        kit.write_all(fd, data)?
+    } catch { std.os.Errno { code } => {
+        let m = kit.phrase_plain("cannot redirect to `", name)
+        m.push_str("': ")
+        m.push_str(kit.reason(code))
+        r.fatal(m)
+    } }
+}
+
+fn Run.close(mut r: Run, name: [u8]) -> Value needs { kit.Io } {
+    let found = false
+    for k in 0..r.writers.len() {
+        if r.writers[k].fd >= 0 && r.writers[k].name.view_of() == name {
+            let _ = kit.Sys.close(r.writers[k].fd)
+            r.writers[k].fd = -1
+            found = true
+        }
+    }
+    for k in 1..r.readers.len() {
+        if r.readers[k].fd >= 0 && r.readers[k].name.view_of() == name {
+            let _ = kit.Sys.close(r.readers[k].fd)
+            r.readers[k] = Reader { fd: -1 }
+            found = true
+        }
+    }
+    if !found { r.vars[ERRNO] = string(b"close of redirection that was never opened") }
+    num(if found { 0.0 } else { -1.0 })
+}
+
+fn Run.end_file(mut r: Run, p: Program) -> u8 needs { Effects } {
+    if !r.active { return 0 }
+    r.active = false
+    let fd = r.readers[0].fd
+    if fd > 0 { let _ = kit.Sys.close(fd) }
+    r.readers[0] = Reader { fd: -1 }
+    r.phase(p, ENDFILE)
+}
+
+fn Run.open_next(mut r: Run, p: Program) -> bool needs { Effects } {
+    loop {
+        let name = std.bytes.Bytes.new()
+        let index: u64 = 0
+        if r.operand < r.operand_ids.len() && (r.operand + 1).to_f64() < r.vars[ARGC].number() {
+            r.operand += 1
+            index = r.operand
+            let key = num(index.to_f64()).text()
+            let .Some(i) = r.arrays[ARGV].lookup(key) else { continue }
+            name = r.arrays[ARGV].entries[i].value.text()
+            if name.is_empty() { continue }
+            if r.operand_ids[index - 1] is .Some(id) {
+                if assignment(name) is .Some(eq) {
+                    r.vars[id] = input(unescape(name.view_range(eq + 1, name.len())))
+                    continue
+                }
+            }
+        } else if !r.any { name.push_byte('-') }
+        else { return false }
+        r.any = true
+        r.vars[FILENAME] = string(name)
+        r.vars[ARGIND] = num(index.to_f64())
+        r.vars[FNR] = num(0.0)
+        let fd: i32 = 0
+        try {
+            if name.view_of() != b"-"[..] { fd = kit.open(name, 0)? }
+            let st = std.sys.stat_of(0, 0)
+            let _ = std.os.Libc.fstat(fd, mut st)?
+            if std.sys.stat_mode(st).to_u32() & 0xf000 == 0x4000 {
+                let m = kit.phrase_plain("warning: command line argument `", name)
+                m.push_str("' is a directory: skipped")
+                kit.complain(m)
+                if fd != 0 { let _ = kit.Sys.close(fd) }
+                continue
+            }
+        } catch { std.os.Errno { code } => {
+            r.out.flush()
+            file_error(name, false, code, r.line)
+        } }
+        r.readers[0] = Reader { fd }
+        r.active = true
         for rule in p.rules {
             if rule.phase == BEGINFILE { r.record(b"")
                 break
             }
         }
         let flow = r.phase(p, BEGINFILE)
-        if flow != 0 { return flow }
-        let result = r.records(p, fd)?
-        if result == EXIT { return EXIT }
-        r.phase(p, ENDFILE)
+        if flow == EXIT { return false }
+        if flow == NEXT_FILE {
+            if fd > 0 { let _ = kit.Sys.close(fd) }
+            r.active = false
+            continue
+        }
+        return true
+    }
+    false
+}
+
+fn Run.advance(mut r: Run, p: Program, dest: Place) -> i32 needs { Effects } {
+    loop {
+        if !r.active && !r.open_next(p) { return 0 }
+        try {
+            if r.take_record(0, dest)? { return 1 }
+        } catch { std.os.Errno { code } => {
+            r.fatal(kit.phrase_plain("error reading input: ", kit.reason(code)))
+            return -1
+        } }
+        if r.end_file(p) == EXIT { return 0 }
+    }
+    0
+}
+
+fn Run.getline(mut r: Run, p: Program, n: Node) -> Value needs { Effects } {
+    let dest = if n.a == 0 { Place { kind: '$', index: 0 } } else { r.place(p, n.a) }
+    if n.b == 0 { return num(r.advance(p, dest).to_f64()) }
+    let name = r.eval(p, n.b).text()
+    let index = r.readers.len()
+    for k in 1..r.readers.len() {
+        if r.readers[k].fd >= 0 && r.readers[k].name.view_of() == name.view_of() {
+            index = k
+            break
+        }
+    }
+    try {
+        if index == r.readers.len() {
+            let fd = kit.open(name, 0x80000)?
+            r.readers.push(Reader { name, fd })
+        }
+        boolean(r.take_record(index, dest)?)
     } catch { std.os.Errno { code } => {
-        r.out.flush()
-        file_error(name, false, code, r.line)
-        0
+        r.vars[ERRNO] = string(kit.reason(code))
+        num(-1.0)
     } }
 }
 
-fn Run.records(mut r: Run, p: Program, fd: i32) -> u8 needs { Effects } fails { std.os.Errno } {
-    let buf: [u8; 32768] = [0; 32768]
-    let tail = std.bytes.Bytes.new()
-    let at: u64 = 0
-    let eof = false
-    let scanned: u64 = 0
+fn Run.take_record(mut r: Run, stream: u64, dest: Place) -> bool needs { kit.Io } fails { std.os.Errno } {
+    let rs = r.vars[RS].text()
+    let index = if rs.len() > 1 { r.pattern(rs) } else { 0u64 }
+    let record = std.bytes.Bytes.new()
+    let terminator = std.bytes.Bytes.new()
+    if !r.readers[stream].next(rs, mut r.patterns, index, mut record, mut terminator)? { return false }
+    r.vars[RT] = Value { kind: STRING, data: terminator }
+    if stream == 0 {
+        r.vars[NR] = num(r.vars[NR].number() + 1.0)
+        r.vars[FNR] = num(r.vars[FNR].number() + 1.0)
+    }
+    if dest.kind == '$' && dest.index == 0 { r.record(record) }
+    else { r.set(dest, input(record)) }
+    true
+}
+
+fn Reader.next(mut reader: Reader, rs: [u8], mut patterns: Vec<Pattern>, index: u64, mut record: std.bytes.Bytes, mut terminator: std.bytes.Bytes) -> bool needs { kit.Io } fails { std.os.Errno } {
+    let at = reader.at
+    let scanned = at
     loop {
-        let rs = r.vars[RS].text()
-        let size = tail.len()
+        let size = reader.tail.len()
         let end = size
         let after = size
         let ready = false
         if rs.len() == 1 {
-            end = std.bytes.find_byte(tail, std.num.max(at, scanned), size, rs.byte(0))
+            end = std.bytes.find_byte(reader.tail, std.num.max(at, scanned), size, rs[0])
             if end < size { ready = true
                 after = end + 1
             }
         } else if rs.is_empty() {
-            while at < size && tail.byte(at) == 10 { at += 1 }
+            while at < size && reader.tail.byte(at) == 10 { at += 1 }
             let i = at
             while i + 1 < size {
-                if tail.byte(i) == 10 && tail.byte(i + 1) == 10 {
+                if reader.tail.byte(i) == 10 && reader.tail.byte(i + 1) == 10 {
                     end = i
                     after = i + 2
-                    while after < size && tail.byte(after) == 10 { after += 1 }
-                    ready = after < size || eof
+                    while after < size && reader.tail.byte(after) == 10 { after += 1 }
+                    ready = after < size || reader.eof
                     break
                 }
                 i += 1
             }
-            if eof && end == size && at < size && tail.byte(size - 1) == 10 { end -= 1 }
+            if reader.eof && end == size && at < size && reader.tail.byte(size - 1) == 10 { end -= 1 }
         } else if at < size {
-            let index = r.pattern(rs)
             let i = at
             while i < size {
-                let .Some(m) = r.patterns[index].find(tail, i) else { break }
+                let .Some(m) = patterns[index].find(reader.tail, i) else { break }
                 if m.from == m.to { i = m.to + 1
                     continue
                 }
                 end = m.from
                 after = m.to
-                ready = after < size || eof
+                ready = after < size || reader.eof
                 break
             }
         }
-        if !ready && !eof {
+        if !ready && !reader.eof {
             if at > 0 {
-                tail = kit.phrase_plain("", tail.view_range(at, size))
+                reader.tail = kit.phrase_plain("", reader.tail.view_range(at, size))
                 at = 0
             }
-            scanned = tail.len()
-            let got = kit.read(fd, mut buf)?
-            if got == 0 { eof = true }
-            else { tail.push_bytes(buf[..got]) }
+            scanned = reader.tail.len()
+            let buf: [u8; 32768] = [0; 32768]
+            let got = kit.read(reader.fd, mut buf)?
+            if got == 0 { reader.eof = true }
+            else { reader.tail.push_bytes(buf[..got]) }
             continue
         }
-        if at >= size { break }
-        r.vars[RT] = string(tail.view_range(end, after))
-        r.vars[NR] = num(r.vars[NR].number() + 1.0)
-        r.vars[FNR] = num(r.vars[FNR].number() + 1.0)
-        r.record(tail.view_range(at, end))
-        at = after
-        scanned = at
-        let flow = r.phase(p, RECORD)
-        if flow == EXIT || flow == NEXT_FILE { return flow }
+        if at >= size { return false }
+        record.push_bytes(reader.tail.view_range(at, end))
+        terminator.push_bytes(reader.tail.view_range(end, after))
+        reader.at = after
+        return true
     }
-    0
+    false
 }

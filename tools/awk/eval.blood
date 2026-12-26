@@ -110,6 +110,7 @@ fn Run.eval(mut r: Run, p: Program, k: u64) -> Value needs { Effects } {
             boolean(r.patterns[index].find(r.fields[0].data, 0).is_some())
         }
         CALL => r.call(p, n),
+        GETLINE => r.getline(p, n),
         '!' => boolean(!r.eval(p, n.a).yes()),
         NEG => num(0.0 - r.eval(p, n.a).number()),
         POS => num(r.eval(p, n.a).number()),
@@ -226,21 +227,25 @@ fn Run.exec(mut r: Run, p: Program, k: u64) -> u8 needs { Effects } {
                 }
             } else { stop(b"invalid delete target", 1) }
         }
-        PRINT => {
-            let i = n.a
-            if i == 0 { r.out.push(r.fields[0].data) }
-            while i != 0 {
-                let v = r.eval(p, i)
-                if i != n.a { r.out.push(r.vars[OFS].text()) }
-                let shown = r.convert(v, OFMT)
-                r.out.push(shown)
-                i = p.nodes[i].next
+        PRINT | FORMAT => {
+            let output = std.bytes.Bytes.new()
+            if n.op == FORMAT { output = r.format(p, n.a) }
+            else {
+                let i = n.a
+                if i == 0 { output.push_bytes(r.fields[0].data) }
+                while i != 0 {
+                    let v = r.eval(p, i)
+                    if i != n.a { output.push_bytes(r.vars[OFS].text()) }
+                    output.push_bytes(r.convert(v, OFMT))
+                    i = p.nodes[i].next
+                }
+                output.push_bytes(r.vars[ORS].text())
             }
-            r.out.push(r.vars[ORS].text())
-        }
-        FORMAT => {
-            let b = r.format(p, n.a)
-            r.out.push(b)
+            if n.b == 0 { r.out.push(output) }
+            else {
+                let name = r.eval(p, n.b).text()
+                r.redirect(name, n.c == APPEND.to_u64(), output)
+            }
         }
         _ => { let _ = r.eval(p, k) }
     }

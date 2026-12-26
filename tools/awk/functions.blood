@@ -78,6 +78,18 @@ fn Run.call(mut r: Run, p: Program, n: Node) -> Value needs { Effects } {
     if word == b"sub"[..] || word == b"gsub"[..] { return r.replace(p, a, word[0] == 'g') }
     if !builtin(word) { return r.user_call(p, n) }
     let v = if a == 0 { r.fields[0].clone() } else { r.eval(p, a) }
+    if word == b"close"[..] { return r.close(v.text()) }
+    if word == b"fflush"[..] {
+        r.out.flush()
+        if a == 0 || v.text().is_empty() { return num(0.0) }
+        for w in r.writers { if w.fd >= 0 && w.name.view_of() == v.text().view_of() { return num(0.0) } }
+        let msg = location(r.line)
+        msg.push_str("warning: fflush: `")
+        msg.push_bytes(v.text())
+        msg.push_str("' is not an open file, pipe or co-process")
+        kit.complain(msg)
+        return num(-1.0)
+    }
     if word == b"length"[..] {
         if p.nodes[a].op == ID && !r.arrays[p.nodes[a].a].slots.is_empty() {
             return num(r.arrays[p.nodes[a].a].count.to_f64())

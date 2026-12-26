@@ -121,3 +121,38 @@ def random_case(rng):
 
 
 BENCH = [['{{s+=NF}} END{{print s}}', '{text}'], ['{{print $1}}', '{text}'], ['/error/ {{print NR,$0}}', '{text}']]
+
+CHECKS += [
+    ['BEGIN{while((getline x)>0)print x,NR,FNR,NF,FILENAME} END{print NR}', 'plain.txt','empty.txt','rows'],
+    ['BEGIN{getline; print NR,FILENAME,NF,$0} {print NR,$0}', 'plain.txt'],
+    ['{getline x; print $0,x,NR,FNR,NF}', 'plain.txt','rows'],
+    ['BEGIN{while((getline x < "rows")>0) print x,NR,FNR,RT; print close("rows"),close("rows"),ERRNO}'],
+    ['BEGIN{getline < "plain.txt";print NR,FNR,NF,$1}'],
+    ['BEGIN{print(getline x < "missing"),ERRNO}'],
+    ['BEGIN{print "x"; print fflush()}'],
+    ['BEGIN{print fflush("bad");print ERRNO}'],
+    ['BEGIN{print 1 > "x/no"}'], ['BEGIN{print 1 > ""}'],
+    ['BEGIN{print (5>2), (2<1), (3>=1)}'],
+    ['BEGIN{print "first"} {print NR,$0; if(NR==2)nextfile} END{print NR}', 'plain.txt','rows'],
+]
+
+
+def redirected(source):
+    def play(command, folder):
+        import subprocess
+        with open(os.path.join(folder, 'out'), 'wb') as target:
+            target.write(b'old\n')
+        p = subprocess.run([*command, source], cwd=folder, input=b'a 1\nb 2\na 3\n',
+                           capture_output=True, timeout=10, env={'LC_ALL':'C','PATH':'/usr/bin'})
+        with open(os.path.join(folder, 'out'), 'rb') as target:
+            return p.returncode, p.stdout + b'\0' + target.read(), p.stderr
+    play.about = source
+    return play
+
+
+SCENARIOS = [redirected(code) for code in [
+    'BEGIN{print 1 > "out"; print 2 > "out"; print close("out"), close("out"), ERRNO}',
+    '{printf "%d:%s\\n", NR, $1 >> "out"}',
+    '{print $2 > "out"} END{print fflush("out"); close("out"); while(getline x < "out") print x}',
+    'BEGIN{print "one" > "out"; close("out"); print "two" > "out"}',
+]]

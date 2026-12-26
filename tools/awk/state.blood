@@ -18,9 +18,10 @@ const RT: u64 = 14
 const IGNORECASE: u64 = 15
 const OFMT: u64 = 16
 const CONVFMT: u64 = 17
+const ERRNO: u64 = 18
 
 fn Program.special(mut p: Program) {
-    for word in ["FS","OFS","RS","ORS","NF","NR","FNR","FILENAME","ARGIND","ARGC","ARGV","RSTART","RLENGTH","SUBSEP","RT","IGNORECASE","OFMT","CONVFMT"] {
+    for word in ["FS","OFS","RS","ORS","NF","NR","FNR","FILENAME","ARGIND","ARGC","ARGV","RSTART","RLENGTH","SUBSEP","RT","IGNORECASE","OFMT","CONVFMT","ERRNO"] {
         let _ = p.intern(word)
     }
 }
@@ -97,6 +98,12 @@ struct Run {
     ranges: Vec<bool> = []
     patterns: Vec<Pattern> = []
     out: Output
+    readers: Vec<Reader> = []
+    writers: Vec<Writer> = []
+    operand_ids: Vec<Option<u64>> = []
+    operand: u64 = 0
+    any: bool = false
+    active: bool = false
     line: u64 = 0
     flow: u8 = 0
     status: u8 = 0

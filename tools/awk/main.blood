@@ -1,10 +1,10 @@
 /// awk [-b] [-F separator] [-v name=value] [-f file | -e source] [program] [file ...]
 /// C locale, byte records, field and record separators, patterns, expressions,
-/// arrays, functions, control flow, print and printf. No external commands or redirection.
+/// arrays, functions, control flow, print and printf. File redirection and getline, without shell commands.
 namespace awk
 
 fn builtin(word: [u8]) -> bool {
-    for name in ["length","substr","index","split","match","sub","gsub","toupper","tolower","int","sqrt","sin","cos","log","exp","atan2","sprintf"] {
+    for name in ["close","fflush","length","substr","index","split","match","sub","gsub","toupper","tolower","int","sqrt","sin","cos","log","exp","atan2","sprintf"] {
         if word == std.bytes.of_str(name).view_of() { return true }
     }
     false
@@ -122,26 +122,19 @@ fn run(text: [u8]) -> u8 needs { Effects } {
     for i in 0..args.files.len() {
         r.arrays[ARGV].put(num((i + 1).to_f64()).text(), input(args.files[i].of(text)))
     }
+    r.operand_ids = args.ids
+    r.readers.push(Reader { fd: -1 })
     let process = false
     for rule in p.rules { if rule.phase != BEGIN { process = true } }
     let flow = r.phase(p, BEGIN)
     if flow != EXIT && process {
-        let any = false
-        for i in 0..args.files.len() {
-            if (i + 1).to_f64() >= r.vars[ARGC].number() { break }
-            let key = num((i + 1).to_f64()).text()
-            let .Some(index) = r.arrays[ARGV].lookup(key) else { continue }
-            let name = r.arrays[ARGV].entries[index].value.text()
-            if name.is_empty() { continue }
-            if args.ids[i] is .Some(id) {
-                if assignment(name) is .Some(eq) { r.vars[id] = input(unescape(name.view_range(eq + 1, name.len())))
-                    continue
-                }
-            }
-            any = true
-            if r.file(p, name, i + 1) == EXIT { break }
+        loop {
+            let result = r.advance(p, Place { kind: '$', index: 0 })
+            if result <= 0 { break }
+            let action = r.phase(p, RECORD)
+            if action == EXIT { break }
+            if action == NEXT_FILE && r.end_file(p) == EXIT { break }
         }
-        if !any { let _ = r.file(p, b"-", 0) }
     }
     r.flow = 0
     let _ = r.phase(p, END)
