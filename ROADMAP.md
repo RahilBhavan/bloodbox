@@ -29,6 +29,7 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 | `rm` | sandbox checks pass, not measured yet | | measure per-file metadata cost and check deep trees |
 | `test` | C locale checks pass, not measured yet | | separate expression parsing from file metadata costs |
 | `find` | sandbox checks pass, coverage open, unmeasured | | check unusual regex dialects and measure metadata calls on name-only walks |
+| `sha256sum` | checksum and verification checks pass, unmeasured | | measure digest and input time separately |
 
 ## What every tool can reuse
 

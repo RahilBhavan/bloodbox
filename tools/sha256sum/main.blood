@@ -1,0 +1,160 @@
+/// sha256sum [OPTION]... [FILE]... in the C locale.
+/// Supports -b, -t, -z, -c, -w, their long forms, --tag, --ignore-missing,
+/// --quiet, --status and --strict. Other options are refused.
+namespace sha256sum
+
+@derive(Copy)
+struct Options {
+    check: bool = false
+    tag: bool = false
+    zero: bool = false
+    mode: u8 = 0
+    report: u8 = 0
+    ignore: bool = false
+    strict: bool = false
+}
+
+fn Options.validate(o: Options) needs { kit.Io } {
+    if o.check {
+        if o.zero { kit.usage(b"the --zero option is not supported when verifying checksums", 1) }
+        if o.tag { kit.usage(b"the --tag option is meaningless when verifying checksums", 1) }
+        if o.mode != 0 { kit.usage(b"the --binary and --text options are meaningless when verifying checksums", 1) }
+    } else {
+        if o.ignore { kit.usage(b"the --ignore-missing option is meaningful only when verifying checksums", 1) }
+        if o.report == 'q' { kit.usage(b"the --quiet option is meaningful only when verifying checksums", 1) }
+        if o.report == 's' { kit.usage(b"the --status option is meaningful only when verifying checksums", 1) }
+        if o.report == 'w' { kit.usage(b"the --warn option is meaningful only when verifying checksums", 1) }
+        if o.strict { kit.usage(b"the --strict option is meaningful only when verifying checksums", 1) }
+        if o.tag && o.mode == 't' { kit.usage(b"--tag does not support --text mode", 1) }
+    }
+}
+
+fn hex(mut state: std.crypto.Sha256) -> [u8; 64] {
+    let digest: [u8; 32] = [0; 32]
+    state.finish_into_wipe(mut digest)
+    let digits = b"0123456789abcdef"
+    let result: [u8; 64] = [0; 64]
+    for k in 0..32u64 {
+        result[k * 2] = digits[(digest[k] >> 4).to_u64()]
+        result[k * 2 + 1] = digits[(digest[k] & 15).to_u64()]
+    }
+    result
+}
+
+fn sum(name: [u8]) -> [u8; 64] needs { kit.Io } fails { std.os.Errno } {
+    let fd = if name == b"-"[..] { 0i32 } else { kit.open(name, 0)? }
+    defer { if fd != 0 { let _ = kit.Sys.close(fd) } }
+    let state = std.crypto.Sha256.new()
+    let buf: [u8; 65536] = [0; 65536]
+    loop {
+        let got = kit.read(fd, mut buf)?
+        if got == 0 { break }
+        state.update(buf[..got])
+    }
+    hex(mut state)
+}
+
+fn print_sum(o: Options, name: [u8], digest: [u8], mut out: kit.Out) needs { kit.Io } {
+    let escape = false
+    if !o.zero {
+        for c in name {
+            if c == 10 || c == 13 || c == 92 { escape = true
+                break
+            }
+        }
+    }
+    if escape { out.push_byte(92) }
+    if o.tag { out.push(b"SHA256 (") }
+    else {
+        out.push(digest)
+        out.push_byte(' ')
+        out.push_byte(if o.mode == 'b' { '*' } else { ' ' })
+    }
+    if escape {
+        for c in name {
+            match c {
+                10 => out.push(b"\\n"),
+                13 => out.push(b"\\r"),
+                92 => out.push(b"\\\\"),
+                _ => out.push_byte(c),
+            }
+        }
+    } else { out.push(name) }
+    if o.tag {
+        out.push(b") = ")
+        out.push(digest)
+    }
+    out.push_byte(if o.zero { 0 } else { 10 })
+}
+
+fn file(o: Options, mut style: u8, name: [u8], mut out: kit.Out) -> bool needs { kit.Io } {
+    if o.check { return verify(o, mut style, name, mut out) }
+    try {
+        let digest = sum(name)?
+        print_sum(o, name, digest, mut out)
+        true
+    } catch { std.os.Errno { code } => {
+        kit.complain_file(name, code)
+        false
+    } }
+}
+
+fn run(text: [u8]) -> u8 needs { kit.Io } {
+    let w = kit.Walk.start(text)
+    let o = Options {}
+    let files = kit.Few.new(kit.Span { from: 0, to: 0 })
+    loop {
+        match w.next(text, b"bctzw", [
+            kit.Long { name: "binary", takes: .Nothing, code: 'b' },
+            kit.Long { name: "text", takes: .Nothing, code: 't' },
+            kit.Long { name: "zero", takes: .Nothing, code: 'z' },
+            kit.Long { name: "check", takes: .Nothing, code: 'c' },
+            kit.Long { name: "warn", takes: .Nothing, code: 'w' },
+            kit.Long { name: "tag", takes: .Nothing, code: 'T' },
+            kit.Long { name: "ignore-missing", takes: .Nothing, code: 'i' },
+            kit.Long { name: "quiet", takes: .Nothing, code: 'q' },
+            kit.Long { name: "status", takes: .Nothing, code: 's' },
+            kit.Long { name: "strict", takes: .Nothing, code: 'S' },
+            kit.Long { name: "help", takes: .Nothing, code: 'H' },
+            kit.Long { name: "version", takes: .Nothing, code: 'V' },
+        ], 1) {
+            .End => break,
+            .Operand { at } => files.push(at),
+            .Opt { code, .. } => match code {
+                'b' | 't' => { o.mode = code }
+                'q' | 's' | 'w' => { o.report = code }
+                'c' => { o.check = true }
+                'T' => { o.tag = true }
+                'i' => { o.ignore = true }
+                'S' => { o.strict = true }
+                'z' => { o.zero = true }
+                _ => kit.usage(b"unsupported option", 1),
+            }
+        }
+    }
+    o.validate()
+    let out = kit.Out.new()
+    let style: u8 = 0
+    let status: u8 = 0
+    if files.len() == 0 && !file(o, mut style, b"-", mut out) { status = 1 }
+    for span in files.all() {
+        if !file(o, mut style, span.of(text), mut out) { status = 1 }
+    }
+    out.flush()
+    status
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys } {
+        let args = kit.Args.load()
+        kit.finish(run(args.text()))
+        0
+    }
+}
+
+test "SHA-256 of abc across two updates" {
+    let state = std.crypto.Sha256.new()
+    state.update(b"a")
+    state.update(b"bc")
+    assert hex(mut state) == b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}

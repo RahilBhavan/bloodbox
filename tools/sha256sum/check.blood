@@ -1,0 +1,189 @@
+namespace sha256sum
+
+struct List {
+    number: u64 = 0
+    malformed: u64 = 0
+    missing: u64 = 0
+    wrong: u64 = 0
+    valid: u64 = 0
+    verified: bool = false
+    style: u8 = 0
+}
+
+fn space(c: u8) -> bool { c == ' ' || c == 9 }
+
+fn decode(d: [u8], escaped: bool, mut name: std.bytes.Bytes) -> bool {
+    if !escaped {
+        name.push_bytes(d)
+        return true
+    }
+    let at: u64 = 0
+    while at < d.len() {
+        let c = d[at]
+        at += 1
+        if c != 92 { name.push_byte(c)
+            continue
+        }
+        if at == d.len() { return false }
+        match d[at] {
+            'n' => name.push_byte(10),
+            'r' => name.push_byte(13),
+            92 => name.push_byte(92),
+            _ => return false,
+        }
+        at += 1
+    }
+    true
+}
+
+// Untagged lists may omit the mode marker. The first untagged record sets the style across list files.
+fn List.parse(mut l: List, d: [u8], mut name: std.bytes.Bytes) -> Option<u64> {
+    let at: u64 = 0
+    while at < d.len() && space(d[at]) { at += 1 }
+    let escaped = at < d.len() && d[at] == 92
+    if escaped { at += 1 }
+    if d.len() - at < 66 { return .None }
+    let hash = at
+    let start: u64 = 0
+    let end = d.len()
+    let style = l.style
+    if d[at..].starts_with(b"SHA256") {
+        at += 6
+        if d[at] == ' ' { at += 1 }
+        if d[at] != '(' { return .None }
+        start = at + 1
+        hash = end - 64
+        end = hash
+        while end > start && space(d[end - 1]) { end -= 1 }
+        if end <= start || d[end - 1] != '=' { return .None }
+        end -= 1
+        while end > start && space(d[end - 1]) { end -= 1 }
+        if end <= start || d[end - 1] != ')' { return .None }
+        end -= 1
+    } else {
+        if !space(d[at + 64]) { return .None }
+        start = at + 65
+        let marked = end > start + 1 && (d[start] == ' ' || d[start] == '*')
+        if style == 0 { style = if marked { 2 } else { 1 } }
+        if style == 2 {
+            if !marked { return .None }
+            start += 1
+        }
+    }
+    for c in d[hash..hash + 64] {
+        if !(c >= '0' && c <= '9') && !((c | 32) >= 'a' && (c | 32) <= 'f') { return .None }
+    }
+    if !decode(d[start..end], escaped, mut name) { return .None }
+    l.style = style
+    .Some(hash)
+}
+
+fn label(source: [u8]) -> std.bytes.Bytes {
+    if source == b"-"[..] { return kit.quote(b"standard input", false) }
+    kit.quote(source, false)
+}
+
+fn List.line(mut l: List, o: Options, source: [u8], raw: [u8], mut out: kit.Out) needs { kit.Io } {
+    l.number += 1
+    let end = std.bytes.find_byte(raw, 0, raw.len(), 0)
+    if end > 0 && raw[end - 1] == 13 { end -= 1 }
+    if raw.is_empty() || raw == b"\r"[..] || raw[0] == '#' { return }
+    let name = std.bytes.Bytes.new()
+    let hash = l.parse(raw[..end], mut name)
+    if hash.is_none() || (source == b"-"[..] && name.view_of() == b"-"[..]) {
+        l.malformed += 1
+        if o.report == 'w' {
+            let m = label(source)
+            m.push_str(": ")
+            m.push_u64(l.number)
+            m.push_str(": improperly formatted SHA256 checksum line")
+            kit.complain(m)
+        }
+        return
+    }
+    l.valid += 1
+    let at = hash ?? 0
+    let ok = true
+    let failed = false
+    try {
+        let digest = sum(name)?
+        for i in 0..64u64 {
+            if (raw[at + i] | 32) != digest[i] { ok = false }
+        }
+        if ok { l.verified = true } else { l.wrong += 1 }
+    } catch { std.os.Errno { code } => {
+        if o.ignore && code == 2 { return }
+        kit.complain_file(name, code)
+        failed = true
+        l.missing += 1
+    } }
+    if o.report == 's' || (o.report == 'q' && ok && !failed) { return }
+    out.push(kit.quote(name, false))
+    if failed { out.push(b": FAILED open or read\n") }
+    else if ok { out.push(b": OK\n") }
+    else { out.push(b": FAILED\n") }
+}
+
+fn warning(count: u64, one: str, many: str) needs { kit.Io } {
+    if count == 0 { return }
+    let m = std.bytes.Bytes.new()
+    m.push_str("WARNING: ")
+    m.push_u64(count)
+    m.push_str(if count == 1 { one } else { many })
+    kit.complain(m)
+}
+
+fn verify(o: Options, mut style: u8, source: [u8], mut out: kit.Out) -> bool needs { kit.Io } {
+    let l = List { style }
+    defer { style = l.style }
+    let fd: i32 = 0
+    if source != b"-"[..] {
+        try { fd = kit.open(source, 0)? }
+        catch { std.os.Errno { code } => {
+            kit.complain_file(source, code)
+            return false
+        } }
+    }
+    defer { if fd != 0 { let _ = kit.Sys.close(fd) } }
+    let buf: [u8; 8192] = [0; 8192]
+    let partial = std.bytes.Bytes.new()
+    try {
+        loop {
+            let got = kit.read(fd, mut buf)?
+            if got == 0 { break }
+            let at: u64 = 0
+            while at < got {
+                let end = std.bytes.find_byte(buf, at, got, 10)
+                partial.push_bytes(buf[at..end])
+                if end < got {
+                    l.line(o, source, partial, mut out)
+                    partial.clear()
+                }
+                at = end + 1
+            }
+        }
+    } catch { std.os.Errno { .. } => {
+        let m = label(source)
+        m.push_str(": read error")
+        kit.complain(m)
+        return false
+    } }
+    if !partial.is_empty() { l.line(o, source, partial, mut out) }
+    if l.valid == 0 {
+        let m = label(source)
+        m.push_str(": no properly formatted checksum lines found")
+        kit.complain(m)
+        return false
+    }
+    if o.report != 's' {
+        warning(l.malformed, " line is improperly formatted", " lines are improperly formatted")
+        warning(l.missing, " listed file could not be read", " listed files could not be read")
+        warning(l.wrong, " computed checksum did NOT match", " computed checksums did NOT match")
+        if o.ignore && !l.verified {
+            let m = label(source)
+            m.push_str(": no file was verified")
+            kit.complain(m)
+        }
+    }
+    l.verified && l.missing == 0 && l.wrong == 0 && (!o.strict || l.malformed == 0)
+}
