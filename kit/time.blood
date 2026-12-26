@@ -25,6 +25,9 @@ pub fn Moment.ahead(m: Moment) -> i64 { m.far }
 const DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
 
+/// For text that isn't a part: only a `^` changes its letters.
+priv fn Manner.raw(w: Manner) -> Manner { Manner { fill: w.fill, width: w.width, given: w.given, upper: w.upper } }
+
 priv fn letters(s: str) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     b.push_str(s)
@@ -46,7 +49,7 @@ priv fn number(mut out: std.bytes.Bytes, value: i64, digits: u64, usual: u8, w: 
         left = left / 10
         if left == 0 { break }
     }
-    let fill = if w.fill == 0 || w.fill == '+' { usual } else if w.fill == '_' { ' ' } else { w.fill }
+    let fill = if w.fill == 0 { usual } else if w.fill == '+' { '0' } else if w.fill == '_' { ' ' } else { w.fill }
     let size = 24 - at
     let want = if w.given { w.width } else { digits }
     if fill == '-' {
@@ -59,6 +62,20 @@ priv fn number(mut out: std.bytes.Bytes, value: i64, digits: u64, usual: u8, w: 
     for _ in 0..room { out.push_byte(fill) }
     if sign == 1 && fill != '0' { out.push_byte('-') }
     out.push_bytes(text[at..])
+}
+
+/// A year or century. With a `+`, it gets a sign if it has more digits than usual, or room for more.
+priv fn long_number(mut out: std.bytes.Bytes, value: i64, usual: u64, digits: u64, w: Manner) {
+    let most: i64 = if usual == 4 { 9999 } else { 99 }
+    if w.fill == '+' && value >= 0 && (value > most || (w.given && w.width > usual)) {
+        out.push_byte('+')
+        let y = w
+        y.fill = '0'
+        y.width = if w.width > 0 { w.width - 1 } else { 0 }
+        number(mut out, value, digits, '0', y)
+        return
+    }
+    number(mut out, value, digits, '0', w)
 }
 
 priv fn words(mut out: std.bytes.Bytes, text: [u8], w: Manner) {
@@ -110,26 +127,46 @@ priv fn Moment.put_as(m: Moment, z: Zone, format: [u8], mut out: std.bytes.Bytes
             w.given = true
             at += 1
         }
-        if at < format.len() && (format[at] == 'E' || format[at] == 'O') { at += 1 }
+        let changed: u8 = 0
+        if at < format.len() && (format[at] == 'E' || format[at] == 'O') {
+            changed = format[at]
+            at += 1
+        }
         let colons: u64 = 0
         while at + colons < format.len() && format[at + colons] == ':' { colons += 1 }
         if colons > 0 {
             if colons > 3 || at + colons >= format.len() || format[at + colons] != 'z' {
-                out.push_bytes(format[from..std.num.min(at + 1, format.len())])
-                at += 1
+                // A `z` with too many belongs to them, anything else doesn't.
+                at = if at + colons < format.len() && format[at + colons] == 'z' { at + colons + 1 } else { std.num.min(at + 1, format.len()) }
+                words(mut out, format[from..at], w.raw())
                 continue
             }
             at += colons
         }
         if at >= format.len() {
-            out.push_bytes(format[from..])
+            words(mut out, format[from..], w.raw())
             return
         }
         let k = format[at]
         at += 1
-        if !m.part(z, k, colons, w, mut out) { out.push_bytes(format[from..at]) }
+        // These two letters go with some parts only, and a plain `%%` with nothing at all.
+        let fits = if changed == 'E' { among(b"cCnpPqrRstTuxXyYzZ", k) } else if changed == 'O' { among(b"bBCdegGhHIjklmMnNpPqrRsStTuUVwWyYzZ", k) } else { k != '%' || at == from + 2 }
+        if fits && changed == 'E' && (k == 'C' || k == 'y' || k == 'Y') {
+            // These are taken for names, which are filled up with spaces.
+            m.inner(z, [37u8, k], w, mut out)
+            continue
+        }
+        if !fits || !m.part(z, k, colons, w, mut out) {
+            // A `%` where it doesn't belong begins something new.
+            if k == '%' { at -= 1 }
+            let y = w.raw()
+            if (k == 'h' || k == 'b') && w.swap { y.upper = true }
+            words(mut out, format[from..at], y)
+        }
     }
 }
+
+priv fn among(list: [u8], c: u8) -> bool { std.bytes.find_byte(list, 0, list.len(), c) < list.len() }
 
 /// Writes a part that is a format of its own.
 priv fn Moment.inner(m: Moment, z: Zone, format: [u8], w: Manner, mut out: std.bytes.Bytes) {
@@ -149,27 +186,35 @@ priv fn Moment.part(m: Moment, z: Zone, k: u8, colons: u64, w: Manner, mut out: 
         'A' => words(mut out, letters(DAYS[wday.to_u64()]), w),
         'b' | 'h' => words(mut out, letters(MONTHS[month.to_u64()]).view_range(0, 3), w),
         'B' => words(mut out, letters(MONTHS[month.to_u64()]), w),
-        'c' => m.inner(z, b"%a %b %e %H:%M:%S %Y", w, mut out),
+        'c' => {
+            // This one has the year without zeros in front.
+            let text = std.bytes.Bytes.new()
+            m.put_as(z, b"%a %b %e %H:%M:%S ", mut text, Manner { upper: w.upper })
+            text.push_i64(year)
+            words(mut out, text, Manner { fill: w.fill, width: w.width })
+        }
         'D' | 'x' => m.inner(z, b"%m/%d/%y", w, mut out),
         'F' => {
+            // Four digits, and a sign in front of more.
             let y = w
+            if w.fill == 0 && year > 9999 { y.fill = '+' }
             if w.given { y.width = if w.width > 6 { w.width - 6 } else { 0 } }
-            number(mut out, year, if w.fill == '+' { 4 } else { 1 }, '0', y)
+            long_number(mut out, year, 4, 4, y)
             m.put_as(z, b"-%m-%d", mut out, Manner {})
         }
         'R' => m.inner(z, b"%H:%M", w, mut out),
         'r' => m.inner(z, b"%I:%M:%S %p", w, mut out),
         'T' | 'X' => m.inner(z, b"%H:%M:%S", w, mut out),
-        'C' => number(mut out, year / 100, 2, '0', w),
+        'C' => long_number(mut out, year / 100, 2, 2, w),
         'd' => number(mut out, day, 2, '0', w),
         'e' => number(mut out, day, 2, ' ', w),
         'g' => {
             let (_, y) = iso_week(year, yday, wday)
-            number(mut out, y % 100, 2, '0', w)
+            long_number(mut out, (y % 100 + 100) % 100, 2, 2, w)
         }
         'G' => {
             let (_, y) = iso_week(year, yday, wday)
-            number(mut out, y, 1, '0', w)
+            long_number(mut out, y, 4, 4, w)
         }
         'H' => number(mut out, hour, 2, '0', w),
         'I' => number(mut out, half, 2, '0', w),
@@ -197,10 +242,10 @@ priv fn Moment.part(m: Moment, z: Zone, k: u8, colons: u64, w: Manner, mut out: 
                 if w.fill == '_' { for _ in size..old { text.push_byte(' ') } }
             }
             out.push_bytes(text)
-            for _ in 9..std.num.max(digits, 9) { out.push_byte(if w.fill == '_' { ' ' } else { '0' }) }
+            if w.fill != '-' { for _ in 9..std.num.max(digits, 9) { out.push_byte(if w.fill == '_' { ' ' } else { '0' }) } }
         }
         'p' | 'P' => {
-            let low = k == 'P' || (w.swap && !w.upper)
+            let low = k == 'P' || w.swap
             let text = if hour < 12 { if low { b"am"[..] } else { b"AM"[..] } } else if low { b"pm"[..] } else { b"PM"[..] }
             words(mut out, text, Manner { fill: w.fill, width: w.width })
         }
@@ -215,15 +260,15 @@ priv fn Moment.part(m: Moment, z: Zone, k: u8, colons: u64, w: Manner, mut out: 
         }
         'w' => number(mut out, wday, 1, '0', w),
         'W' => number(mut out, (yday + 7 - (wday + 6) % 7) / 7, 2, '0', w),
-        'y' => number(mut out, year % 100, 2, '0', w),
-        'Y' => number(mut out, year, if w.fill == '+' { 4 } else { 1 }, '0', w),
+        'y' => long_number(mut out, (year % 100 + 100) % 100, 2, 2, w),
+        'Y' => long_number(mut out, year, 4, 4, w),
         'z' => m.zone(colons, w, mut out),
         'Z' => {
             let name = std.bytes.Bytes.new()
             name.push_bytes(z.name(m.name))
             let n = name.len()
             if w.swap { for i in 0..n { if name.byte(i) >= 'A' && name.byte(i) <= 'Z' { name.set(i, name.byte(i) + 32) } } }
-            words(mut out, name, Manner { fill: w.fill, width: w.width, upper: w.upper })
+            words(mut out, name, Manner { fill: w.fill, width: w.width, upper: w.upper && !w.swap })
         }
         _ => return false,
     }
@@ -235,9 +280,22 @@ priv fn Moment.zone(m: Moment, colons: u64, w: Manner, mut out: std.bytes.Bytes)
     let far = m.ahead()
     let size = if far < 0 { 0 - far } else { far }
     let (h, min, s) = (size / 3600, size / 60 % 60, size % 60)
+    if colons == 0 {
+        // This one is written like a number, `+100` or `+0100`.
+        let text = std.bytes.Bytes.new()
+        text.push_i64(h * 100 + min)
+        let used = text.len() + 1
+        let want = if w.fill == '-' { 0 } else if w.given { w.width } else { 5 }
+        let room = if want > used { want - used } else { 0 }
+        if w.fill == '_' { for _ in 0..room { out.push_byte(' ') } }
+        out.push_byte(if far < 0 { '-' } else { '+' })
+        if w.fill != '_' { for _ in 0..room { out.push_byte('0') } }
+        out.push_bytes(text)
+        return
+    }
     let tail = std.bytes.Bytes.new()
     let two = Manner {}
-    if colons == 0 { number(mut tail, min, 2, '0', two) } else if colons < 3 || min != 0 || s != 0 {
+    if colons < 3 || min != 0 || s != 0 {
         tail.push_byte(':')
         number(mut tail, min, 2, '0', two)
         if colons == 2 || (colons == 3 && s != 0) {
@@ -246,7 +304,7 @@ priv fn Moment.zone(m: Moment, colons: u64, w: Manner, mut out: std.bytes.Bytes)
         }
     }
     let hours = std.bytes.Bytes.new()
-    number(mut hours, h, if w.fill == '_' || w.fill == '-' { 1 } else { 2 }, '0', two)
+    number(mut hours, h, if w.fill == '_' || w.fill == '-' || w.given { 1 } else { 2 }, '0', two)
     let used = 1 + hours.len() + tail.len()
     let want = if w.given { w.width } else if w.fill == '_' { 3 + tail.len() } else { 0 }
     let room = if want > used && w.fill != '-' { want - used } else { 0 }

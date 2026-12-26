@@ -43,6 +43,7 @@ pub shareable extern service Sys {
     /// Fills in the seconds since 1970 and returns them.
     fn time(@ptr mut into: [i64]) -> i64 = "time";
     fn clock_gettime(clock: i32, @ptr mut into: [i64]) -> i32 = "clock_gettime";
+    fn clock_settime(clock: i32, @ptr to: [i64]) -> i32 fails { std.os.Errno } = "clock_settime";
     /// Fills in `struct statx`, 256 bytes. This musl has no function for it, so `number` is that of the system call, 332.
     fn statx(number: i64, folder: i64, @ptr path: [u8], flags: i64, mask: i64, @ptr mut into: [u64]) -> i64 fails { std.os.Errno } = "syscall";
     fn llistxattr(@ptr path: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "llistxattr";

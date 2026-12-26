@@ -27,7 +27,8 @@ pub struct Zone {
 
 priv const NO_LOCAL: Local = Local { ahead: 0, summer: false, name: Span { from: 0, to: 0 } }
 
-priv fn Zone.empty() -> Zone { Zone { text: std.bytes.Bytes.new(), kinds: [], changes: [], winter: NO_LOCAL, summer: NO_LOCAL, into: Change {}, out_of: Change {} } }
+/// A zone that knows no other time than UTC.
+pub fn Zone.empty() -> Zone { Zone { text: std.bytes.Bytes.new(), kinds: [], changes: [], winter: NO_LOCAL, summer: NO_LOCAL, into: Change {}, out_of: Change {} } }
 
 priv fn Zone.utc(name: [u8]) -> Zone {
     let z = Zone.empty()
@@ -289,6 +290,8 @@ priv fn Zone.kind_at(z: Zone, sec: i64) -> Local {
     } else if !z.ruled { return z.oldest() }
     if !z.both { return z.winter }
     let year = year_of(sec + z.winter.ahead)
+    // The C library of the originals takes rules for 1970 in all years before it.
+    if year < 1970 { year = 1970 }
     let start = days_before(year) * 86400
     let on = start + z.into.when(year) - z.winter.ahead
     let off = start + z.out_of.when(year) - z.summer.ahead

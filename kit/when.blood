@@ -1,0 +1,654 @@
+/// Reads dates and times the way people write them: `next friday 3pm`, `2026-12-25T10:00Z`, `2 weeks ago`.
+namespace kit
+
+@derive(Eq, Copy)
+priv enum Sort { Number, Signed, Decimal, Month, Day, Zone, SummerZone, Half, Unit, Count, Shift, Ago, Summer, Letter, Own, Sign, End }
+
+/// One word, number or sign. `size` is how many digits a number has.
+@derive(Copy)
+priv struct Token { sort: Sort, value: i64 = 0, more: i64 = 0, size: u64 = 0, below: bool = false }
+
+const NOTHING_LEFT: Token = Token { sort: .End }
+
+@derive(Copy)
+priv struct Relative { years: i64 = 0, months: i64 = 0, days: i64 = 0, hours: i64 = 0, minutes: i64 = 0, seconds: i64 = 0, nanos: i64 = 0 }
+
+priv struct Reader {
+    list: Vec<Token>
+    at: u64 = 0
+    /// Whether a `T` came before the time.
+    strict: bool = false
+    /// How often each kind of thing was said.
+    dates: u64 = 0
+    days: u64 = 0
+    times: u64 = 0
+    zones: u64 = 0
+    local_zones: u64 = 0
+    rels: u64 = 0
+    summer: i64 = -1
+    year: i64 = 0
+    year_size: u64 = 0
+    month: i64 = 0
+    day: i64 = 0
+    weekday: i64 = 0
+    ordinal: i64 = 0
+    hour: i64 = 0
+    minute: i64 = 0
+    second: i64 = 0
+    nanos: i64 = 0
+    /// 0 for a.m., 1 for p.m., 2 for a clock with 24 hours.
+    half: i64 = 2
+    ahead: i64 = 0
+    rel: Relative
+}
+
+priv const MONTH_NAMES: str = "january february march april may june july august september october november december "
+priv const DAY_NAMES: str = "sunday monday tuesday wednesday thursday friday saturday "
+/// Names of zones and how many quarters of an hour they are ahead of UTC. A `*` marks summer time.
+priv const ZONES: str = " gmt 0 ut 0 utc 0 wet 0 west *0 bst *0 art -12 brt -12 brst *-12 nst -14 ndt *-14 ast -16 adt *-16 clt -16 clst *-16 est -20 edt *-20 cst -24 cdt *-24 mst -28 mdt *-28 pst -32 pdt *-32 akst -36 akdt *-36 hst -40 hast -40 hadt *-40 sst -48 wat 4 cet 4 cest *4 met 4 mez 4 mest *4 mesz *4 eet 8 eest *8 cat 8 sast 8 eat 12 msk 12 msd *12 ist 22 sgt 32 kst 36 jst 36 gst 40 nzst 48 nzdt *48 "
+/// Units: how many of the base unit, and which: y, o for months, d, h, m, s.
+priv const UNITS: str = " year 1y month 1o fortnight 14d week 7d day 1d hour 1h minute 1m min 1m second 1s sec 1s "
+priv const COUNTS: str = " last -1 this 0 next 1 first 1 third 3 fourth 4 fifth 5 sixth 6 seventh 7 eighth 8 ninth 9 tenth 10 eleventh 11 twelfth 12 "
+
+/// What follows ` word ` in `table`, up to the next space.
+priv fn look(table: str, word: [u8]) -> Option<std.bytes.Bytes> {
+    let t = letters(table)
+    let at: u64 = 0
+    while at + word.len() + 1 < t.len() {
+        if t.byte(at) == ' ' && t.byte(at + word.len() + 1) == ' ' && t.view_range(at + 1, at + 1 + word.len()) == word {
+            let from = at + word.len() + 2
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(t.view_range(from, std.bytes.find_byte(t, from, t.len(), ' ')))
+            return .Some(b)
+        }
+        // On to the next name: over this one and its value.
+        at = std.bytes.find_byte(t, at + 1, t.len(), ' ')
+        at = std.bytes.find_byte(t, at + 1, t.len(), ' ')
+    }
+    .None
+}
+
+priv fn signed_number(t: [u8]) -> i64 {
+    let low = t.len() > 0 && t[0] == '-'
+    let n: i64 = 0
+    for c in t { if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_i64() } }
+    if low { 0 - n } else { n }
+}
+
+/// The place of `word` among the names in `table`, by its first three letters or as a whole.
+priv fn named(table: str, word: [u8], short: bool) -> Option<i64> {
+    let t = letters(table)
+    let at: u64 = 0
+    let k: i64 = 0
+    while at < t.len() {
+        let end = std.bytes.find_byte(t, at, t.len(), ' ')
+        let name = t.view_range(at, end)
+        if name == word || (short && word.len() == 3 && name[..3] == word) { return .Some(k) }
+        at = end + 1
+        k += 1
+    }
+    .None
+}
+
+/// What a word means. `own` are the names of the time zone in use, and whether they are for summer time.
+priv fn word_token(given: [u8], own: Vec<(std.bytes.Bytes, bool)>) -> Option<Token> {
+    let w = std.bytes.Bytes.new()
+    for c in given { w.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    if w.view_of() == b"am"[..] || w.view_of() == b"a.m."[..] { return .Some(Token { sort: .Half, value: 0 }) }
+    if w.view_of() == b"pm"[..] || w.view_of() == b"p.m."[..] { return .Some(Token { sort: .Half, value: 1 }) }
+    // A dot at the end shortens a name.
+    let dotted = w.len() == 4 && w.byte(3) == '.'
+    let short = if dotted { w.view_range(0, 3) } else { w.view_of() }
+    if named(MONTH_NAMES, short, true) is .Some(k) { return .Some(Token { sort: .Month, value: k + 1 }) }
+    if w.view_of() == b"sept"[..] { return .Some(Token { sort: .Month, value: 9 }) }
+    if named(DAY_NAMES, short, true) is .Some(k) { return .Some(Token { sort: .Day, value: k }) }
+    if w.view_of() == b"tues"[..] { return .Some(Token { sort: .Day, value: 2 }) }
+    if w.view_of() == b"wednes"[..] { return .Some(Token { sort: .Day, value: 3 }) }
+    if w.view_of() == b"thur"[..] || w.view_of() == b"thurs"[..] { return .Some(Token { sort: .Day, value: 4 }) }
+    if zone_token(w, own) is .Some(t) { return .Some(t) }
+    if w.view_of() == b"dst"[..] { return .Some(Token { sort: .Summer }) }
+    if w.view_of() == b"ago"[..] { return .Some(Token { sort: .Ago }) }
+    if w.view_of() == b"now"[..] || w.view_of() == b"today"[..] { return .Some(Token { sort: .Shift, value: 0 }) }
+    if w.view_of() == b"yesterday"[..] { return .Some(Token { sort: .Shift, value: -1 }) }
+    if w.view_of() == b"tomorrow"[..] { return .Some(Token { sort: .Shift, value: 1 }) }
+    let one = w.view_of()
+    for _ in 0..2u64 {
+        if look(UNITS, one) is .Some(v) { return .Some(Token { sort: .Unit, value: signed_number(v.view_range(0, v.len() - 1)), more: v.byte(v.len() - 1).to_i64() }) }
+        if one.len() < 2 || one[one.len() - 1] != 's' { break }
+        one = one[..one.len() - 1]
+    }
+    if look(COUNTS, w) is .Some(v) { return .Some(Token { sort: .Count, value: signed_number(v) }) }
+    if w.len() == 1 && w.byte(0) >= 'a' && w.byte(0) <= 'z' { return .Some(Token { sort: .Letter, value: w.byte(0).to_i64() }) }
+    // Dots within a name of a zone don't matter.
+    let bare = std.bytes.Bytes.new()
+    for c in w.view_of() { if c != '.' { bare.push_byte(c) } }
+    if bare.len() < w.len() { return zone_token(bare, own) }
+    .None
+}
+
+priv fn zone_token(w: [u8], own: Vec<(std.bytes.Bytes, bool)>) -> Option<Token> {
+    if w == b"gmt"[..] || w == b"ut"[..] || w == b"utc"[..] { return .Some(Token { sort: .Zone, value: 0 }) }
+    for (name, summer) in own { if name.view_of() == w { return .Some(Token { sort: .Own, value: if summer { 1 } else { 0 } }) } }
+    let .Some(v) = look(ZONES, w) else { return .None }
+    let warm = v.byte(0) == '*'
+    .Some(Token { sort: if warm { .SummerZone } else { .Zone }, value: signed_number(if warm { v.view_range(1, v.len()) } else { v.view_of() }) * 900 })
+}
+
+/// Takes `t` apart. False if there is something unknown in it.
+priv fn split(t: [u8], own: Vec<(std.bytes.Bytes, bool)>, mut list: Vec<Token>) -> bool {
+    let at: u64 = 0
+    while true {
+        while at < t.len() && (t[at] == ' ' || (t[at] >= 9 && t[at] <= 13)) { at += 1 }
+        if at == t.len() { return true }
+        let c = t[at]
+        if c == '(' {
+            // Remarks, which can hold others.
+            let deep: u64 = 0
+            loop {
+                if at == t.len() { return true }
+                if t[at] == '(' { deep += 1 } else if t[at] == ')' { deep -= 1 }
+                at += 1
+                if deep == 0 { break }
+            }
+            continue
+        }
+        let sign: i64 = 0
+        let k = at
+        while k < t.len() && (t[k] == '-' || t[k] == '+') {
+            // Several signs in a row: the last one counts.
+            sign = if t[k] == '-' { -1 } else { 1 }
+            k += 1
+            while k < t.len() && (t[k] == ' ' || (t[k] >= 9 && t[k] <= 13)) { k += 1 }
+        }
+        if k < t.len() && t[k] >= '0' && t[k] <= '9' {
+            let from = k
+            let n: i64 = 0
+            while k < t.len() && t[k] >= '0' && t[k] <= '9' {
+                if n > 900000000000000000 { return false }
+                n = n * 10 + (t[k] - '0').to_i64()
+                k += 1
+            }
+            let size = k - from
+            let token = Token { sort: if sign != 0 { .Signed } else { .Number }, value: if sign < 0 { 0 - n } else { n }, size, below: sign < 0 }
+            if k + 1 < t.len() && (t[k] == '.' || t[k] == ',') && t[k + 1] >= '0' && t[k + 1] <= '9' {
+                k += 1
+                let part: i64 = 0
+                let places: u64 = 0
+                let rest = false
+                while k < t.len() && t[k] >= '0' && t[k] <= '9' {
+                    if places < 9 {
+                        part = part * 10 + (t[k] - '0').to_i64()
+                        places += 1
+                    } else if t[k] != '0' { rest = true }
+                    k += 1
+                }
+                while places < 9 {
+                    part = part * 10
+                    places += 1
+                }
+                // Times are rounded towards the past.
+                if sign < 0 {
+                    if rest { part += 1 }
+                    if part > 0 {
+                        token.value -= 1
+                        part = 1000000000 - part
+                    }
+                }
+                token.more = part
+                token.sort = .Decimal
+            }
+            list.push(token)
+            at = k
+            continue
+        }
+        if sign != 0 {
+            // A sign without a number means nothing.
+            at = k
+            continue
+        }
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            let end = at
+            while end < t.len() && ((t[end] >= 'a' && t[end] <= 'z') || (t[end] >= 'A' && t[end] <= 'Z') || t[end] == '.') { end += 1 }
+            let .Some(w) = word_token(t[at..end], own) else { return false }
+            list.push(w)
+            at = end
+            continue
+        }
+        list.push(Token { sort: .Sign, value: c.to_i64() })
+        at += 1
+    }
+    true
+}
+
+priv fn Reader.peek(r: Reader, k: u64) -> Token { if r.at + k < r.list.len() { r.list[r.at + k] } else { NOTHING_LEFT } }
+
+priv fn code(c: u8) -> i64 { c.to_i64() }
+
+priv fn Token.is_sign(t: Token, c: u8) -> bool { t.sort == .Sign && t.value == c.to_i64() }
+
+/// Whether this is a number with a minus, as in `2026-12-25`.
+priv fn Token.is_low(t: Token) -> bool { t.sort == .Signed && t.below }
+
+/// Reads everything. False if it makes no sense.
+priv fn Reader.run(mut r: Reader) -> bool {
+    while r.at < r.list.len() { if !r.item() { return false } }
+    true
+}
+
+priv fn Reader.item(mut r: Reader) -> bool {
+    let t = r.peek(0)
+    let u = r.peek(1)
+    match t.sort {
+        .Number => {
+            if u.is_sign(':') { return r.time() }
+            if u.sort == .Half {
+                if r.strict { return false }
+                r.clock(t.value, 0, 0, 0, u.value)
+                r.at += 2
+                return true
+            }
+            if u.is_sign('/') { return r.slashes() }
+            if u.is_low() && r.peek(2).is_low() {
+                r.date(t.value, t.size, 0 - u.value, 0 - r.peek(2).value)
+                r.at += 3
+                // A `T` between date and time says nothing.
+                if r.peek(0).sort == .Letter && r.peek(0).value == code('t') {
+                    r.at += 1
+                    // Such a time has 24 hours.
+                    r.strict = true
+                    if r.peek(0).sort != .Number { return false }
+                    if r.peek(1).is_sign(':') { return r.time() }
+                    // An hour alone needs to say how far it is ahead.
+                    if r.peek(1).sort != .Signed || r.peek(2).sort == .Unit { return false }
+                    r.at += 1
+                    return r.hour_with_zone(r.list[r.at - 1])
+                }
+                return true
+            }
+            if u.sort == .Month {
+                let v = r.peek(2)
+                if v.sort == .Signed || v.sort == .Number {
+                    r.date(if v.below { 0 - v.value } else { v.value }, if v.sort == .Signed && !v.below { 4 } else { v.size }, u.value, t.value)
+                    r.at += 3
+                } else {
+                    r.dates += 1
+                    r.month = u.value
+                    r.day = t.value
+                    r.at += 2
+                }
+                return true
+            }
+            if u.sort == .Day { return r.weekday_of(t.value, u.value, 2) }
+            if u.sort == .Unit { return r.relative(t.value, 0, u, 2) }
+            r.at += 1
+            if u.sort == .Signed && r.peek(1).sort != .Unit { return r.hour_with_zone(t) }
+            r.plain(t)
+            if u.sort == .Signed { r.after_zone() } else { true }
+        }
+        .Signed => if u.sort == .Unit { r.relative(t.value, 0, u, 2) } else { false },
+        .Decimal => if u.sort == .Unit && u.more == code('s') && u.value == 1 { r.relative(t.value, t.more, u, 2) } else { false },
+        .Unit => r.relative(1, 0, t, 1),
+        .Count => if u.sort == .Unit { r.relative(t.value, 0, u, 2) } else if u.sort == .Day { r.weekday_of(t.value, u.value, 2) } else { false },
+        .Shift => {
+            r.rels += 1
+            r.rel.days += t.value
+            r.at += 1
+            true
+        }
+        .Day => {
+            let _ = r.weekday_of(0, t.value, 1)
+            if r.peek(0).is_sign(',') { r.at += 1 }
+            true
+        }
+        .Month => {
+            if u.is_low() && r.peek(2).is_low() {
+                r.date(0 - r.peek(2).value, r.peek(2).size, t.value, 0 - u.value)
+                r.at += 3
+                return true
+            }
+            if u.sort != .Number { return false }
+            if r.peek(2).is_sign(',') && r.peek(3).sort == .Number {
+                r.date(r.peek(3).value, r.peek(3).size, t.value, u.value)
+                r.at += 4
+                return true
+            }
+            r.dates += 1
+            r.month = t.value
+            r.day = u.value
+            r.at += 2
+            true
+        }
+        .Zone => {
+            r.zones += 1
+            r.ahead = t.value
+            r.at += 1
+            if u.sort == .Summer {
+                r.ahead += 3600
+                r.at += 1
+            } else if u.sort == .Signed {
+                if r.peek(1).sort == .Unit { return r.after_zone() }
+                let far: i64 = 0
+                if !r.offset(mut far) { return false }
+                r.ahead += far
+            }
+            true
+        }
+        .SummerZone => {
+            r.zones += 1
+            r.ahead = t.value + 3600
+            r.at += 1
+            true
+        }
+        .Letter => {
+            r.at += 1
+            let c = t.value
+            if c == code('j') {
+                r.local_zones += 1
+                return true
+            }
+            r.zones += 1
+            // The alphabet goes east from A to M, without J, and west from N to Y.
+            // What follows may be an offset or a shift, as after a name.
+            let base = 3600 * (if c == code('z') { 0 } else if c < code('j') { c - code('a') + 1 } else if c <= code('m') { c - code('a') } else { code('m') - c })
+            r.ahead = base
+            if u.sort == .Signed {
+                if r.peek(1).sort == .Unit { return r.after_zone() }
+                if c == code('t') { return false }
+                let far: i64 = 0
+                if !r.offset(mut far) { return false }
+                r.ahead += far
+            }
+            true
+        }
+        .Own => {
+            r.local_zones += 1
+            r.summer = t.value
+            r.at += 1
+            if u.sort == .Summer {
+                r.summer = 1
+                r.at += 1
+            }
+            true
+        }
+        .Summer => false,
+        _ => false,
+    }
+}
+
+/// An hour, and how far it is ahead if that follows.
+priv fn Reader.hour_with_zone(mut r: Reader, t: Token) -> bool {
+    r.clock(t.value, 0, 0, 0, 2)
+    if r.peek(0).sort != .Signed || r.peek(1).sort == .Unit { return true }
+    let far: i64 = 0
+    if !r.offset(mut far) { return false }
+    r.zones += 1
+    r.ahead = far
+    true
+}
+
+/// A shift right after a zone or number, which can't be followed by `ago`.
+priv fn Reader.after_zone(mut r: Reader) -> bool {
+    if r.peek(2).sort == .Ago { return false }
+    r.relative(r.peek(0).value, 0, r.peek(1), 2)
+}
+
+priv fn Reader.clock(mut r: Reader, hour: i64, minute: i64, second: i64, nanos: i64, half: i64) {
+    r.times += 1
+    r.hour = hour
+    r.minute = minute
+    r.second = second
+    r.nanos = nanos
+    r.half = half
+}
+
+priv fn Reader.date(mut r: Reader, year: i64, size: u64, month: i64, day: i64) {
+    r.dates += 1
+    r.year = year
+    r.year_size = size
+    r.month = month
+    r.day = day
+}
+
+/// `10:11`, `10:11:12.5 pm` or `10:11 +0100`.
+priv fn Reader.time(mut r: Reader) -> bool {
+    let hour = r.peek(0).value
+    let m = r.peek(2)
+    if m.sort != .Number { return false }
+    r.at += 3
+    let (second, nanos) = (0i64, 0i64)
+    if r.peek(0).is_sign(':') {
+        let s = r.peek(1)
+        if s.sort != .Number && !(s.sort == .Decimal && !s.below) { return false }
+        second = s.value
+        nanos = s.more
+        r.at += 2
+    }
+    let half: i64 = 2
+    if r.peek(0).sort == .Half {
+        if r.strict { return false }
+        half = r.peek(0).value
+        r.at += 1
+    } else if r.peek(0).sort == .Signed {
+        r.zones += 1
+        let far: i64 = 0
+        if !r.offset(mut far) { return false }
+        r.ahead = far
+    }
+    r.clock(hour, m.value, second, nanos, half)
+    true
+}
+
+/// `+1`, `+0130` or `+01:30`, as seconds.
+priv fn Reader.offset(mut r: Reader, mut into: i64) -> bool {
+    let t = r.peek(0)
+    let size = if t.value < 0 { 0 - t.value } else { t.value }
+    let n: i64 = 0
+    r.at += 1
+    if r.peek(0).is_sign(':') && r.peek(1).sort == .Number {
+        if t.size > 2 { return false }
+        n = size * 60 + r.peek(1).value
+        r.at += 2
+    } else if t.size <= 2 { n = size * 60 } else { n = size / 100 * 60 + size % 100 }
+    if n > 1440 { return false }
+    into = if t.below { 0 - n * 60 } else { n * 60 }
+    true
+}
+
+/// `12/25`, `12/25/2026` or `2026/12/25`.
+priv fn Reader.slashes(mut r: Reader) -> bool {
+    let (a, b, c) = (r.peek(0), r.peek(2), r.peek(4))
+    if b.sort != .Number { return false }
+    if r.peek(3).is_sign('/') {
+        if c.sort != .Number { return false }
+        // Four digits or more at the start are a year.
+        if a.size >= 4 { r.date(a.value, a.size, b.value, c.value) } else { r.date(c.value, c.size, a.value, b.value) }
+        r.at += 5
+        return true
+    }
+    r.dates += 1
+    r.month = a.value
+    r.day = b.value
+    r.at += 3
+    true
+}
+
+priv fn Reader.weekday_of(mut r: Reader, ordinal: i64, day: i64, used: u64) -> bool {
+    r.days += 1
+    r.ordinal = ordinal
+    r.weekday = day
+    r.at += used
+    true
+}
+
+/// `count` units, before now if `ago` follows. False if that is too much.
+priv fn Reader.relative(mut r: Reader, count: i64, nanos: i64, unit: Token, used: u64) -> bool {
+    r.at += used
+    r.rels += 1
+    let sign: i64 = 1
+    if r.peek(0).sort == .Ago {
+        sign = -1
+        r.at += 1
+    }
+    if count > 1000000000000000 || count < -1000000000000000 { return false }
+    let n = count * unit.value * sign
+    let k = unit.more
+    if k == code('y') { r.rel.years += n } else if k == code('o') { r.rel.months += n } else if k == code('d') { r.rel.days += n } else if k == code('h') { r.rel.hours += n } else if k == code('m') { r.rel.minutes += n } else {
+        r.rel.seconds += n
+        r.rel.nanos += nanos * sign
+    }
+    true
+}
+
+/// A number that stands alone: a year, a whole date, or a time.
+priv fn Reader.plain(mut r: Reader, t: Token) {
+    if r.dates > 0 && r.year_size == 0 && r.rels == 0 && (r.times > 0 || t.size > 2) {
+        r.year = t.value
+        r.year_size = t.size
+    } else if t.size > 4 { r.date(t.value / 10000, t.size - 4, t.value / 100 % 100, t.value % 100) } else if t.size <= 2 { r.clock(t.value, 0, 0, 0, 2) } else { r.clock(t.value / 100, t.value % 100, 0, 0, 2) }
+}
+
+const FIELD: i64 = 2147483647
+
+/// The second after 1970 for a local date and time, whose fields may be out of range. `summer` is 1 or 0 if it has to be summer time or
+/// not, and -1 if that is open.
+pub fn Zone.seconds(z: Zone, year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, summer: i64) -> i64 {
+    let y = year + down(month, 12)
+    let m = month - down(month, 12) * 12
+    let u = (days_before(y) + days_to(y, m) + day - 1) * 86400 + hour * 3600 + minute * 60 + second
+    let (early, _, _) = z.at(u - 86400)
+    let (later, _, _) = z.at(u + 86400)
+    let any: Option<i64> = .None
+    for far in [early, later] {
+        let (real, warm, _) = z.at(u - far)
+        if real == far {
+            if summer < 0 || warm == (summer == 1) { return u - far }
+            any = .Some(u - far)
+        }
+    }
+    if summer >= 0 {
+        // The other kind of time, as it is about then.
+        for k in 1..500i64 { for side in [0 - k, k] {
+            let (far, warm, _) = z.at(u + side * 604800)
+            if warm == (summer == 1) { return u - far }
+        } }
+        // Far from any such time, it is taken to be an hour off.
+        if any is .Some(t) { return if summer == 1 { t - 3600 } else { t + 3600 } }
+    }
+    // There is no such time, because the clock was put forward.
+    u - early
+}
+
+/// Reads `text` as a time. `now` stands for what it leaves open. None if it makes no sense.
+pub fn read_time(text: [u8], now: (i64, i64), given: Zone) -> Option<(i64, i64)> needs { Io } {
+    let t = text
+    while t.len() > 0 && (t[0] == ' ' || (t[0] >= 9 && t[0] <= 13)) { t = t[1..] }
+    if t.starts_with(b"TZ=\"") {
+        // A time zone of its own, with backslashes before quotes.
+        let name = std.bytes.Bytes.new()
+        let k: u64 = 4
+        loop {
+            if k >= t.len() { return .None }
+            if t[k] == '"' { break }
+            if t[k] == '\\' {
+                k += 1
+                if k >= t.len() || (t[k] != '\\' && t[k] != '"') { return .None }
+            }
+            name.push_byte(t[k])
+            k += 1
+        }
+        return read_in(t[k + 1..], now, Zone.named(name))
+    }
+    read_in(t, now, given)
+}
+
+priv fn read_in(t: [u8], now: (i64, i64), z: Zone) -> Option<(i64, i64)> {
+    let (sec, nsec) = now
+    let own: Vec<(std.bytes.Bytes, bool)> = []
+    for k in 0..4i64 {
+        let (_, warm, name) = z.at(sec + k * 7776000)
+        let low = std.bytes.Bytes.new()
+        for c in z.name(name) { low.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+        own.push((low, warm))
+    }
+    let m = z.moment(sec, nsec)
+    let r = Reader { list: [], year: m.year, month: m.month + 1, day: m.day, hour: m.hour, minute: m.min, second: m.second, nanos: nsec, rel: Relative {} }
+    if !split(t, own, mut r.list) { return .None }
+    if r.peek(0).is_sign('@') {
+        // Seconds since 1970, and nothing else.
+        let n = r.peek(1)
+        if r.list.len() != 2 || !(n.sort == .Number || n.sort == .Signed || n.sort == .Decimal) { return .None }
+        return .Some((n.value, n.more))
+    }
+    if !r.run() { return .None }
+    if r.times > 1 || r.dates > 1 || r.days > 1 || r.zones + r.local_zones > 1 { return .None }
+    let year = if r.year_size == 2 { r.year + (if r.year < 69 { 2000 } else { 1900 }) } else { r.year }
+    let (hour, minute, second, nanos) = (0i64, 0i64, 0i64, 0i64)
+    if r.times > 0 || (r.rels > 0 && r.dates == 0 && r.days == 0) {
+        hour = r.hour
+        if r.half < 2 {
+            if hour < 1 || hour > 12 { return .None }
+            hour = hour % 12 + r.half * 12
+        }
+        if hour > 23 { return .None }
+        minute = r.minute
+        second = r.second
+        nanos = r.nanos
+    }
+    if minute > 59 || second > 59 || r.month < 1 || r.month > 12 || r.day < 1 || year > FIELD || r.day > days_to(year, r.month) - days_to(year, r.month - 1) { return .None }
+    let summer: i64 = if r.dates + r.days + r.times > 0 { -1 } else if m.summer { 1 } else { 0 }
+    if r.local_zones > 0 { summer = r.summer }
+    let (month, day) = (r.month - 1, r.day)
+    let start = z.seconds(year, month, day, hour, minute, second, summer)
+    let s = z.moment(start, 0)
+    // A time that the clock skipped, or one of the wrong kind, only makes sense in another zone.
+    if r.zones == 0 && (s.year != year || s.month != month || s.day != day || s.hour != hour || s.min != minute || s.second != second) { return .None }
+    if r.days > 0 && r.dates == 0 {
+        let wday = (days_before(year) + days_to(year, month) + day - 1 + 4) % 7
+        if wday < 0 { wday += 7 }
+        day += (r.weekday - wday + 7) % 7 + 7 * (r.ordinal - (if r.ordinal > 0 && wday != r.weekday { 1 } else { 0 }))
+        start = z.seconds(year, month, day, hour, minute, second, summer)
+        // Months are counted from that day.
+        let there = z.moment(start, 0)
+        year = there.year
+        month = there.month
+        day = there.day
+        hour = there.hour
+        minute = there.min
+        second = there.second
+    }
+    let rel = r.rel
+    for n in [rel.years, rel.months, rel.days] { if n > FIELD || n < 0 - FIELD { return .None } }
+    if rel.years != 0 || rel.months != 0 || rel.days != 0 {
+        year += rel.years
+        month += rel.months
+        day += rel.days
+        start = z.seconds(year, month, day, hour, minute, second, summer)
+    }
+    if r.zones > 0 {
+        // The fields were meant for that zone.
+        let y = year + down(month, 12)
+        start = (days_before(y) + days_to(y, month - down(month, 12) * 12) + day - 1) * 86400 + hour * 3600 + minute * 60 + second - r.ahead
+    }
+    for n in [rel.hours, rel.minutes, rel.seconds] { if n > 100000000000000 || n < -100000000000000 { return .None } }
+    let part = nanos + rel.nanos
+    .Some((start + rel.hours * 3600 + rel.minutes * 60 + rel.seconds + down(part, 1000000000), part - down(part, 1000000000) * 1000000000))
+}
+
+priv fn seconds(text: [u8], now: (i64, i64)) -> i64 {
+    if read_in(text, now, Zone.empty()) is .Some((s, _)) { s } else { -1 }
+}
+
+test "dates in words" {
+    // 2026-12-26 06:00:00 UTC, a Saturday.
+    let now = (1798264800i64, 0i64)
+    assert seconds(b"now", now) == 1798264800
+    assert seconds(b"@12", now) == 12
+    assert seconds(b"1970-01-02", now) == 86400
+    assert seconds(b"2 Jan 1970 1am", now) == 90000
+    assert seconds(b"1970-01-02T00:00+01:00", now) == 82800
+    assert seconds(b"next monday", now) == 1798416000
+    assert seconds(b"3 days ago", now) == 1798005600
+    assert seconds(b"1970-02-30", now) == -1
+    assert seconds(b"1970-01-02T01", now) == -1
+    assert seconds(b"nonsense", now) == -1
+}
