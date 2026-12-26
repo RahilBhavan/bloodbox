@@ -1,0 +1,315 @@
+/// One large file, searched by several threads, with the output in order.
+namespace rg
+
+/// Smaller files aren't worth starting threads for.
+const LARGE: u64 = 1572864
+const LANES: u64 = 4
+const STEP: u64 = 262144
+
+/// What one thread found.
+struct Share { hits: u64 = 0, matches: u64 = 0, lines: u64 = 0, sent: u64 = 0 }
+
+/// Whether parts of a file can be searched without knowing what was found before them.
+fn Job.divides(j: Job) -> bool {
+    let p = j.plan
+    if j.heading || j.timed || j.before > 1000 || j.after > 1000 { return false }
+    if p.quiet || p.passthru || p.stop || p.crlf || p.most.is_some() { return false }
+    if p.mode != .Lines && p.mode != .Count && p.mode != .Matches { return false }
+    if j.multi && (p.invert || j.exact || j.r.edges || j.before > 0 || j.after > 0 || j.r.tall > 100) { return false }
+    j.mapped || p.binary == .Text || p.nulls
+}
+
+/// A step of a file, as places in a text that starts at `base` in the file: whole lines from `from` to `to`, which start in this step,
+/// and those around them that may matter, from `low` to `high`.
+@derive(Copy)
+struct Wide { base: u64 = 0, low: u64 = 0, from: u64 = 0, to: u64 = 0, high: u64 = 0 }
+
+/// Reads step `k` with `up` lines before it and `down` lines and `extra` bytes after it, as far as there are any. A line end is added
+/// to a last line without one.
+fn read_wide(fd: i32, size: u64, k: u64, end: u8, up: u64, down: u64, extra: u64, mut text: std.bytes.Bytes) -> Wide needs { std.os.Libc } fails { std.os.Errno } {
+    let first = k * STEP
+    let last = std.num.min(first + STEP, size)
+    let back: u64 = 512
+    let ahead: u64 = 512 + extra
+    loop {
+        let base = first - std.num.min(first, back)
+        let want = std.num.min(last + ahead, size) - base
+        if text.len() < want + 1 { text.resize(std.num.max(want + 1, STEP + 4096), 0) }
+        let have: u64 = 0
+        while have < want {
+            let got = kit.read_at(fd, mut text.slice_mut(have, want), base + have)?
+            if got == 0 { break }
+            have += got
+        }
+        // The file has become shorter.
+        if base + have <= first { return Wide {} }
+        let whole = have < want || base + have >= size
+        let w = Wide { base }
+        if k > 0 { w.from = std.bytes.find_byte(text, first - base - 1, have, end) + 1 }
+        // A line that starts at `last` belongs to the next step.
+        if w.from >= std.num.min(last - base, have) { return Wide {} }
+        w.low = w.from
+        let short = false
+        for _ in 0..up {
+            if w.low == 0 { break }
+            if std.bytes.rfind_byte(text.view_range(0, w.low - 1), end) is .Some(at) { w.low = at + 1 } else {
+                w.low = 0
+                short = base > 0
+            }
+        }
+        if short {
+            back *= 4
+            continue
+        }
+        // With matches over several lines (`extra`), it would be one more thing to match.
+        if whole && extra == 0 && text.byte(have - 1) != end {
+            text.set(have, end)
+            have += 1
+        }
+        w.to = std.bytes.find_byte(text, std.num.min(last - base, have) - 1, have, end) + 1
+        w.high = w.to
+        for _ in 0..down { if w.high < have { w.high = std.bytes.find_byte(text, w.high, have, end) + 1 } }
+        if !whole && (w.to > have || w.high > have || w.high + extra > have) {
+            ahead *= 4
+            continue
+        }
+        if extra > 0 { w.high = have }
+        w.to = std.num.min(w.to, have)
+        w.high = std.num.min(w.high, have)
+        return w
+    }
+}
+
+/// Starts at the lines of `w`, with `number` lines before them.
+fn Hunt.place(mut h: Hunt, w: Wide, size: u64, number: u64) {
+    h.whole = true
+    h.begun = true
+    h.base = w.base
+    h.number = number
+    h.counted = w.base + w.from
+    h.shown = w.base + w.low
+    if w.base + w.high > size { h.last = size }
+}
+
+/// What `run_part` did: where the next search begins, where the lines end that were dealt with, where the first group of lines starts,
+/// how much was printed before the last group, and whether that is the first one too.
+@derive(Copy)
+struct Found { at: u64, done: u64, first: u64 = FOREVER, tail: u64 = 0, only: bool = true }
+
+/// Groups of lines may go on from step to step. If there turns out to be a NUL in one, none of it is printed, so the last group of a step
+/// is kept in `held` until the next step is known. `near` says that the first group in `out` may go on with that one, and `ended` that
+/// a NUL ended the search.
+fn hold(held: std.sync.Mutex<std.bytes.Bytes>, mut out: Sheet, f: Found, near: bool, ended: bool) {
+    if f.first == FOREVER { return }
+    held.with { mut kept =>
+        let goes_on = near && !kept.is_empty()
+        if goes_on && ended && out.text.is_empty() { kept.clear() }
+        let tail = if ended { out.text.len() } else { f.tail }
+        let last = copy_of(out.text.view_range(tail, out.text.len()))
+        if goes_on && f.only && !ended { kept.push_bytes(last) } else {
+            out.text.truncate(tail)
+            kept.push_bytes(out.text)
+            std.mem.swap(mut kept, mut out.text)
+            kept.clear()
+            kept.push_bytes(last)
+            return
+        }
+        out.wipe()
+    }
+}
+
+/// Finds matches that start in the lines `text[at..to]` and may go over several lines. Returns none if `text` may be too short.
+fn Hunt.run_part(mut h: Hunt, j: Job, mut w: Worker, text: [u8], start: u64, to: u64, whole: bool) -> Option<Found> needs { kit.Sys, std.os.Libc } {
+    let at = start
+    let group: Option<kit.Span> = .None
+    let fresh = true
+    let f = Found { at: start, done: start }
+    while at < text.len() && !h.done {
+        let .Some(m) = w.s.find(j.r, text[at..], 0, fresh) else { break }
+        fresh = false
+        let from = at + m.from
+        let end = at + m.to
+        // One that shares a line with the last one belongs to it, wherever it starts.
+        if from >= to && from >= f.done { break }
+        let line = lines_of(text, kit.Span { from, to: end }, j.end)
+        if !whole && line.to + 128 > text.len() { return .None }
+        at = if m.from == m.to { end + 1 } else { end }
+        f.done = line.to
+        if group is .Some(g) {
+            if g.to >= line.from {
+                group = .Some(kit.Span { from: g.from, to: line.to })
+                continue
+            }
+            h.choose(j, mut w, text, g.from, g.to)
+            f.only = false
+        } else { f.first = line.from }
+        group = .Some(line)
+    }
+    if h.done { f.only = false }
+    if group is .Some(g) { if !h.done {
+        f.tail = w.out.text.len()
+        h.choose(j, mut w, text, g.from, g.to)
+    } }
+    f.at = at
+    .Some(f)
+}
+
+/// Searches the file `path` with several threads. False if that isn't worth it or can't be done, and then nothing has happened.
+fn Worker.split(mut w: Worker, j: Job, path: [u8]) -> bool needs { kit.Sys, std.os.Libc, std.tasks.Tasks } {
+    if !j.divides() { return false }
+    let st = std.sys.CStat { words: [0; 18] }
+    let fd = -1i32
+    try { fd = kit.open(path, 0x80000)? } catch { std.os.Errno { code: _ } => { return false } }
+    defer { kit.Sys.close(fd) }
+    if (try std.os.Libc.fstat(fd, mut st)).is_err() || !kit.is_regular(st) { return false }
+    let size = std.sys.stat_size(st).to_u64()
+    if size < LARGE { return false }
+    if w.buffer.len() < BLOCK + 1 { w.buffer.resize(BLOCK + 1, 0) }
+    let got: u64 = 0
+    try { got = kit.read_at(fd, mut w.buffer.slice_mut(0, BLOCK), 0)? } catch { std.os.Errno { code: _ } => { return false } }
+    let start = w.buffer.view_range(0, got)
+    if j.plan.marks && (start.starts_with(b"\xef\xbb\xbf") || start.starts_with(b"\xff\xfe") || start.starts_with(b"\xfe\xff")) { return false }
+    let h = Hunt.new(j.marked(path), j.named, false)
+    // NULs at the start change how all of it is read.
+    if j.converts(h) && std.bytes.find_byte(start, 0, got, 0) < got { return false }
+
+    w.out.flush()
+    h.from = w.out.size()
+    h.whole = true
+    let steps = (size + STEP - 1) / STEP
+    let claimed = std.sync.Atomic.new(0u64)
+    let passed = std.sync.Atomic.new(0u64)
+    let number = std.sync.Atomic.new(0u64)
+    let turn = std.sync.Atomic.new(0u64)
+    let over = std.sync.Atomic.new(false)
+    let wrong = std.sync.Atomic.new(0i32)
+    let lost = std.sync.Atomic.new(0i32)
+    let nul = std.sync.Atomic.new(FOREVER)
+    let printed = std.sync.Atomic.new(false)
+    // With matches over several lines: where the next search begins, and how far lines were dealt with.
+    let next = std.sync.Atomic.new(0u64)
+    let held = std.sync.Mutex.new(std.bytes.Bytes.new())
+    let reach = std.sync.Atomic.new(0u64)
+    let up = if j.before > 0 || j.after > 0 { j.after + 1 } else { 0 }
+    let down = if j.multi { j.r.tall + 1 } else { j.before }
+    let shares = std.tasks.run_workers(LANES) { _ =>
+        let mine = Worker.new(true)
+        let sum = Share {}
+        let text = std.bytes.Bytes.new()
+        loop {
+            // Asked before taking a piece: others wait for the turn of every piece that was taken.
+            if over.load(.Relaxed) { break }
+            let k = claimed.fetch_add(1, .Relaxed)
+            if k >= steps { break }
+            let part = Hunt.new(h.name, h.named, false)
+            let piece = Wide {}
+            let extra: u64 = if j.multi { 1024 } else { 0 }
+            try { piece = read_wide(fd, size, k, j.end, up, down, extra, mut text)? } catch {
+                std.os.Errno { code } => {
+                    wrong.store(code, .Relaxed)
+                    over.store(true, .Relaxed)
+                }
+            }
+            let any = piece.from < piece.to
+            let before: u64 = 0
+            if j.numbers {
+                let many = if any { kit.count(text.view_range(piece.from, piece.to), j.end) } else { 0 }
+                kit.wait_for(passed, k)
+                before = number.load(.Relaxed)
+                number.store(before + many, .Relaxed)
+                passed.store(k + 1, .Release)
+            }
+            let found: Option<Found> = .None
+            if any && !j.multi {
+                part.place(piece, size, before)
+                part.low = piece.base + piece.from
+                part.high = piece.base + piece.to
+                part.scan(j, mut mine, text.view_range(0, piece.high), piece.low)
+            }
+            let from = piece.base + piece.from
+            // With matches over several lines, the turn may show that this step has to begin later. Then it is done again.
+            for again in [false, true] {
+                if again { kit.wait_for(turn, k) }
+                if !any || !j.multi || over.load(.Relaxed) { continue }
+                if again {
+                    if reach.load(.Relaxed) <= from { continue }
+                    from = next.load(.Relaxed)
+                    found = .None
+                    if from >= piece.base + piece.to { from = FOREVER }
+                }
+                while found.is_none() {
+                    mine.out.wipe()
+                    part = Hunt.new(h.name, h.named, false)
+                    if from == FOREVER { break }
+                    part.place(piece, size, before)
+                    found = part.run_part(j, mut mine, text.view_range(0, piece.high), from - piece.base, piece.to, piece.base + piece.high >= size)
+                    if found.is_some() { break }
+                    extra *= 4
+                    try { piece = read_wide(fd, size, k, j.end, up, down, extra, mut text)? } catch {
+                        std.os.Errno { code } => {
+                            wrong.store(code, .Relaxed)
+                            over.store(true, .Relaxed)
+                            from = FOREVER
+                        }
+                    }
+                }
+            }
+            if found is .Some(f) {
+                if !over.load(.Relaxed) { hold(held, mut mine.out, f, f.first != FOREVER && piece.base + f.first <= reach.load(.Relaxed), part.done && part.nul.is_some()) }
+                next.store(piece.base + f.at, .Relaxed)
+                reach.store(std.num.max(piece.base + f.at, piece.base + f.done), .Relaxed)
+            }
+            if !over.load(.Relaxed) {
+                sum.hits += part.hits
+                sum.matches += part.matches
+                sum.lines += part.lines
+                sum.sent += mine.out.text.len()
+                if !mine.out.text.is_empty() {
+                    if part.apart && printed.load(.Relaxed) { if j.plan.mark is .Some(m) {
+                        // The first group of lines here follows another one.
+                        let line = Sheet.new(true)
+                        line.put(m)
+                        end_line(j, mut line)
+                        sum.sent += line.text.len()
+                        line.put(mine.out.text)
+                        std.mem.swap(mut line.text, mut mine.out.text)
+                    } }
+                    printed.store(true, .Relaxed)
+                    try { kit.write_all(1, mine.out.text)? } catch {
+                        std.os.Errno { code } => {
+                            lost.store(code, .Relaxed)
+                            over.store(true, .Relaxed)
+                        }
+                    }
+                }
+                if part.nul is .Some(at) {
+                    if nul.load(.Relaxed) == FOREVER { nul.store(at, .Relaxed) }
+                    if part.done { over.store(true, .Relaxed) }
+                }
+            }
+            mine.out.wipe()
+            turn.store(k + 1, .Release)
+        }
+        sum
+    }
+    for s in shares {
+        h.hits += s.hits
+        h.matches += s.matches
+        h.lines += s.lines
+        w.out.sent += s.sent
+    }
+    let rest = std.sync.Mutex.into_inner(held)
+    if !rest.is_empty() && !over.load(.Relaxed) { w.out.put(rest) }
+    h.any = h.hits > 0
+    h.begun = h.any
+    h.pos = size
+    if nul.load(.Relaxed) != FOREVER { h.nul = .Some(nul.load(.Relaxed)) }
+    if lost.load(.Relaxed) != 0 { w.out.lost = lost.load(.Relaxed) }
+    let code = wrong.load(.Relaxed)
+    if code != 0 {
+        w.failed = true
+        if !j.plan.silent { say([shown(h.name), b": ", system_error(code)]) }
+    }
+    h.finish(j, mut w)
+    true
+}

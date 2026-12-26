@@ -78,7 +78,7 @@ def main():
         sys.exit(f'The load is {load:.1f}, above {QUIET:.1f}. No result was written; try again when the machine is quiet.')
     original = [sys.executable, '-I', f'{ROOT}/oracles/logs.py'] if name == 'logs' else [f'/usr/bin/{name}']
     files = inputs()
-    if name == 'git':
+    if name in ('git', 'rg'):
         repositories(files)
     subprocess.run(['cc', '-O2', '-static', '-o', f'{WORK}/measure', f'{ROOT}/bench/measure.c'], check=True)
     empty = measure(ROUNDS['small'], [[f'{WORK}/measure', 'nothing']])[0]

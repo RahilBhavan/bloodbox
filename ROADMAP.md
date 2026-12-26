@@ -16,6 +16,7 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 | `grep` | correct except `-P`, not measured yet | | context lines on several threads; `-o` with many matches |
 | `sed` | correct except `--debug` and `--posix`, not measured yet | | a second thread that writes, for scripts that need one line after the other |
 | `git` | correct for reading, except changed text in `diff`; not measured yet | | several threads for `log` and `cat-file`; read the commit-graph file |
+| `rg` | correct for the options at the top of its source, not measured yet | | less waiting in the kernel between threads that walk folders |
 
 ## What every tool can reuse
 

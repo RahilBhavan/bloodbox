@@ -1,0 +1,320 @@
+/// From the options to a search: patterns, defaults, and which files are searched in what order.
+namespace rg
+
+/// Reads the pattern and builds the machine for it. If something is wrong with it, that is put into `wrong`, and the machine is one
+/// that matches anything. `spans` says whether matches may go over several lines.
+fn build(p: Plan, text: std.bytes.Bytes, mut parts: Vec<Part>, mut spans: bool, mut wrong: std.bytes.Bytes) -> Option<Regex> {
+    let end: u8 = if p.nulls { 0 } else { '\n' }
+    let flags = Flags { all: p.dotall && p.multi, wide: p.unicode, crlf: p.crlf, fold: p.case == .Any }
+    let s = Syntax.new(text.clone(), flags)
+    s.end = end
+    s.strip = !p.multi
+    try {
+        let root = s.read()?
+        if p.case == .Smart && s.literal && !s.upper { flags.fold = true }
+        if s.zero && !p.nulls && p.binary != .Text {
+            wrong.push_str("pattern contains \"\\0\" but it is impossible to match\n\nConsider enabling text mode with the --text flag (or -a for short). Otherwise,\nbinary detection is enabled and matching a NUL byte is impossible.")
+        } else if s.banned is .Some(c) { if !p.multi {
+            wrong.push_str("the literal \"")
+            wrong.push_str(if c == 0 { "\\0" } else if c == '\r' { "\\r" } else { "\\n" })
+            wrong.push_str("\" is not allowed in a regex\n\nConsider enabling multiline mode with the --multiline flag (or -U for short).\nWhen multiline mode is enabled, new line characters can be matched.")
+        } }
+        // `-x` adds `^` and `$`.
+        spans = p.multi && (s.spans || p.around == .Lines)
+        if flags.fold != (p.case == .Any) || p.around != .Anything || (p.multi && !spans) {
+            let new = std.bytes.Bytes.new()
+            new.push_str(if p.around == .Words { "\\b{start-half}(?:" } else if p.around == .Lines { "(?m:^)(?:" } else { "(?:" })
+            new.push_bytes(text)
+            new.push_str(if p.around == .Words { ")\\b{end-half}" } else if p.around == .Lines { ")(?m:$$)" } else { ")" })
+            s = Syntax.new(new, flags)
+            s.end = end
+            s.strip = !spans
+            root = s.read()?
+        }
+        if p.replace is .Some(t) { parts = read_parts(t, s) }
+        let r = compile(s, root, !spans)?
+        if r.ends && (p.passthru || r.edges) {
+            r = compile(s, root, false)?
+            r.raw = true
+        }
+        return .Some(r)
+    } catch {
+        Wrong { why, at, also } => { wrong = Wrong { why, at, also }.shown(text) }
+        TooBig { } => wrong.push_str("compiled regex exceeds size limit of 104857600"),
+    }
+    let blank = Syntax.new(std.bytes.Bytes.new(), Flags {})
+    try {
+        let root = blank.read()?
+        return .Some(compile(blank, root, true)?)
+    } catch { _ => {} }
+    .None
+}
+
+/// The file types that were asked for, as names and whether they are unwanted.
+fn choose_kinds(p: Plan, mut f: Filters, mut list: bool) needs { kit.Io } {
+    if p.kinds.is_empty() && p.mode != .Types { return }
+    let k = Kinds.usual()
+    for (sort, t) in p.kinds { if sort == '-' { k.clear(t) } else if sort == '+' {
+        if !k.add(t) { stop([b"invalid definition (format is type:glob, e.g., html:*.html)"]) }
+    } }
+    if p.mode == .Types {
+        let out = Sheet.new(false)
+        out.put(k.list())
+        out.flush()
+        list = true
+        return
+    }
+    for (sort, t) in p.kinds {
+        if sort != 't' && sort != 'T' { continue }
+        if sort == 't' { f.kindly = true }
+        if t.view_of() == b"all"[..] {
+            for globs in k.globs { for g in globs { f.kinds.push((g.clone(), sort == 'T')) } }
+            continue
+        }
+        let .Some(i) = k.place(t) else {
+            stop([b"unrecognized file type: ", t])
+            return
+        }
+        for g in k.globs[i] {
+            try { let _ = check_glob(g, false)? } catch { BadGlob { why } => stop([b"error parsing glob '", g, b"': ", why]) }
+            f.kinds.push((g.clone(), sort == 'T'))
+        }
+    }
+}
+
+fn choose_globs(p: Plan, mut f: Filters) needs { kit.Io } {
+    for (fold, t) in p.globs {
+        try {
+            if t.view_of() == b"!"[..] { f.picky = true }
+            let .Some(u) = read_rule(t, fold || p.fold_globs, false)? else { continue }
+            if !u.not { f.picky = true }
+            f.picks.push(Rule { text: u.text.clone(), not: !u.not, folder: u.folder, name: u.name, fold: u.fold })
+        } catch { BadGlob { why } => stop([b"error parsing glob '", glob_shown(t), b"': ", why]) }
+    }
+}
+
+/// Puts files in the order that was asked for.
+fn put_in_order(j: Job, mut paths: Vec<std.bytes.Bytes>) needs { kit.Sys } {
+    if j.plan.sort == .Path {
+        std.slice.sort_by(mut paths, |a, b| by_parts(b, a))
+        return
+    }
+    let keys: Vec<(i64, i64, u64)> = []
+    let st = std.sys.CStat { words: [0; 18] }
+    for k in 0..paths.len() {
+        let _ = try kit.Sys.stat(ended(paths[k]), mut st)
+        let t = if j.plan.sort == .Modified { std.sys.stat_mtime(st) } else { std.sys.stat_atime(st) }
+        keys.push((t.sec, t.nsec, k))
+    }
+    let back = j.plan.backwards
+    std.slice.sort_by(mut keys, |a, b| {
+        let (s1, n1, k1) = a
+        let (s2, n2, k2) = b
+        let o = if s1 != s2 { s1.cmp(s2) } else { n1.cmp(n2) }
+        if o == .Equal { k1.cmp(k2) } else if back { o.reverse() } else { o }
+    })
+    let new: Vec<std.bytes.Bytes> = []
+    for (_, _, k) in keys { new.push(paths[k].clone()) }
+    paths = new
+}
+
+/// Compares paths name by name: a slash comes before everything else.
+fn by_parts(a: [u8], b: [u8]) -> std.Ordering {
+    for k in 0..std.num.min(a.len(), b.len()) { if a[k] != b[k] {
+        return if a[k] == '/' { .Less } else if b[k] == '/' { .Greater } else { a[k].cmp(b[k]) }
+    } }
+    a.len().cmp(b.len())
+}
+
+fn search_all(move given: Plan, begun: u64) -> i32 needs { kit.Io, std.tasks.Tasks } {
+    let p = given
+    let used_stdin = false
+    let operands = p.operands.clone()
+    let searching = p.mode != .Files && p.mode != .Types
+    if p.mode == .Count && p.only && !p.invert { p.mode = .Matches }
+    let pattern = std.bytes.Bytes.new()
+    if searching {
+        if p.patterns.is_empty() {
+            if operands.is_empty() { stop([b"ripgrep requires at least one pattern to execute a search"]) }
+            p.patterns.push(('e', operands[0].clone()))
+            operands = operands.slice(1, operands.len())
+        }
+        pattern = whole_pattern(p, mut used_stdin)
+    }
+    if used_stdin { for o in operands { if o.view_of() == b"-"[..] { stop([b"error: attempted to read patterns from stdin while also searching stdin"]) } } }
+    let f = Filters { picks: [], picky: false, kinds: [], kindly: false, common: [], extra: [], here: std.bytes.Bytes.new() }
+    let listed = false
+    choose_kinds(p, mut f, mut listed)
+    if listed { return 0 }
+    choose_globs(p, mut f)
+    let parts: Vec<Part> = []
+    // Nothing can be found, so nothing is searched.
+    if searching && (pattern.is_empty() && !p.invert || p.most is .Some(0)) { return 1 }
+    // No pattern at all isn't an empty one.
+    if searching && pattern.is_empty() { pattern.push_str("[a&&b]") }
+    let spans = false
+    let wrong = std.bytes.Bytes.new()
+    let .Some(r) = build(p, pattern, mut parts, mut spans, mut wrong) else { return 2 }
+
+    // Where to look if nobody said it: standard input if there is something in it.
+    let st = std.sys.CStat { words: [0; 18] }
+    let implicit = operands.is_empty()
+    if implicit {
+        let kind: u32 = 0
+        if searching && !used_stdin && (try std.os.Libc.fstat(0, mut st)).is_ok() { kind = std.sys.stat_mode(st).to_u32() & 0xF000 }
+        operands.push(copy_of(if kind == 0x8000 || kind == 0x1000 || kind == 0xC000 { b"-"[..] } else { b"./"[..] }))
+    }
+    let bare = implicit && operands[0].view_of() == b"./"[..]
+    let folders: Vec<bool> = []
+    let any = false
+    let files = true
+    for o in operands {
+        let there = o.view_of() != b"-"[..] && (try kit.Sys.stat(ended(o), mut st)).is_ok()
+        let is = there && std.sys.stat_mode(st).to_u32() & 0xF000 == FOLDER
+        if !there || !kit.is_regular(st) { files = false }
+        folders.push(is)
+        if is { any = true }
+    }
+    let terminal = kit.Sys.isatty(1) == 1
+    if p.color == 2 { p.paint.on = true } else if p.color == 1 && terminal {
+        let term = std.os.env_bytes("TERM") ?? std.bytes.Bytes.new()
+        p.paint.on = !term.is_empty() && term.view_of() != b"dumb"[..] && (std.os.env_bytes("NO_COLOR") ?? std.bytes.Bytes.new()).is_empty()
+    }
+    if p.mode == .Json { p.paint.on = false }
+    let column = p.column ?? p.vimgrep
+    let slow = p.passthru || (!spans && r.edges)
+    let single = operands.len() == 1 && !any
+    let end: u8 = if p.nulls { 0 } else { '\n' }
+    let named = p.names ?? (operands.len() > 1 || any || p.vimgrep)
+    let numbers = p.numbers ?? (column || p.vimgrep || p.mode == .Json || (terminal && !(single && operands[0].view_of() == b"-"[..])))
+    let threads = if p.sort != .None || single { 1 } else if p.threads > 0 { p.threads } else { std.num.min(std.tasks.Tasks.width(), 12) }
+    let j = Job {
+        r, named, numbers, column, heading: (p.heading ?? terminal) && !p.vimgrep,
+        before: p.before ?? (p.near ?? 0), after: p.after ?? (p.near ?? 0), end, multi: spans, slow,
+        exact: column || p.only || p.replace.is_some() || p.paint.on || p.vimgrep || p.mode == .Json,
+        parts, mapped: p.mmap ?? (operands.len() <= 10 && files), timed: p.stats || p.mode == .Json, spread: threads > 1, plan: p,
+    }
+    let p = j.plan
+    f.single = threads == 1
+
+    let w = Worker.new(false)
+    let o = Scout.new()
+    if any {
+        if (try std.os.Libc.fstat(1, mut st)).is_ok() && kit.is_regular(st) {
+            f.out_dev = std.sys.stat_dev(st)
+            f.out_ino = std.sys.stat_ino(st)
+        }
+        let here = Task.at(b".", false)
+        f.here = below(here.real, b"")
+        if !p.no_global && !p.no_vcs { common_rules(j, mut f.common) }
+    }
+    if !wrong.is_empty() && threads > 1 {
+        say([wrong])
+        return 2
+    }
+    if !p.no_files { for path in p.ignore_files {
+        let bad = std.bytes.Bytes.new()
+        load_rules(path, j, true, mut f.extra, mut bad)
+        tell_rules(j, bad)
+    } }
+    // The original looks for files first if it has to sort them.
+    if !wrong.is_empty() && !j.later() {
+        say([wrong])
+        return 2
+    }
+    let tasks: Vec<Task> = []
+    let seen: Vec<(std.bytes.Bytes, u64)> = []
+    let kept: Vec<std.bytes.Bytes> = []
+    for k in 0..operands.len() {
+        let path = operands[k].view_of()
+        if w.enough(j) { break }
+        if folders[k] {
+            let t = Task.at(path, bare)
+            if t.above.is_empty() {
+                let layers: Vec<Layer> = []
+                let bad = false
+                // With one thread, only what is above the last folder is still known, and problems are told again.
+                if threads == 1 {
+                    let kept: Vec<(std.bytes.Bytes, u64)> = []
+                    for (above, k) in seen { if above.len() == 1 || t.real.view_of().starts_with(below(above, b"")) { kept.push((above.clone(), k)) } }
+                    seen = kept
+                }
+                std.mem.swap(mut layers, mut o.layers)
+                t.layer = layers_above(t.real, j, mut layers, mut seen, mut bad)
+                std.mem.swap(mut layers, mut o.layers)
+                if bad { o.failed = true }
+                // Rules from above see a path like `./.` as it was given, without its first `./`.
+                let rest = path
+                while rest.starts_with(b"./") { rest = rest[2..] }
+                if path.len() > 2 && (rest.is_empty() || rest == b"."[..]) {
+                    let left = path[2..]
+                    if left.ends_with(b"/") { left = left[..left.len() - 1] }
+                    if !left.is_empty() {
+                        t.real.push_byte('/')
+                        t.real.push_bytes(left)
+                    }
+                }
+            }
+            if threads == 1 { o.descend(mut w, t, f, j, mut kept) } else { tasks.push(t) }
+            continue
+        }
+        // With one thread, what is known about the folders above is forgotten here.
+        if threads == 1 { seen.clear() }
+        if path == b"-"[..] {
+            if p.mode == .Files {
+                w.hit = true
+                if !p.quiet {
+                    w.out.put(b"<stdin>")
+                    w.out.byte(if p.null { 0 } else { '\n' })
+                }
+            } else { let _ = w.search(j, b"<stdin>", .None, false) }
+        } else if !kit.stat(path, mut st) {
+            let code = try { kit.Sys.stat(ended(path), mut st)? } catch { std.os.Errno { code } => { code } }
+            o.lost(f, j, path, code)
+        } else if j.later() { kept.push(copy_of(path)) } else if threads == 1 {
+            if !w.split(j, path) { w.visit(j, path, false, false) }
+        } else {
+            tasks.push(Task { path: std.bytes.Bytes.new(), real: std.bytes.Bytes.new(), names: ended(path), depth: 0, layer: NONE, dev: 0, above: [], given: true })
+        }
+    }
+    if !wrong.is_empty() {
+        say([wrong])
+        return 2
+    }
+    if !kept.is_empty() {
+        put_in_order(j, mut kept)
+        for path in kept {
+            if w.enough(j) { break }
+            let named = false
+            for n in operands { if n.view_of() == path.view_of() { named = true } }
+            w.visit(j, path, bare, !named)
+        }
+    }
+    let t = w.totals
+    let hit = w.hit
+    let failed = w.failed || o.failed
+    if !tasks.is_empty() && !w.enough(j) {
+        w.out.flush()
+        let wrote = false
+        for y in spread(tasks, o.layers.clone(), f, j, threads) {
+            wrote = wrote || y.wrote
+            hit = hit || y.hit
+            failed = failed || y.failed
+            t.matches += y.totals.matches
+            t.lines += y.totals.lines
+            t.with += y.totals.with
+            t.files += y.totals.files
+            t.printed += y.totals.printed
+            t.searched += y.totals.searched
+            t.nanos += y.totals.nanos
+        }
+        if wrote && p.stats { between(j, mut w.out) }
+    }
+    if p.mode == .Json { w.out.put(json_total(t, now() - begun)) } else if p.stats && searching { w.out.put(stats_text(t, now() - begun)) }
+    w.out.flush()
+    if bare && searching && t.files == 0 && !hit {
+        failed = true
+        if !p.silent { say([b"No files were searched, which means ripgrep probably applied a filter you didn't expect.\nRunning with --debug will show why files are being skipped."]) }
+    }
+    if hit && (p.quiet || !failed) { 0 } else if failed { 2 } else if hit { 0 } else { 1 }
+}

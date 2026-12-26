@@ -1,0 +1,385 @@
+/// `rg [OPTION]... PATTERN [PATH]...`: finds lines that match a pattern in files and folders.
+///
+/// Supports the options of the original, short, long and negated, and its configuration file, except those that need another program or
+/// library. Refused with an error: `-P`, `--engine=pcre2`, `--pre`, `-z`,
+/// `--debug`, `--trace`, `--generate`, `--help`, `--version`, `--pcre2-version`, `-E` other than `auto` and `none`, `--hyperlink-format`
+/// other than `none`, `--sort created` and `--sortr created`. Patterns are regular expressions as in Rust's `regex`, with its Unicode classes. Folders are searched
+/// by several threads, and so is a large file that is named alone.
+namespace rg
+
+/// What threads share while they search.
+linear struct Press {
+    /// Held while a thread writes. The number says whether anything was written yet.
+    turn: std.sync.Mutex<u64>
+    layers: std.sync.Mutex<Vec<Layer>>
+    tasks: std.sync.Channel<Task>
+    /// Tasks that wait in `tasks`, and threads that have some.
+    open: std.sync.Atomic<u64>
+    /// Threads that have nothing to do.
+    idle: std.sync.Atomic<u64>
+    quit: std.sync.Atomic<bool>
+}
+
+/// How many files are handed over at a time.
+const BATCH: u64 = 16
+
+fn now() -> u64 needs { kit.Sys } {
+    let t: [i64; 2] = [0; 2]
+    let _ = kit.Sys.clock_gettime(1, mut t)
+    t[0].to_u64() * 1000000000 + t[1].to_u64()
+}
+
+/// Turns UTF-16 into UTF-8. What isn't valid becomes U+FFFD.
+fn from_utf16(d: [u8], big: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k + 1 < d.len() {
+        let c = if big { d[k].to_u64() << 8 | d[k + 1].to_u64() } else { d[k + 1].to_u64() << 8 | d[k].to_u64() }
+        k += 2
+        if c >= 0xD800 && c < 0xE000 {
+            let next: u64 = 0
+            if k + 1 < d.len() { next = if big { d[k].to_u64() << 8 | d[k + 1].to_u64() } else { d[k + 1].to_u64() << 8 | d[k].to_u64() } }
+            if c < 0xDC00 && next >= 0xDC00 && next < 0xE000 {
+                c = 0x10000 + ((c - 0xD800) << 10) + next - 0xDC00
+                k += 2
+            } else { c = 0xFFFD }
+        }
+        push_char(mut out, c)
+    }
+    // Half a pair and then half a character count as one mistake.
+    if k < d.len() && !(k > 0 && (if big { d[k - 2] } else { d[k - 1] }) & 0xFC == 0xD8) { push_char(mut out, 0xFFFD) }
+    out
+}
+
+/// Searches standard input or a file. False if it couldn't be read.
+fn Worker.search(mut w: Worker, j: Job, name: [u8], path: Option<[u8]>, implied: bool) -> bool needs { kit.Sys, std.os.Libc } {
+    let h = Hunt.new(name, j.named, implied)
+    if j.timed { h.began = now() }
+    h.from = w.out.size()
+    let code = 0i32
+    try {
+        let fd = if path is .Some(p) { kit.open(p, 0x80000)? } else { 0i32 }
+        defer { if path.is_some() { kit.Sys.close(fd) } }
+        if w.buffer.len() < BLOCK + 1 { w.buffer.resize(BLOCK + 1, 0) }
+        // Enough to see a byte order mark.
+        // An earlier file with a long line has made the buffer bigger.
+        let room = w.buffer.len() - 1
+        let have = kit.read(fd, mut w.buffer.slice_mut(0, room))?
+        while have > 0 && have < 3 {
+            let got = kit.read(fd, mut w.buffer.slice_mut(have, room))?
+            if got == 0 { break }
+            have += got
+        }
+        let marked = false
+        let source = fd
+        if j.plan.marks {
+            let b = w.buffer.view_range(0, have)
+            if b.starts_with(b"\xef\xbb\xbf") {
+                marked = true
+                have -= 3
+                std.slice.copy_within(mut w.buffer.slice_mut(0, room), 0, 3, have)
+            } else if b.starts_with(b"\xff\xfe") || b.starts_with(b"\xfe\xff") {
+                marked = true
+                let all = copy_of(b)
+                let wrong = slurp_from(fd, mut all)
+                if wrong != 0 { fail std.os.Errno { code: wrong } }
+                w.held = from_utf16(all.view_range(2, all.len()), all.byte(0) == 0xFE)
+                w.used = 0
+                source = -1
+                have = 0
+            }
+        }
+        let whole = j.mapped && !marked && path.is_some()
+        // What the original does with the lines it leaves out may depend on all of the file.
+        let blocks = whole && !j.multi && !j.plan.stop && !(j.timed && (j.plan.invert || j.plan.most.is_some()))
+        if blocks {
+            if w.buffer.len() < STEP + 1 { w.buffer.resize(STEP + 1, 0) }
+            while have > 0 && have < BLOCK {
+                let got = kit.read(fd, mut w.buffer.slice_mut(have, STEP))?
+                if got == 0 { break }
+                have += got
+            }
+            h.whole = true
+            h.read_on(source, j, mut w, have, false)?
+        } else if j.multi || whole {
+            let all = std.bytes.Bytes.new()
+            if source < 0 { std.mem.swap(mut all, mut w.held) } else {
+                all.push_bytes(w.buffer.view_range(0, have))
+                if have > 0 {
+                    let wrong = slurp_from(fd, mut all)
+                    if wrong != 0 { fail std.os.Errno { code: wrong } }
+                }
+            }
+            h.run_whole(j, mut w, mut all)
+        } else { h.read_on(source, j, mut w, have, !marked)? }
+    } catch {
+        std.os.Errno { code: c } => { code = c }
+    }
+    if j.timed { w.totals.nanos += now() - h.began }
+    if code == 0 { return true }
+    w.failed = true
+    if !j.plan.silent { say([shown(name), b": ", system_error(code)]) }
+    false
+}
+
+/// Deals with one file that was found or named.
+fn Worker.visit(mut w: Worker, j: Job, path: [u8], bare: bool, implied: bool) needs { kit.Sys, std.os.Libc } {
+    let name = if bare && path.starts_with(b"./") { path[2..] } else { path }
+    if j.plan.mode == .Files {
+        w.hit = true
+        if j.plan.quiet { return }
+        j.plan.paint.put(mut w.out, PATH, j.marked(name))
+        w.out.byte(if j.plan.null { 0 } else { '\n' })
+        return
+    }
+    let _ = w.search(j, if j.plan.mode == .Json { copy_of(name) } else { j.marked(name) }, .Some(path), implied)
+}
+
+/// `name` with the separator that was asked for.
+fn Job.marked(j: Job, name: [u8]) -> std.bytes.Bytes {
+    let b = copy_of(name)
+    if j.plan.path_mark is .Some(c) { for k in 0..b.len() { if b.byte(k) == '/' { b.set(k, c) } } }
+    b
+}
+
+fn Worker.enough(w: Worker, j: Job) -> bool { w.out.lost != 0 || (w.hit && j.plan.quiet && !j.plan.stats && j.plan.mode != .Json) }
+
+/// Looks through a folder and everything below it, in order.
+fn Scout.descend(mut o: Scout, mut w: Worker, move given: Task, f: Filters, j: Job, mut kept: Vec<std.bytes.Bytes>) needs { kit.Sys, std.os.Libc } {
+    let t = given
+    let new: Option<Layer> = .None
+    let found = o.list(mut t, f, j, mut new)
+    if j.plan.sort == .Path { std.slice.sort_by(mut found, |a, b| before(a.name, b.name)) }
+    for e in found {
+        if w.enough(j) { return }
+        if e.folder { o.descend(mut w, t.into(e.name), f, j, mut kept) } else {
+            let path = below(t.path, e.name)
+            if j.later() { kept.push(path) } else { w.visit(j, path, t.bare, true) }
+        }
+    }
+}
+
+/// Whether files are searched only after all of them are known.
+fn Job.later(j: Job) -> bool { j.plan.sort != .None && (j.plan.sort != .Path || j.plan.backwards) }
+
+/// Writes what a thread has collected.
+fn Worker.deliver(mut w: Worker, j: Job, press: Press) needs { std.os.Libc } {
+    if w.out.text.is_empty() { return }
+    w.wrote = true
+    press.turn.with { mut count =>
+        if count > 0 && w.apart {
+            let line = Sheet.new(false)
+            between(j, mut line)
+            line.flush()
+        }
+        count += 1
+        w.out.flush()
+    }
+    w.any = false
+    w.apart = false
+    if w.out.lost != 0 { press.quit.store(true, .Relaxed) }
+}
+
+/// Learns about the ignore files that other threads found.
+fn Scout.learn(mut o: Scout, layer: u64, press: Press) {
+    if layer == NONE || layer < o.layers.len() { return }
+    press.layers.with { mut all => for k in o.layers.len()..all.len() { o.layers.push(all[k].clone()) } }
+}
+
+/// Does one task. New ones go to `next`.
+fn Scout.work(mut o: Scout, mut w: Worker, move given: Task, f: Filters, j: Job, press: Press, mut next: Vec<Task>) needs { kit.Sys, std.os.Libc } {
+    let t = given
+    if !t.names.is_empty() {
+        let at: u64 = 0
+        while at < t.names.len() && !press.quit.load(.Relaxed) {
+            let end = std.bytes.find_byte(t.names, at, t.names.len(), 0)
+            w.visit(j, below(t.path, t.names.view_range(at, end)), t.bare, !t.given)
+            at = end + 1
+            if w.out.text.len() >= 32768 { w.deliver(j, press) }
+            if w.enough(j) { press.quit.store(true, .Relaxed) }
+        }
+        return
+    }
+    o.learn(t.layer, press)
+    let old = t.layer
+    let new: Option<Layer> = .None
+    let found = o.list(mut t, f, j, mut new)
+    if new is .Some(y) {
+        // It got a number of its own here, but another thread may have been faster.
+        o.layers.truncate(o.layers.len() - 1)
+        t.layer = press.layers.with { mut all =>
+            all.push(y.clone())
+            all.len() - 1
+        }
+        o.learn(t.layer, press)
+    }
+    let _ = old
+    let names = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for e in found {
+        if e.folder {
+            next.push(t.into(e.name))
+            continue
+        }
+        names.push_bytes(e.name)
+        names.push_byte(0)
+        count += 1
+        if count % BATCH == 0 {
+            next.push(Task { path: t.path.clone(), real: std.bytes.Bytes.new(), names: names.clone(), depth: 0, layer: NONE, dev: 0, above: [], bare: t.bare })
+            names.clear()
+        }
+    }
+    if !names.is_empty() { next.push(Task { path: t.path.clone(), real: std.bytes.Bytes.new(), names, depth: 0, layer: NONE, dev: 0, above: [], bare: t.bare }) }
+}
+
+/// What one thread brings home.
+struct Yield { totals: Totals, hit: bool, failed: bool, wrote: bool }
+
+/// Works on `tasks` and all that comes of them with several threads.
+fn spread(move tasks: Vec<Task>, move layers: Vec<Layer>, f: Filters, j: Job, threads: u64) -> Vec<Yield> needs { kit.Sys, std.os.Libc, std.tasks.Tasks } {
+    let press = Press {
+        turn: std.sync.Mutex.new(0u64), layers: std.sync.Mutex.new(layers), tasks: std.sync.Channel.unbounded(),
+        open: std.sync.Atomic.new(tasks.len()), idle: std.sync.Atomic.new(0u64), quit: std.sync.Atomic.new(false),
+    }
+    for t in tasks { let _ = press.tasks.send(t.clone()) }
+    let done = std.tasks.run_workers(threads) { _ =>
+        let w = Worker.new(true)
+        let o = Scout.new()
+        // This thread's own tasks, from `head` on. The last ones are done first, and the first ones given away.
+        let mine: Vec<Task> = []
+        let head: u64 = 0
+        loop {
+            if head == mine.len() {
+                mine.clear()
+                head = 0
+                let got: Option<Task> = .None
+                if press.tasks.try_recv() is .Ok(t) { got = .Some(t) } else {
+                    w.deliver(j, press)
+                    let _ = press.idle.fetch_add(1, .Relaxed)
+                    try { got = .Some(press.tasks.recv()?) } catch { _ => {} }
+                    let _ = press.idle.fetch_sub(1, .Relaxed)
+                }
+                let .Some(t) = got else { break }
+                mine.push(t)
+            }
+            let t = Task.none()
+            std.mem.swap(mut t, mut mine[mine.len() - 1])
+            mine.truncate(mine.len() - 1)
+            if press.quit.load(.Relaxed) {
+                mine.clear()
+                head = 0
+            } else { o.work(mut w, t, f, j, press, mut mine) }
+            if mine.len() > head + 1 {
+                let want = press.idle.load(.Relaxed)
+                while want > 0 && mine.len() > head + 1 {
+                    let given = Task.none()
+                    std.mem.swap(mut given, mut mine[head])
+                    head += 1
+                    let _ = press.open.fetch_add(1, .AcqRel)
+                    let _ = press.tasks.send(given)
+                    want -= 1
+                }
+            }
+            if head == mine.len() && press.open.fetch_sub(1, .AcqRel) == 1 { press.tasks.close() }
+        }
+        w.deliver(j, press)
+        Yield { totals: w.totals, hit: w.hit, failed: w.failed || o.failed, wrote: w.wrote }
+    }
+    let Press { turn, layers: rest, tasks: queue, open, idle, quit } = press
+    let _ = std.sync.Mutex.into_inner(turn)
+    let _ = std.sync.Mutex.into_inner(rest)
+    std.sync.Channel.release(queue)
+    let _ = std.sync.Atomic.into_inner(open)
+    let _ = std.sync.Atomic.into_inner(idle)
+    let _ = std.sync.Atomic.into_inner(quit)
+    done
+}
+
+fn stats_text(t: Totals, elapsed: u64) -> std.bytes.Bytes {
+    let o = copy_of(b"\n")
+    let rows = [(t.matches, " matches\n"), (t.lines, " matched lines\n"), (t.with, " files contained matches\n"), (t.files, " files searched\n"), (t.printed, " bytes printed\n"), (t.searched, " bytes searched\n")]
+    for (n, what) in rows {
+        o.push_bytes(decimal(n))
+        o.push_str(what)
+    }
+    let nanos = seconds(t.nanos)
+    o.push_bytes(nanos)
+    o.push_str(" seconds spent searching\n")
+    let all = seconds(elapsed)
+    o.push_bytes(all)
+    o.push_str(" seconds total\n")
+    o
+}
+
+/// The pattern that all given patterns make together, and whether standard input was used up for it.
+fn whole_pattern(p: Plan, mut from_stdin: bool) -> std.bytes.Bytes needs { kit.Io } {
+    let all = std.bytes.Bytes.new()
+    let seen: Vec<std.bytes.Bytes> = []
+    for (sort, t) in p.patterns {
+        if sort == 'e' {
+            if !is_text(t) { stop([b"pattern given is not valid UTF-8"]) }
+            add_pattern(p, t, mut seen, mut all)
+            continue
+        }
+        let d = std.bytes.Bytes.new()
+        let code = 0i32
+        if t.view_of() == b"-"[..] {
+            from_stdin = true
+            code = slurp_from(0, mut d)
+        } else { code = slurp(t, mut d) }
+        if code != 0 { stop([shown(t), b": ", system_error(code)]) }
+        let at: u64 = 0
+        let line: u64 = 0
+        while at < d.len() {
+            let end = std.bytes.find_byte(d, at, d.len(), '\n')
+            line += 1
+            let to = if end > at && d.byte(end - 1) == '\r' { end - 1 } else { end }
+            if !is_text(d.view_range(at, to)) { stop([shown(t), b":", decimal(line), b": found invalid UTF-8 in pattern at byte offset 0"]) }
+            add_pattern(p, d.view_range(at, to), mut seen, mut all)
+            at = end + 1
+        }
+    }
+    all
+}
+
+/// Adds a pattern unless it was given before.
+fn add_pattern(p: Plan, t: [u8], mut seen: Vec<std.bytes.Bytes>, mut all: std.bytes.Bytes) {
+    for s in seen { if s.view_of() == t { return } }
+    seen.push(copy_of(t))
+    if seen.len() > 1 { all.push_byte('|') }
+    all.push_str("(?:")
+    if p.fixed { for c in t {
+        if std.bytes.find_byte(b"\\.+*?()|[]{}^$#&-~", 0, 18, c) < 18 { all.push_byte('\\') }
+        all.push_byte(c)
+    } } else { all.push_bytes(t) }
+    all.push_byte(')')
+}
+
+fn run(args: kit.Args) -> i32 needs { kit.Io, std.tasks.Tasks } {
+    let begun = now()
+    let words = split_args(args.text())
+    let p = Plan.new()
+    p.read(words)
+    if p.config {
+        let more = config_args()
+        if !more.is_empty() {
+            for w in words { more.push(w.clone()) }
+            p = Plan.new()
+            p.read(more)
+        }
+    }
+    search_all(p, begun)
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys, std.tasks.PoolTasks } {
+        kit.finish(run(kit.Args.load()).to_u8())
+        0
+    }
+}
+
+test "UTF-16 becomes UTF-8" {
+    assert from_utf16(b"a\x00\xe9\x00", false).view_of() == b"a\xc3\xa9"[..]
+    assert from_utf16(b"\xd8\x3d\xde\x42", true).view_of() == b"\xf0\x9f\x99\x82"[..]
+    assert from_utf16(b"\x00\xd8a", false).view_of() == b"\xef\xbf\xbd"[..]
+}

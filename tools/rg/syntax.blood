@@ -1,0 +1,1151 @@
+/// Reads regular expressions in the syntax of Rust's `regex`, which the original uses.
+namespace rg
+
+@derive(Eq, Copy)
+enum Look { Start, End, LineStart, LineEnd, Edge, NoEdge, WordStart, WordEnd, HalfStart, HalfEnd }
+
+@derive(Copy)
+enum Node {
+    Empty
+    /// One byte out of a set.
+    Bytes { set: u64 }
+    /// One character out of `ranges[from..to]`.
+    Chars { from: u64, to: u64 }
+    Cat { a: u64, b: u64 }
+    Alt { a: u64, b: u64 }
+    Repeat { a: u64, min: u64, max: u64, lazy: bool }
+    Group { a: u64, n: u64 }
+    /// `wide` is about word characters beyond ASCII. For line ends, it takes `\r\n` for one.
+    At { look: Look, wide: bool }
+}
+
+const FOREVER: u64 = 0xFFFFFFFFFFFFFFFF
+const LAST_CHAR: u64 = 0x10FFFF
+
+/// Characters from `lo` to `hi`.
+@derive(Eq, Copy)
+struct Range { lo: u64, hi: u64 }
+
+/// A mistake and where it is. `also` is a second place to point at.
+struct Wrong { why: str, at: kit.Span, also: Option<kit.Span> }
+
+@derive(Copy)
+struct Flags {
+    fold: bool = false
+    /// `^` and `$` match at line ends.
+    lines: bool = true
+    /// A dot also matches a line end.
+    all: bool = false
+    swap: bool = false
+    wide: bool = true
+    spaced: bool = false
+    crlf: bool = false
+}
+
+@derive(Eq, Copy)
+struct Bits { w: [u64; 4] }
+
+fn Bits.has(s: Bits, c: u8) -> bool { (s.w[(c / 64).to_u64()] >> (c % 64).to_u64()) & 1 != 0 }
+fn Bits.add(mut s: Bits, c: u8) { s.w[(c / 64).to_u64()] |= 1u64 << (c % 64).to_u64() }
+
+struct Syntax {
+    text: std.bytes.Bytes
+    nodes: Vec<Node>
+    sets: Vec<Bits>
+    ranges: Vec<Range>
+    /// Where the names of groups are in `text`, and the group's number.
+    names: Vec<(kit.Span, u64)>
+    groups: u64 = 0
+    flags: Flags
+    /// The byte that a dot doesn't match, and that no class holds if `strip`.
+    end: u8 = '\n'
+    strip: bool = true
+    at: u64 = 0
+    depth: u64 = 0
+    /// What smart case asks for: whether there is any letter or digit as such, and any upper-case one.
+    literal: bool = false
+    upper: bool = false
+    /// A mistake in meaning, told only if the syntax has none.
+    late: Vec<Wrong>
+    /// A line end in the pattern that can't match.
+    banned: Option<u8> = .None
+    /// Whether anything can match a line end, if that isn't prevented, or only where the text starts or ends.
+    spans: bool = false
+    /// Whether a NUL stands alone.
+    zero: bool = false
+    folds: Vec<(u64, u64, u64, i64)>
+}
+
+fn Syntax.new(move text: std.bytes.Bytes, flags: Flags) -> Syntax { Syntax { text, nodes: [], sets: [], ranges: [], names: [], flags, late: [], folds: [] } }
+
+fn Syntax.node(mut p: Syntax, n: Node) -> u64 {
+    p.nodes.push(n)
+    p.nodes.len() - 1
+}
+
+fn Syntax.more(p: Syntax) -> bool { p.at < p.text.len() }
+
+/// How many bytes the character at `at` has. The text is valid UTF-8.
+fn width(t: [u8], at: u64) -> u64 {
+    let c = t[at]
+    if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+}
+
+/// The character at `at`, which is there whole.
+fn char_at(t: [u8], at: u64) -> u64 {
+    let c = t[at].to_u64()
+    let n = width(t, at)
+    if n == 1 { return c }
+    let x = c & (if n == 2 { 0x1F } else if n == 3 { 0x0F } else { 0x07 })
+    for k in 1..n { x = (x << 6) | (t[at + k].to_u64() & 0x3F) }
+    x
+}
+
+fn Syntax.now(p: Syntax) -> u8 { if p.at < p.text.len() { p.text.byte(p.at) } else { 0 } }
+
+fn Syntax.is(p: Syntax, c: u8) -> bool { p.at < p.text.len() && p.text.byte(p.at) == c }
+
+fn Syntax.then(p: Syntax, c: u8) -> bool { p.at + 1 < p.text.len() && p.text.byte(p.at + 1) == c }
+
+/// Moves past the character here.
+fn Syntax.step(mut p: Syntax) { p.at += width(p.text, p.at) }
+
+/// With `x`, moves past white space and comments.
+fn Syntax.space(mut p: Syntax) {
+    if !p.flags.spaced { return }
+    while p.more() {
+        let c = char_at(p.text, p.at)
+        if is_space(c) { p.step() } else if c == '#' {
+            p.at = std.num.min(std.bytes.find_byte(p.text, p.at, p.text.len(), '\n') + 1, p.text.len())
+        } else { break }
+    }
+}
+
+/// Pattern white space.
+fn is_space(c: u64) -> bool { (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0x200E || c == 0x200F || c == 0x2028 || c == 0x2029 }
+
+fn wrong(why: str, from: u64, to: u64) -> Wrong { Wrong { why: why.clone(), at: kit.Span { from, to }, also: .None } }
+
+/// The place of the character here, which may be the end.
+fn Syntax.here(p: Syntax) -> kit.Span { kit.Span { from: p.at, to: if p.more() { p.at + width(p.text, p.at) } else { p.at } } }
+
+fn Syntax.bad_here(p: Syntax, why: str) -> Wrong { Wrong { why: why.clone(), at: p.here(), also: .None } }
+
+fn Syntax.later(mut p: Syntax, why: str, from: u64, to: u64) { if p.late.is_empty() { p.late.push(wrong(why, from, to)) } }
+
+/// Reads the whole text.
+fn Syntax.read(mut p: Syntax) -> u64 fails { Wrong } {
+    let root = p.alternatives()?
+    if p.more() { fail wrong("unopened group", p.at, p.at + 1) }
+    if !p.late.is_empty() { fail wrong(p.late[0].why, p.late[0].at.from, p.late[0].at.to) }
+    root
+}
+
+/// Whether a node stands for one certain character, or for a line end that was taken out.
+fn Syntax.one(p: Syntax, n: u64) -> bool {
+    if p.nodes[n] is .Bytes { set } { return std.u64.popcount(p.sets[set].w[0]) + std.u64.popcount(p.sets[set].w[1]) + std.u64.popcount(p.sets[set].w[2]) + std.u64.popcount(p.sets[set].w[3]) <= 1 }
+    if p.nodes[n] is .Chars { from, to } { return to == from || (to == from + 1 && p.ranges[from].lo == p.ranges[from].hi) }
+    false
+}
+
+fn Syntax.alternatives(mut p: Syntax) -> u64 fails { Wrong } {
+    let branches: Vec<u64> = []
+    let zero = p.zero
+    let banned = p.banned
+    let single = true
+    let same = true
+    let first = NONE
+    loop {
+        let n = p.sequence()?
+        if !p.one(n) { single = false }
+        if p.nodes[n] is .Bytes { set } { if first == NONE { first = set } else if set != first { same = false } } else { same = false }
+        branches.push(n)
+        if !p.is('|') { break }
+        p.at += 1
+    }
+    if single && !same {
+        // This is the same as a class, in which nothing stands alone.
+        p.zero = zero
+        p.banned = banned
+    }
+    p.joined(branches, 0, branches.len(), true)
+}
+
+/// Halved again and again, so that no part is nested deeply.
+fn Syntax.joined(mut p: Syntax, parts: Vec<u64>, from: u64, to: u64, choice: bool) -> u64 {
+    if from == to { return p.node(.Empty) }
+    if to - from == 1 { return parts[from] }
+    let middle = (from + to) / 2
+    let a = p.joined(parts, from, middle, choice)
+    let b = p.joined(parts, middle, to, choice)
+    p.node(if choice { .Alt { a, b } } else { .Cat { a, b } })
+}
+
+fn Syntax.sequence(mut p: Syntax) -> u64 fails { Wrong } {
+    let parts: Vec<u64> = []
+    // Whether the last part can be repeated.
+    let whole = false
+    loop {
+        p.space()
+        if !p.more() { break }
+        let c = p.now()
+        if c == '|' || c == ')' { break }
+        if c == '*' || c == '+' || c == '?' {
+            let start = p.at
+            if !whole { fail wrong("repetition operator missing expression", start, start + 1) }
+            p.at += 1
+            let a = parts.pop() ?? 0
+            let min: u64 = if c == '+' { 1 } else { 0 }
+            parts.push(p.repeated(a, min, if c == '?' { 1 } else { FOREVER }))
+            continue
+        }
+        if c == '{' {
+            if !whole { fail wrong("repetition operator missing expression", p.at, p.at + 1) }
+            let (min, max) = p.braces()?
+            let a = parts.pop() ?? 0
+            parts.push(p.repeated(a, min, max))
+            continue
+        }
+        whole = true
+        if c == '(' {
+            if p.group()? is .Some(n) { parts.push(n) } else { whole = false }
+        } else if c == '[' {
+            let set = p.bracket()?
+            parts.push(p.chars(set))
+        } else if c == '\\' {
+            parts.push(p.escape()?)
+        } else if c == '.' {
+            p.at += 1
+            parts.push(p.dot())
+        } else if c == '^' {
+            p.at += 1
+            p.spans = true
+            parts.push(p.node(.At { look: if p.flags.lines { .LineStart } else { .Start }, wide: p.flags.crlf }))
+        } else if c == '$' {
+            p.at += 1
+            p.spans = true
+            parts.push(p.node(.At { look: if p.flags.lines { .LineEnd } else { .End }, wide: p.flags.crlf }))
+        } else {
+            let x = char_at(p.text, p.at)
+            p.step()
+            parts.push(p.char(x))
+        }
+    }
+    p.joined(parts, 0, parts.len(), false)
+}
+
+fn Syntax.repeated(mut p: Syntax, a: u64, min: u64, max: u64) -> u64 {
+    let lazy = p.is('?')
+    if lazy { p.at += 1 }
+    p.node(.Repeat { a, min, max, lazy: lazy != p.flags.swap })
+}
+
+fn Syntax.braces(mut p: Syntax) -> (u64, u64) fails { Wrong } {
+    let start = p.at
+    p.at += 1
+    p.space()
+    if !p.more() { fail wrong("unclosed counted repetition", start, p.at) }
+    let min = p.decimal()?
+    let max = min
+    if !p.more() { fail wrong("unclosed counted repetition", start, p.at) }
+    if p.is(',') {
+        p.at += 1
+        p.space()
+        if !p.more() { fail wrong("unclosed counted repetition", start, p.at) }
+        max = if p.is('}') { FOREVER } else { p.decimal()? }
+    }
+    if !p.is('}') { fail wrong("unclosed counted repetition", start, p.at) }
+    p.at += 1
+    if min > max { fail wrong("invalid repetition count range, the start must be <= the end", start, p.at + (if p.is('?') { 1u64 } else { 0u64 })) }
+    p.space()
+    (min, max)
+}
+
+fn Syntax.decimal(mut p: Syntax) -> u64 fails { Wrong } {
+    while p.more() && is_space(char_at(p.text, p.at)) { p.step() }
+    let from = p.at
+    let x: u64 = 0
+    while p.more() && p.now() >= '0' && p.now() <= '9' {
+        if x < 0x100000000 { x = x * 10 + (p.now() - '0').to_u64() }
+        p.at += 1
+    }
+    let to = p.at
+    if from == to { fail p.bad_here("repetition quantifier expects a valid decimal") }
+    while p.more() && is_space(char_at(p.text, p.at)) { p.step() }
+    if x >= 0x100000000 { fail wrong("decimal literal invalid", from, to) }
+    x
+}
+
+/// Reads what is in parentheses. None if it only sets flags.
+fn Syntax.group(mut p: Syntax) -> Option<u64> fails { Wrong } {
+    let start = p.at
+    p.at += 1
+    p.space()
+    let kept = p.flags
+    let number: u64 = 0
+    if p.is('?') {
+        let t = p.text.view_range(p.at, p.text.len())
+        for look in [b"?="[..], b"?!"[..], b"?<="[..], b"?<!"[..]] {
+            if t.starts_with(look) { fail wrong("look-around, including look-ahead and look-behind, is not supported", start, p.at + look.len()) }
+        }
+        let named: u64 = if t.starts_with(b"?P<") { 3 } else if t.starts_with(b"?<") { 2 } else { 0 }
+        if named > 0 {
+            p.at += named
+            p.groups += 1
+            number = p.groups
+            p.name(number)?
+        } else {
+            let mark = p.at
+            p.at += 1
+            if !p.more() { fail wrong("unclosed group", start, start + 1) }
+            let (flags, any) = p.some_flags()?
+            if p.is(')') {
+                if !any { fail wrong("repetition operator missing expression", mark, mark + 1) }
+                p.at += 1
+                p.flags = flags
+                return .None
+            }
+            p.at += 1
+            p.flags = flags
+        }
+    } else {
+        p.groups += 1
+        number = p.groups
+    }
+    p.depth += 1
+    if p.depth > 249 { fail wrong("exceed the maximum number of nested parentheses/brackets (250)", start, start + 1) }
+    let inside = p.alternatives()?
+    p.depth -= 1
+    if !p.is(')') { fail wrong("unclosed group", start, start + 1) }
+    p.at += 1
+    p.flags = kept
+    .Some(if number > 0 { p.node(.Group { a: inside, n: number }) } else { inside })
+}
+
+fn Syntax.name(mut p: Syntax, number: u64) fails { Wrong } {
+    let from = p.at
+    if !p.more() { fail p.bad_here("unclosed capture group name") }
+    while !p.is('>') {
+        let c = char_at(p.text, p.at)
+        let letter = c == '_' || (if c < 128 { is_letter(c) } else { in_table("alphabetic", c) })
+        let digit = if c < 128 { (c >= '0' && c <= '9') || c == '.' || c == '[' || c == ']' } else { in_table("n", c) }
+        if !letter && !(digit && p.at > from) { fail p.bad_here("invalid capture group character") }
+        p.step()
+        if !p.more() { fail p.bad_here("unclosed capture group name") }
+    }
+    let name = kit.Span { from, to: p.at }
+    if from == p.at { fail wrong("empty capture group name", from, from) }
+    p.at += 1
+    for (other, _) in p.names {
+        if other.of(p.text) == name.of(p.text) { fail Wrong { why: "duplicate capture group name", at: name, also: .Some(other) } }
+    }
+    p.names.push((name, number))
+}
+
+fn is_letter(c: u64) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// Reads flags up to `:` or `)`. Also tells whether there were any.
+fn Syntax.some_flags(mut p: Syntax) -> (Flags, bool) fails { Wrong } {
+    let flags = p.flags
+    let from = p.at
+    let minus: Option<u64> = .None
+    let seen: Vec<(u8, u64)> = []
+    while !p.is(':') && !p.is(')') {
+        let c = p.now()
+        if c == '-' {
+            if minus is .Some(first) { fail Wrong { why: "flag negation operator repeated", at: p.here(), also: .Some(kit.Span { from: first, to: first + 1 }) } }
+            minus = .Some(p.at)
+        } else {
+            for (other, place) in seen { if other == c { fail Wrong { why: "duplicate flag", at: p.here(), also: .Some(kit.Span { from: place, to: place + 1 }) } } }
+            let on = minus.is_none()
+            match c {
+                'i' => { flags.fold = on }
+                'm' => { flags.lines = on }
+                's' => { flags.all = on }
+                'U' => { flags.swap = on }
+                'u' => { flags.wide = on }
+                'R' => { flags.crlf = on }
+                'x' => { flags.spaced = on }
+                _ => fail p.bad_here("unrecognized flag"),
+            }
+            seen.push((c, p.at))
+        }
+        p.at += 1
+        if !p.more() { fail p.bad_here("expected flag but got end of regex") }
+    }
+    if minus is .Some(k) { if k + 1 == p.at { fail wrong("dangling flag negation operator", k, k + 1) } }
+    (flags, p.at > from)
+}
+
+/// What a backslash starts.
+@derive(Copy)
+enum Escape {
+    Char { c: u64, byte: bool }
+    Class
+    Anchor { look: Look, wide: bool }
+}
+
+/// Reads an escape. A class goes into `set`.
+fn Syntax.escaped(mut p: Syntax, mut set: Vec<Range>) -> Escape fails { Wrong } {
+    let start = p.at
+    p.at += 1
+    if !p.more() { fail wrong("incomplete escape sequence, reached end of pattern prematurely", start, p.at) }
+    let c = p.now()
+    if c >= '0' && c <= '9' { fail wrong("backreferences are not supported", start, p.at + 1) }
+    if c == 'x' || c == 'u' || c == 'U' { return p.hex(c)? }
+    if c == 'p' || c == 'P' {
+        p.property(mut set)?
+        return .Class
+    }
+    p.step()
+    match c {
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => {
+            let name = if c | 32 == 'd' { "\\d" } else if c | 32 == 's' { "\\s" } else { "\\w" }
+            if p.flags.wide { let _ = add_table(name, mut set) } else { add_plain(c | 32, mut set) }
+            if c < 'a' { p.negate(mut set) }
+            return .Class
+        }
+        'a' => return .Char { c: 7, byte: false },
+        'f' => return .Char { c: 12, byte: false },
+        't' => return .Char { c: 9, byte: false },
+        'n' => return .Char { c: 10, byte: false },
+        'r' => return .Char { c: 13, byte: false },
+        'v' => return .Char { c: 11, byte: false },
+        'A' => return .Anchor { look: .Start, wide: false },
+        'z' => return .Anchor { look: .End, wide: false },
+        'B' => return .Anchor { look: .NoEdge, wide: p.flags.wide },
+        '<' => return .Anchor { look: .WordStart, wide: p.flags.wide },
+        '>' => return .Anchor { look: .WordEnd, wide: p.flags.wide },
+        'b' => return .Anchor { look: p.boundary()?, wide: p.flags.wide },
+        _ => (),
+    }
+    if c >= 128 || is_letter(c.to_u64()) { fail wrong("unrecognized escape sequence", start, p.at) }
+    .Char { c: c.to_u64(), byte: false }
+}
+
+/// What follows `\b`, which may be a name in braces.
+fn Syntax.boundary(mut p: Syntax) -> Look fails { Wrong } {
+    if !p.is('{') { return .Edge }
+    let start = p.at
+    p.at += 1
+    p.space()
+    if !p.more() { fail wrong("found either the beginning of a special word boundary or a bounded repetition on a \\b with an opening brace, but no closing brace", start, p.at) }
+    let from = p.at
+    let name = std.bytes.Bytes.new()
+    while p.more() && (is_letter(p.now().to_u64()) || p.is('-')) {
+        name.push_byte(p.now())
+        p.at += 1
+        p.space()
+    }
+    if name.is_empty() {
+        p.at = start
+        return .Edge
+    }
+    if !p.is('}') { fail wrong("special word boundary assertion is either unclosed or contains an invalid character", start, p.at) }
+    let to = p.at
+    p.at += 1
+    let n = name.view_of()
+    if n == b"start"[..] { return .WordStart }
+    if n == b"end"[..] { return .WordEnd }
+    if n == b"start-half"[..] { return .HalfStart }
+    if n == b"end-half"[..] { return .HalfEnd }
+    fail wrong("unrecognized special word boundary assertion, valid choices are: start, end, start-half or end-half", from, to)
+}
+
+fn hex_digit(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    let k = c | 32
+    if k >= 'a' && k <= 'f' { .Some((k - 'a').to_u64() + 10) } else { .None }
+}
+
+const CUT_SHORT: str = "incomplete escape sequence, reached end of pattern prematurely"
+
+fn Syntax.hex(mut p: Syntax, kind: u8) -> Escape fails { Wrong } {
+    p.at += 1
+    p.space()
+    if !p.more() { fail p.bad_here(CUT_SHORT) }
+    let x: u64 = 0
+    let from = p.at
+    let to = from
+    if p.is('{') {
+        p.at += 1
+        p.space()
+        from = p.at
+        while p.more() && !p.is('}') {
+            let .Some(d) = hex_digit(p.now()) else { fail p.bad_here("invalid hexadecimal digit") }
+            if x < 0x1000000 { x = x * 16 + d }
+            p.at += 1
+            p.space()
+        }
+        if !p.more() { fail p.bad_here(CUT_SHORT) }
+        to = p.at
+        p.at += 1
+        if from == to { fail wrong("hexadecimal literal empty", from - 1, p.at) }
+    } else {
+        for k in 0..(if kind == 'x' { 2u64 } else if kind == 'u' { 4u64 } else { 8u64 }) {
+            if k > 0 { p.space() }
+            if !p.more() { fail p.bad_here(CUT_SHORT) }
+            let .Some(d) = hex_digit(p.now()) else { fail p.bad_here("invalid hexadecimal digit") }
+            x = x * 16 + d
+            p.at += 1
+        }
+        to = p.at
+    }
+    if x > LAST_CHAR || (x >= 0xD800 && x < 0xE000) { fail wrong("hexadecimal literal is not a Unicode scalar value", from, to) }
+    .Char { c: x, byte: kind == 'x' && x < 256 }
+}
+
+fn Syntax.property(mut p: Syntax, mut set: Vec<Range>) fails { Wrong } {
+    let start = p.at - 1
+    let not = p.is('P')
+    p.at += 1
+    p.space()
+    if !p.more() { fail p.bad_here(CUT_SHORT) }
+    let name = std.bytes.Bytes.new()
+    let kind = std.bytes.Bytes.new()
+    let paired = false
+    if p.is('{') {
+        p.at += 1
+        p.space()
+        let all = std.bytes.Bytes.new()
+        while p.more() && !p.is('}') {
+            let from = p.at
+            p.step()
+            all.push_bytes(p.text.view_range(from, p.at))
+            p.space()
+        }
+        if !p.more() { fail p.bad_here(CUT_SHORT) }
+        p.at += 1
+        let n = all.len()
+        let mark = n
+        let skip: u64 = 1
+        for k in 0..n {
+            if k + 1 < n && all.byte(k) == '!' && all.byte(k + 1) == '=' && mark == n {
+                mark = k
+                skip = 2
+            }
+        }
+        if mark == n { mark = std.bytes.find_byte(all, 0, n, ':') }
+        if mark == n { mark = std.bytes.find_byte(all, 0, n, '=') }
+        if skip == 2 { not = !not }
+        paired = mark < n
+        if paired {
+            plain_name(all.view_range(0, mark), mut kind)
+            plain_name(all.view_range(mark + skip, n), mut name)
+        } else { plain_name(all, mut name) }
+    } else {
+        if p.is('\\') { fail p.bad_here("invalid Unicode character class") }
+        let from = p.at
+        p.step()
+        plain_name(p.text.view_range(from, p.at), mut name)
+    }
+    if !p.flags.wide { return p.later("Unicode not allowed here", start, p.at) }
+    if paired {
+        let k = kind.view_of()
+        let short: Option<str> = if k == b"gc"[..] || k == b"generalcategory"[..] { .Some("gc=") } else if k == b"sc"[..] || k == b"script"[..] { .Some("sc=") } else if k == b"scx"[..] || k == b"scriptextensions"[..] { .Some("scx=") } else if k == b"age"[..] { .Some("age=") } else if k == b"gcb"[..] || k == b"graphemeclusterbreak"[..] { .Some("gcb=") } else if k == b"wb"[..] || k == b"wordbreak"[..] { .Some("wb=") } else if k == b"sb"[..] || k == b"sentencebreak"[..] { .Some("sb=") } else { .None }
+        let .Some(prefix) = short else { return p.later("Unicode property not found", start, p.at) }
+        let full = std.bytes.Bytes.new()
+        full.push_str(prefix)
+        full.push_bytes(name)
+        if !add_named(full, mut set) { return p.later("Unicode property value not found", start, p.at) }
+    } else if std.bytes.find_byte(name, 0, name.len(), '=') < name.len() || name.view_of().starts_with(b"\\") || !add_named(name, mut set) {
+        return p.later("Unicode property not found", start, p.at)
+    }
+    if p.flags.fold { p.fold(mut set) }
+    if not { p.negate(mut set) }
+}
+
+/// `name` in lower case, without the parts that don't matter.
+fn plain_name(name: [u8], mut into: std.bytes.Bytes) {
+    let k: u64 = 0
+    // `is` before a name means nothing, except that `isc` isn't `c`.
+    let is = name.len() >= 2 && name[0] | 32 == 'i' && name[1] | 32 == 's'
+    if is { k = 2 }
+    for c in name[k..] {
+        if c == ' ' || c == '_' || c == '-' || c >= 128 { continue }
+        into.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    if is && into.view_of() == b"c"[..] {
+        into.clear()
+        into.push_str("isc")
+    }
+}
+
+/// Reads one number of a table at `at` and moves past it.
+fn packed(t: [u8], mut at: u64) -> u64 {
+    let x: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let c = t[at] - 48
+        at += 1
+        x |= (c & 31).to_u64() << shift
+        shift += 5
+        if c < 32 { return x }
+    }
+}
+
+/// Adds the ranges of a property. False if there is none of that name.
+fn add_named(name: [u8], mut to: Vec<Range>) -> bool {
+    let names = std.bytes.of_str(NAMES)
+    let at: u64 = 0
+    while at < names.len() {
+        let end = std.bytes.find_byte(names, at, names.len(), '\n')
+        let space = std.bytes.find_byte(names, at, end, ' ')
+        if names[at..space] == name {
+            let place: u64 = 0
+            for c in names[space + 1..end] { place = place * 10 + (c - '0').to_u64() }
+            let tables = std.bytes.of_str(TABLES)
+            let next: u64 = 0
+            for _ in 0..packed(tables, mut place) {
+                let lo = next + packed(tables, mut place)
+                let hi = lo + packed(tables, mut place)
+                // Surrogates aren't characters.
+                if lo < 0xD800 && hi > 0xDFFF {
+                    to.push(Range { lo, hi: 0xD7FF })
+                    to.push(Range { lo: 0xE000, hi })
+                } else { to.push(Range { lo, hi }) }
+                next = hi + 1
+            }
+            return true
+        }
+        at = end + 1
+    }
+    false
+}
+
+fn add_table(name: str, mut to: Vec<Range>) -> bool { add_named(std.bytes.of_str(name), mut to) }
+
+fn in_table(name: str, c: u64) -> bool {
+    let set: Vec<Range> = []
+    add_table(name, mut set) && holds_char(set, c)
+}
+
+fn holds_char(set: [Range], c: u64) -> bool {
+    for r in set { if c >= r.lo && c <= r.hi { return true } }
+    false
+}
+
+/// `\d`, `\s` and `\w` in ASCII.
+fn add_plain(kind: u8, mut to: Vec<Range>) {
+    if kind == 's' {
+        to.push(Range { lo: 9, hi: 13 })
+        to.push(Range { lo: 32, hi: 32 })
+        return
+    }
+    to.push(Range { lo: '0', hi: '9' })
+    if kind == 'd' { return }
+    to.push(Range { lo: 'A', hi: 'Z' })
+    to.push(Range { lo: '_', hi: '_' })
+    to.push(Range { lo: 'a', hi: 'z' })
+}
+
+/// Sorts ranges and joins those that touch.
+fn tidy(mut set: Vec<Range>) {
+    let sorted = true
+    for k in 1..set.len() { if set[k].lo <= set[k - 1].hi + 1 { sorted = false } }
+    if sorted { return }
+    std.slice.sort_by(mut set, |a, b| a.lo.cmp(b.lo))
+    let n: u64 = 0
+    for k in 0..set.len() {
+        let r = set[k]
+        if n > 0 && (r.lo <= set[n - 1].hi + 1 || (r.lo == 0xE000 && set[n - 1].hi == 0xD7FF && false)) {
+            if r.hi > set[n - 1].hi { set[n - 1].hi = r.hi }
+        } else {
+            set[n] = r
+            n += 1
+        }
+    }
+    set.truncate(n)
+}
+
+/// The highest value a class can hold: a character, or without Unicode a byte.
+fn Syntax.top(p: Syntax) -> u64 { if p.flags.wide { LAST_CHAR } else { 255 } }
+
+fn Syntax.negate(p: Syntax, mut set: Vec<Range>) {
+    tidy(mut set)
+    let out: Vec<Range> = []
+    let next: u64 = 0
+    for r in set {
+        if r.lo > next { push_split(next, r.lo - 1, mut out) }
+        next = r.hi + 1
+    }
+    if next <= p.top() { push_split(next, p.top(), mut out) }
+    set.clear()
+    for r in out { set.push(r) }
+}
+
+/// Adds a range without the surrogates in it.
+fn push_split(lo: u64, hi: u64, mut to: Vec<Range>) {
+    if hi < 0xD800 || lo > 0xDFFF { return to.push(Range { lo, hi }) }
+    if lo < 0xD800 { to.push(Range { lo, hi: 0xD7FF }) }
+    if hi > 0xDFFF { to.push(Range { lo: 0xE000, hi }) }
+}
+
+/// Keeps only what both hold.
+fn meet(mut a: Vec<Range>, mut b: Vec<Range>) {
+    tidy(mut a)
+    tidy(mut b)
+    let out: Vec<Range> = []
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len() && k < b.len() {
+        let lo = std.num.max(a[i].lo, b[k].lo)
+        let hi = std.num.min(a[i].hi, b[k].hi)
+        if lo <= hi { out.push(Range { lo, hi }) }
+        if a[i].hi < b[k].hi { i += 1 } else { k += 1 }
+    }
+    a.clear()
+    for r in out { a.push(r) }
+}
+
+/// Adds every other case of what `set` holds.
+fn Syntax.fold(mut p: Syntax, mut set: Vec<Range>) {
+    let n = set.len()
+    if !p.flags.wide {
+        for k in 0..n {
+            for (low, high, up) in [(65u64, 90u64, true), (97, 122, false)] {
+                let lo = std.num.max(set[k].lo, low)
+                let hi = std.num.min(set[k].hi, high)
+                if lo <= hi { set.push(if up { Range { lo: lo + 32, hi: hi + 32 } } else { Range { lo: lo - 32, hi: hi - 32 } }) }
+            }
+        }
+        return tidy(mut set)
+    }
+    // Most patterns only hold letters whose groups are known by heart.
+    if n == 1 && set[0].lo == set[0].hi && set[0].lo < 128 {
+        let c = set[0].lo
+        if !is_letter(c) { return }
+        set.push(Range { lo: c ^ 32, hi: c ^ 32 })
+        if c | 32 == 'k' { set.push(Range { lo: 0x212A, hi: 0x212A }) }
+        if c | 32 == 's' { set.push(Range { lo: 0x17F, hi: 0x17F }) }
+        return tidy(mut set)
+    }
+    p.load_folds()
+    let from: u64 = 0
+    // Groups have up to four letters, and each run leads to the next one.
+    for _ in 0..3 {
+        let upto = set.len()
+        for k in from..upto {
+            let r = set[k]
+            for (first, last, step, off) in p.folds {
+                if last < r.lo || first > r.hi { continue }
+                let lo = std.num.max(first, r.lo)
+                let hi = std.num.min(last, r.hi)
+                if step == 2 {
+                    let c = lo + (lo - first) % 2
+                    while c <= hi {
+                        let other = (c.to_i64() + off).to_u64()
+                        set.push(Range { lo: other, hi: other })
+                        c += 2
+                    }
+                } else { set.push(Range { lo: (lo.to_i64() + off).to_u64(), hi: (hi.to_i64() + off).to_u64() }) }
+            }
+        }
+        from = upto
+    }
+    tidy(mut set)
+}
+
+fn Syntax.load_folds(mut p: Syntax) {
+    if !p.folds.is_empty() { return }
+    let t = std.bytes.of_str(FOLDS)
+    let at: u64 = 0
+    let first: u64 = 0
+    while at < t.len() {
+        first += packed(t, mut at)
+        let n = packed(t, mut at)
+        let d = packed(t, mut at)
+        let step = n % 2 + 1
+        p.folds.push((first, first + n / 2 * step, step, if d % 2 == 0 { (d / 2).to_i64() } else { 0 - (d / 2 + 1).to_i64() }))
+    }
+}
+
+fn Syntax.escape(mut p: Syntax) -> u64 fails { Wrong } {
+    let set: Vec<Range> = []
+    match p.escaped(mut set)? {
+        .Char { c, byte } => {
+            // Without Unicode, `\xFF` is a byte.
+            if byte && !p.flags.wide && c >= 128 {
+                p.literal = true
+                let b = Bits { w: [0; 4] }
+                b.add(c.to_u8())
+                return p.byte_set(b)
+            }
+            p.char(c)
+        }
+        .Class => p.chars(set),
+        .Anchor { look, wide } => {
+            if look == .Start || look == .End { p.spans = true }
+            p.node(.At { look, wide })
+        }
+    }
+}
+
+fn Syntax.byte_set(mut p: Syntax, set: Bits) -> u64 {
+    let s = set
+    if s.has(p.end) { p.spans = true }
+    if p.strip {
+        let mask = 1u64 << (p.end % 64).to_u64()
+        s.w[(p.end / 64).to_u64()] &= ~mask
+        if p.flags.crlf && p.end == '\n' { s.w[0] &= ~(1u64 << 13) }
+    }
+    for k in 0..p.sets.len() { if p.sets[k] == s { return p.node(.Bytes { set: k }) } }
+    p.sets.push(s)
+    p.node(.Bytes { set: p.sets.len() - 1 })
+}
+
+fn Syntax.saw(mut p: Syntax, c: u64) {
+    p.literal = true
+    if if c < 128 { c >= 'A' && c <= 'Z' } else { in_table("uppercase", c) } { p.upper = true }
+}
+
+/// A character that stands for itself.
+fn Syntax.char(mut p: Syntax, c: u64) -> u64 {
+    p.saw(c)
+    p.only(c)
+    let set: Vec<Range> = [Range { lo: c, hi: c }]
+    if p.flags.fold { p.fold(mut set) }
+    p.chars(set)
+}
+
+/// Notes a line end that stands alone, which can't match.
+fn Syntax.only(mut p: Syntax, c: u64) {
+    if c == 0 { p.zero = true }
+    if p.strip && p.banned.is_none() && (c == p.end.to_u64() || (p.flags.crlf && c == '\r')) { p.banned = .Some(c.to_u8()) }
+}
+
+fn Syntax.dot(mut p: Syntax) -> u64 {
+    let set: Vec<Range> = []
+    if !p.flags.all {
+        set.push(Range { lo: 10, hi: 10 })
+        if p.flags.crlf { set.push(Range { lo: 13, hi: 13 }) }
+    }
+    p.negate(mut set)
+    p.chars(set)
+}
+
+/// A node for one character out of `set`.
+fn Syntax.chars(mut p: Syntax, set: Vec<Range>) -> u64 {
+    let s = set.clone()
+    tidy(mut s)
+    if s.len() == 1 && s[0].lo == s[0].hi { p.only(s[0].lo) }
+    // Bytes, or nothing but ASCII.
+    if !p.flags.wide && !(s.len() > 0 && s[s.len() - 1].hi > 255) && !(s.len() == 1 && s[0].lo == s[0].hi) || s.is_empty() || s[s.len() - 1].hi < 128 {
+        let b = Bits { w: [0; 4] }
+        for r in s { for c in r.lo..r.hi + 1 { b.add(c.to_u8()) } }
+        return p.byte_set(b)
+    }
+    for r in s { if r.lo <= p.end.to_u64() && r.hi >= p.end.to_u64() { p.spans = true } }
+    if p.strip {
+        let hole: Vec<Range> = [Range { lo: 0, hi: LAST_CHAR }]
+        hole.clear()
+        let end = p.end.to_u64()
+        if end > 0 { hole.push(Range { lo: 0, hi: end - 1 }) }
+        if p.flags.crlf && end == '\n' {
+            hole.push(Range { lo: 11, hi: 12 })
+            hole.push(Range { lo: 14, hi: LAST_CHAR })
+        } else { hole.push(Range { lo: end + 1, hi: LAST_CHAR }) }
+        meet(mut s, mut hole)
+    }
+    // The same class again takes no more room.
+    let from = p.ranges.len()
+    if p.nodes.len() > 0 && p.nodes[p.nodes.len() - 1] is .Chars { from: a, to: b } {
+        if p.ranges[a..b] == s[..] { return p.node(.Chars { from: a, to: b }) }
+    }
+    for r in s { p.ranges.push(r) }
+    p.node(.Chars { from, to: p.ranges.len() })
+}
+
+/// Reads a class in brackets.
+fn Syntax.bracket(mut p: Syntax) -> Vec<Range> fails { Wrong } {
+    let start = p.at
+    p.at += 1
+    p.depth += 1
+    if p.depth > 249 { fail wrong("exceed the maximum number of nested parentheses/brackets (250)", start, start + 1) }
+    p.space()
+    let set: Vec<Range> = []
+    let not = false
+    if !p.more() { fail wrong(OPEN_CLASS, start, p.at) }
+    if p.is('^') {
+        not = true
+        p.at += 1
+        p.space()
+        if !p.more() { fail wrong(OPEN_CLASS, start, p.at) }
+    }
+    let first = true
+    while p.is('-') {
+        first = false
+        p.saw('-')
+        set.push(Range { lo: '-', hi: '-' })
+        p.at += 1
+        p.space()
+        if !p.more() { fail wrong(OPEN_CLASS, start, start + 1) }
+    }
+    if first && p.is(']') {
+        p.saw(']')
+        set.push(Range { lo: ']', hi: ']' })
+        p.at += 1
+        p.space()
+        if !p.more() { fail wrong(OPEN_CLASS, start, p.at) }
+    }
+    let head = p.at
+    // What came before the last operator, and which one that was.
+    let left: Vec<Range> = []
+    let op: u8 = 0
+    loop {
+        p.space()
+        if !p.more() { fail wrong(OPEN_CLASS, start, head) }
+        let c = p.now()
+        if c == ']' {
+            p.at += 1
+            break
+        }
+        if c == '[' {
+            if p.posix(mut set) { continue }
+            for r in p.bracket()? { set.push(r) }
+            continue
+        }
+        if (c == '&' || c == '-' || c == '~') && p.then(c) {
+            p.at += 2
+            p.combine(mut left, op, mut set)
+            op = c
+            left = set.clone()
+            set.clear()
+            continue
+        }
+        p.range(mut set, start, head)?
+    }
+    p.combine(mut left, op, mut set)
+    if not { p.negate(mut set) }
+    p.depth -= 1
+    set
+}
+
+const OPEN_CLASS: str = "unclosed character class"
+
+/// Applies `op` to `left` and `set`, and leaves the result in `set`.
+fn Syntax.combine(mut p: Syntax, mut left: Vec<Range>, op: u8, mut set: Vec<Range>) {
+    if p.flags.fold { p.fold(mut set) } else { tidy(mut set) }
+    if op == 0 { return }
+    if op == '~' {
+        let both = left.clone()
+        let other = set.clone()
+        meet(mut both, mut other)
+        for r in left { set.push(r) }
+        p.minus(mut set, mut both)
+    } else if op == '-' {
+        let mine = left.clone()
+        p.minus(mut mine, mut set)
+        set = mine
+    } else {
+        meet(mut set, mut left)
+    }
+}
+
+/// Takes `b` out of `a`.
+fn Syntax.minus(p: Syntax, mut a: Vec<Range>, mut b: Vec<Range>) {
+    p.negate(mut b)
+    meet(mut a, mut b)
+}
+
+/// Reads a class such as `[:alpha:]`, if there is one.
+fn Syntax.posix(mut p: Syntax, mut set: Vec<Range>) -> bool {
+    let t = p.text.view_range(p.at, p.text.len())
+    if !t.starts_with(b"[:") { return false }
+    let not = t.len() > 2 && t[2] == '^'
+    let from: u64 = if not { 3 } else { 2 }
+    let to = from
+    while to < t.len() && t[to] >= 'a' && t[to] <= 'z' { to += 1 }
+    if !t[to..].starts_with(b":]") { return false }
+    let mine: Vec<Range> = []
+    let known = t[from..to] == b"ascii"[..] || t[from..to] == b"word"[..]
+    for c in 0..128u64 {
+        let yes = if t[from..to] == b"ascii"[..] { true } else if t[from..to] == b"word"[..] { is_word(c.to_u8()) } else { kit.in_class(t[from..to], c.to_u8()) }
+        if yes {
+            known = true
+            mine.push(Range { lo: c, hi: c })
+        }
+    }
+    if !known { return false }
+    p.at += to + 2
+    if p.flags.fold { p.fold(mut mine) }
+    if not { p.negate(mut mine) }
+    for r in mine { set.push(r) }
+    true
+}
+
+fn is_word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' }
+
+/// One character or class in brackets, or a range of characters.
+fn Syntax.range(mut p: Syntax, mut set: Vec<Range>, start: u64, head: u64) fails { Wrong } {
+    let from = p.at
+    let class: Vec<Range> = []
+    let anchor = false
+    let low = p.item(mut class, mut anchor)?
+    let after = p.at
+    p.space()
+    if !p.more() { fail wrong(OPEN_CLASS, start, head) }
+    let single = true
+    if p.is('-') {
+        // A minus sign before the end or another one stands for itself.
+        let k = p.at
+        p.at += 1
+        p.space()
+        single = p.is(']') || p.is('-')
+        if single { p.at = k } else if !p.more() { fail wrong(OPEN_CLASS, start, head) }
+    }
+    if single {
+        if anchor { fail wrong("invalid escape sequence found in character class", from, after) }
+        if low is .Some(c) { set.push(Range { lo: c, hi: c }) } else { for r in class { set.push(r) } }
+        return
+    }
+    let second = p.at
+    let high = p.item(mut class, mut anchor)?
+    let .Some(lo) = low else { fail wrong("invalid range boundary, must be a literal", from, after) }
+    let .Some(hi) = high else { fail wrong("invalid range boundary, must be a literal", second, p.at) }
+    if lo > hi { fail wrong("invalid character class range, the start must be <= the end", from, p.at) }
+    push_split(lo, hi, mut set)
+}
+
+/// `anchor` tells if it was neither.
+fn Syntax.item(mut p: Syntax, mut class: Vec<Range>, mut anchor: bool) -> Option<u64> fails { Wrong } {
+    let from = p.at
+    if !p.is('\\') {
+        let c = char_at(p.text, p.at)
+        p.step()
+        p.saw(c)
+        if c > 127 && !p.flags.wide { p.later("Unicode not allowed here", from, p.at) }
+        return .Some(c)
+    }
+    match p.escaped(mut class)? {
+        .Char { c, byte } => {
+            p.saw(c)
+            if c > 127 && !p.flags.wide && !byte { p.later("Unicode not allowed here", from, p.at) }
+            .Some(c)
+        }
+        .Class => .None,
+        .Anchor { .. } => {
+            anchor = true
+            .None
+        }
+    }
+}
+
+/// Shows the pattern and where the mistake is, the way the original does.
+fn Wrong.shown(w: Wrong, text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("regex parse error:\n")
+    let several = std.bytes.find_byte(text, 0, text.len(), '\n') < text.len()
+    let line: [u8; 79] = ['~'; 79]
+    if several {
+        out.push_bytes(line)
+        out.push_byte('\n')
+    }
+    let count = kit.count(text, '\n') + 1
+    if text.ends_with(b"\n") { count -= 1 }
+    let room = decimal(count).len()
+    let at: u64 = 0
+    let number: u64 = 0
+    while at < text.len() || number == 0 {
+        number += 1
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let indent: u64 = 4
+        if several {
+            let n = decimal(number)
+            indent = room + 2
+            for _ in n.len()..room { out.push_byte(' ') }
+            out.push_bytes(n)
+            out.push_str(": ")
+        } else { out.push_str("    ") }
+        out.push_bytes(text[at..end])
+        out.push_byte('\n')
+        let marks: Vec<kit.Span> = []
+        if w.also is .Some(s) { marks.push(s) }
+        marks.push(w.at)
+        if marks.len() == 2 && marks[0].from > marks[1].from { marks.reverse() }
+        let column: u64 = 0
+        let any = false
+        for m in marks {
+            if m.from < at || m.from > end || m.to > end + 1 || (m.to == end + 1 && end < text.len()) { continue }
+            if !any { for _ in 0..indent { out.push_byte(' ') } }
+            any = true
+            let to = letters(text[at..m.from])
+            while column < to {
+                out.push_byte(' ')
+                column += 1
+            }
+            let size = std.num.max(letters(text[m.from..std.num.min(m.to, end)]), 1)
+            for _ in 0..size { out.push_byte('^') }
+            column += size
+        }
+        if any { out.push_byte('\n') }
+        at = end + 1
+    }
+    if several {
+        out.push_bytes(line)
+        out.push_byte('\n')
+    }
+    // A place that goes on in the next line can't be pointed at.
+    if std.bytes.find_byte(text, w.at.from, w.at.to, '\n') < w.at.to {
+        let (line, column) = spot(text, w.at.from)
+        let (last, after) = spot(text, w.at.to)
+        out.push_str("on line ${line} (column ${column}) through line ${last} (column ${after - 1})\n")
+    }
+    out.push_str("error: ")
+    out.push_str(w.why)
+    if w.why == "backreferences are not supported" || w.why.starts_with("look-around") { out.push_str("\n\nConsider enabling PCRE2 with the --pcre2 flag, which can handle backreferences\nand look-around.") }
+    out
+}
+
+/// The line and column of a place, counted from 1.
+fn spot(text: [u8], at: u64) -> (u64, u64) {
+    let start = if std.bytes.rfind_byte(text[..at], '\n') is .Some(k) { k + 1 } else { 0 }
+    (kit.count(text[..at], '\n') + 1, letters(text[start..at]) + 1)
+}
+
+/// How many characters `t` has.
+fn letters(t: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in t { if c & 0xC0 != 0x80 { n += 1 } }
+    n
+}
+
+fn decimal(x: u64) -> std.bytes.Bytes {
+    let digits: [u8; 20] = [0; 20]
+    let from: u64 = 20
+    let rest = x
+    loop {
+        from -= 1
+        digits[from] = '0' + (rest % 10).to_u8()
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(digits[from..])
+    out
+}
+
+/// The most bytes equal to `end` that a match can hold, `FOREVER` if there is no limit.
+fn Syntax.ends_in(p: Syntax, at: u64, end: u8) -> u64 {
+    match p.nodes[at] {
+        .Empty | .At { .. } => 0,
+        .Bytes { set } => if p.sets[set].has(end) { 1 } else { 0 },
+        .Chars { from, to } => {
+            for r in p.ranges[from..to] { if r.lo <= end.to_u64() && r.hi >= end.to_u64() { return 1 } }
+            0
+        }
+        .Group { a, .. } => p.ends_in(a, end),
+        .Cat { a, b } => {
+            let (x, y) = (p.ends_in(a, end), p.ends_in(b, end))
+            if x > SEVERAL || y > SEVERAL { FOREVER } else { x + y }
+        }
+        .Alt { a, b } => std.num.max(p.ends_in(a, end), p.ends_in(b, end)),
+        .Repeat { a, max, .. } => {
+            let x = p.ends_in(a, end)
+            if x == 0 { 0 } else if x > SEVERAL || max > SEVERAL { FOREVER } else { x * max }
+        }
+    }
+}
+
+/// More line ends in a match than this count as any number.
+const SEVERAL: u64 = 1000

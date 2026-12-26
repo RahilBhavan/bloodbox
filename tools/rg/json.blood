@@ -1,0 +1,178 @@
+/// The `--json` format: one object on each line.
+namespace rg
+
+/// `t` as a JSON object: text, or base64 if it isn't valid UTF-8.
+fn push_data(mut o: std.bytes.Bytes, t: [u8]) {
+    if !is_text(t) {
+        o.push_str("{\"bytes\":\"")
+        let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        let k: u64 = 0
+        while k < t.len() {
+            let left = std.num.min(t.len() - k, 3)
+            let x = t[k].to_u64() << 16
+            if left > 1 { x |= t[k + 1].to_u64() << 8 }
+            if left > 2 { x |= t[k + 2].to_u64() }
+            o.push_byte(digits[x >> 18])
+            o.push_byte(digits[(x >> 12) & 63])
+            o.push_byte(if left > 1 { digits[(x >> 6) & 63] } else { '=' })
+            o.push_byte(if left > 2 { digits[x & 63] } else { '=' })
+            k += 3
+        }
+        o.push_str("\"}")
+        return
+    }
+    o.push_str("{\"text\":\"")
+    let from: u64 = 0
+    for k in 0..t.len() {
+        let c = t[k]
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        o.push_bytes(t[from..k])
+        from = k + 1
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            8 => o.push_str("\\b"),
+            12 => o.push_str("\\f"),
+            _ => {
+                o.push_str("\\u00")
+                let hex = b"0123456789abcdef"
+                o.push_byte(hex[(c >> 4).to_u64()])
+                o.push_byte(hex[(c & 15).to_u64()])
+            }
+        }
+    }
+    o.push_bytes(t[from..])
+    o.push_str("\"}")
+}
+
+fn Hunt.json_begin(mut h: Hunt, j: Job, mut w: Worker) needs { kit.Sys, std.os.Libc } {
+    if h.begun { return }
+    h.begun = true
+    h.from = w.out.size()
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"type\":\"begin\",\"data\":{\"path\":")
+    push_data(mut o, h.name)
+    o.push_str("}}\n")
+    w.out.put(o)
+    let _ = j.named
+}
+
+fn Hunt.json_line(mut h: Hunt, j: Job, mut w: Worker, text: [u8], from: u64, to: u64, row: Row) needs { kit.Sys, std.os.Libc } {
+    h.json_begin(j, mut w)
+    let o = std.bytes.Bytes.new()
+    o.push_str(if row == .Chosen { "{\"type\":\"match\",\"data\":{\"path\":" } else { "{\"type\":\"context\",\"data\":{\"path\":" })
+    push_data(mut o, h.name)
+    o.push_str(",\"lines\":")
+    // A line end that was added isn't part of the file.
+    let end = std.num.min(to, if h.last == FOREVER { to } else { h.last - h.base })
+    push_data(mut o, text[from..end])
+    o.push_str(",\"line_number\":")
+    if j.numbers { o.push_bytes(decimal(h.number_at(j, text, from))) } else { o.push_str("null") }
+    o.push_str(",\"absolute_offset\":")
+    o.push_bytes(decimal(h.base + from))
+    o.push_str(",\"submatches\":[")
+    let first = true
+    let spans = w.spans.clone()
+    for m in spans {
+        if !first { o.push_byte(',') }
+        first = false
+        o.push_str("{\"match\":")
+        push_data(mut o, text[from + m.from..from + m.to])
+        if j.plan.replace.is_some() {
+            let new = std.bytes.Bytes.new()
+            let places: Vec<kit.Span> = []
+            h.fill_in(j, mut w, text, from, to, [m], mut new, mut places)
+            o.push_str(",\"replacement\":")
+            push_data(mut o, new.view_range(places[0].from, places[0].to))
+        }
+        o.push_str(",\"start\":")
+        o.push_bytes(decimal(m.from))
+        o.push_str(",\"end\":")
+        o.push_bytes(decimal(m.to))
+        o.push_byte('}')
+    }
+    o.push_str("]}}\n")
+    w.out.put(o)
+}
+
+/// Seconds with six places.
+fn seconds(nanos: u64) -> std.bytes.Bytes {
+    let micros = (nanos + 500) / 1000
+    let o = decimal(micros / 1000000)
+    o.push_byte('.')
+    let rest = decimal(1000000 + micros % 1000000)
+    o.push_bytes(rest.view_range(1, 7))
+    o
+}
+
+fn Hunt.json_end(mut h: Hunt, j: Job, mut w: Worker) needs { kit.Sys, std.os.Libc } {
+    let searched = h.searched(j)
+    w.totals.files += 1
+    w.totals.lines += h.lines
+    w.totals.matches += h.matches
+    w.totals.searched += searched
+    if h.hits > 0 {
+        w.totals.with += 1
+        w.hit = true
+    }
+    if !h.begun { return }
+    let printed = w.out.size() - h.from
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"type\":\"end\",\"data\":{\"path\":")
+    push_data(mut o, h.name)
+    o.push_str(",\"binary_offset\":")
+    if h.nul is .Some(k) { o.push_bytes(decimal(k)) } else { o.push_str("null") }
+    o.push_str(",\"stats\":{\"elapsed\":{\"secs\":")
+    let nanos = now() - h.began
+    o.push_bytes(decimal(nanos / 1000000000))
+    o.push_str(",\"nanos\":")
+    o.push_bytes(decimal(nanos % 1000000000))
+    o.push_str(",\"human\":\"")
+    o.push_bytes(seconds(nanos))
+    o.push_str("s\"},\"searches\":1,\"searches_with_match\":")
+    o.push_bytes(decimal(if h.hits > 0 { 1 } else { 0 }))
+    o.push_str(",\"bytes_searched\":")
+    o.push_bytes(decimal(searched))
+    o.push_str(",\"bytes_printed\":")
+    o.push_bytes(decimal(printed))
+    o.push_str(",\"matched_lines\":")
+    o.push_bytes(decimal(h.lines))
+    o.push_str(",\"matches\":")
+    o.push_bytes(decimal(h.matches))
+    o.push_str("}}}\n")
+    w.out.put(o)
+    w.totals.printed += printed
+}
+
+fn json_total(t: Totals, elapsed: u64) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"data\":{\"elapsed_total\":{\"human\":\"")
+    o.push_bytes(seconds(elapsed))
+    o.push_str("s\",\"nanos\":")
+    o.push_bytes(decimal(elapsed % 1000000000))
+    o.push_str(",\"secs\":")
+    o.push_bytes(decimal(elapsed / 1000000000))
+    o.push_str("},\"stats\":{\"bytes_printed\":")
+    o.push_bytes(decimal(t.printed))
+    o.push_str(",\"bytes_searched\":")
+    o.push_bytes(decimal(t.searched))
+    o.push_str(",\"elapsed\":{\"human\":\"")
+    o.push_bytes(seconds(t.nanos))
+    o.push_str("s\",\"nanos\":")
+    o.push_bytes(decimal(t.nanos % 1000000000))
+    o.push_str(",\"secs\":")
+    o.push_bytes(decimal(t.nanos / 1000000000))
+    o.push_str("},\"matched_lines\":")
+    o.push_bytes(decimal(t.lines))
+    o.push_str(",\"matches\":")
+    o.push_bytes(decimal(t.matches))
+    o.push_str(",\"searches\":")
+    o.push_bytes(decimal(t.files))
+    o.push_str(",\"searches_with_match\":")
+    o.push_bytes(decimal(t.with))
+    o.push_str("}},\"type\":\"summary\"}\n")
+    o
+}

@@ -1,0 +1,554 @@
+/// What is printed for each line that was found, and for each file.
+namespace rg
+
+/// Whether nothing depends on lines once a file is known to match.
+fn Job.brief(j: Job) -> bool { !j.plan.stats && j.plan.mode != .Json && (j.plan.quiet || j.plan.mode == .With || j.plan.mode == .Without) }
+
+/// Finds out where the matches in `text[from..to]` are. `text` starts at `skip` in what is at hand. Those that go over lines may go on after it if `ahead`.
+fn Hunt.mark(mut h: Hunt, j: Job, mut w: Worker, text: [u8], from: u64, to: u64, ahead: bool, skip: u64) {
+    w.spans.clear()
+    let limit = to
+    if j.multi { limit = if ahead { std.num.min(text.len(), to + 128) } else { to } } else {
+        // Without its end, the way each line is searched.
+        if to > from && text[to - 1] == j.end { limit = to - 1 }
+        if j.end == 0 && from > 0 {
+            // Here the original takes the NUL before a line for just another character, so `^` doesn't match after it.
+            let line = copy_of(b" ")
+            line.push_bytes(text[from..limit])
+            let at: u64 = 1
+            let before = FOREVER
+            while at <= line.len() {
+                let .Some(m) = w.s.find(j.r, line, at, true) else { break }
+                at = if m.from == m.to { m.to + 1 } else { m.to }
+                if m.from == m.to && before == m.to { continue }
+                before = m.to
+                w.spans.push(kit.Span { from: m.from - 1, to: m.to - 1 })
+            }
+            return
+        }
+        if j.plan.crlf && limit > from && limit < to && text[limit - 1] == '\r' { limit -= 1 }
+    }
+    let stop = std.num.min(to, h.last - std.num.min(h.base + skip, h.last))
+    let at = from
+    let before = FOREVER
+    let fresh = true
+    while at <= limit {
+        let .Some(m) = w.s.find(j.r, text[..limit], at, fresh) else { break }
+        fresh = false
+        if m.from >= stop { break }
+        at = if m.from == m.to { m.to + 1 } else { m.to }
+        if m.from == m.to && before == m.to { continue }
+        before = m.to
+        w.spans.push(kit.Span { from: m.from - from, to: m.to - from })
+    }
+}
+
+/// Handles lines that were chosen.
+fn Hunt.matched(mut h: Hunt, j: Job, mut w: Worker, text: [u8], from: u64, to: u64) needs { kit.Sys, std.os.Libc } {
+    if j.brief() {
+        // With `-v`, the original goes on, and may still find a NUL.
+        h.done = !j.plan.invert || h.whole || !j.quits(h)
+        return
+    }
+    let stats = j.plan.stats || j.plan.mode == .Json
+    if j.plan.quiet || (j.plan.mode != .Lines && j.plan.mode != .Json) {
+        if stats || j.multi || j.plan.mode == .Matches {
+            h.mark(j, mut w, text, from, to, true, 0)
+            let lines = count_lines(text[from..to], j.end)
+            h.matches += if w.spans.is_empty() { 1 } else { w.spans.len() }
+            h.lines += lines
+        }
+        return
+    }
+    if j.exact || stats { h.mark(j, mut w, text, from, to, true, 0) } else { w.spans.clear() }
+    if stats {
+        h.matches += w.spans.len()
+        h.lines += count_lines(text[from..to], j.end)
+    }
+    if j.plan.mode == .Json { return h.json_line(j, mut w, text, from, to, .Chosen) }
+    // Once a file is known to be binary, its lines aren't printed.
+    if h.nul.is_some() && j.converts(h) {
+        h.done = true
+        return
+    }
+    h.put(j, mut w, text, from, to, .Chosen)
+}
+
+fn count_lines(t: [u8], end: u8) -> u64 { kit.count(t, end) + (if t.len() > 0 && t[t.len() - 1] != end { 1 } else { 0 }) }
+
+fn Hunt.context(mut h: Hunt, j: Job, mut w: Worker, text: [u8], from: u64, to: u64) needs { kit.Sys, std.os.Libc } {
+    if j.plan.quiet || (j.plan.mode != .Lines && j.plan.mode != .Json) { return }
+    if j.plan.invert && (j.exact || j.plan.stats || j.plan.mode == .Json) { h.mark(j, mut w, text[from..], 0, to - from, false, from) } else { w.spans.clear() }
+    if j.plan.mode == .Json { return h.json_line(j, mut w, text, from, to, .Context) }
+    if h.nul.is_some() && j.converts(h) {
+        h.done = true
+        return
+    }
+    h.put(j, mut w, text, from, to, .Context)
+}
+
+/// What tells groups of lines apart.
+fn Hunt.gap(mut h: Hunt, j: Job, mut w: Worker, at: u64) needs { kit.Sys, std.os.Libc } {
+    if at < h.low || at >= h.high { return }
+    if !h.any {
+        h.apart = true
+        return
+    }
+    if j.plan.quiet || j.plan.mode != .Lines { return }
+    if j.plan.mark is .Some(m) {
+        w.out.put(m)
+        end_line(j, mut w.out)
+    }
+}
+
+fn end_line(j: Job, mut out: Sheet) needs { std.os.Libc } {
+    if j.plan.crlf { out.byte('\r') }
+    out.byte(j.end)
+}
+
+/// Before the first output for a file.
+fn Hunt.open(mut h: Hunt, j: Job, mut w: Worker) needs { kit.Sys, std.os.Libc } {
+    if h.begun { return }
+    h.begun = true
+    // Files for which nothing was printed don't count.
+    if w.any && (if j.spread { !w.out.text.is_empty() } else { w.out.size() > 0 }) {
+        let size = w.out.size()
+        between(j, mut w.out)
+        // With several threads, what goes between files isn't counted as printed.
+        if j.spread { h.from += w.out.size() - size }
+    } else { w.apart = true }
+    w.any = true
+    if j.heading && h.named {
+        j.plan.paint.put(mut w.out, PATH, h.name)
+        if j.plan.null { w.out.byte(0) } else { end_line(j, mut w.out) }
+    }
+}
+
+/// What goes between two files.
+fn between(j: Job, mut out: Sheet) needs { std.os.Libc } {
+    if j.plan.mode != .Lines { return }
+    if j.heading { return between_end(j, mut out) }
+    if j.before > 0 || j.after > 0 { if j.plan.mark is .Some(m) {
+        out.put(m)
+        between_end(j, mut out)
+    } }
+}
+
+/// With several threads, files are kept apart by plain line ends.
+fn between_end(j: Job, mut out: Sheet) needs { std.os.Libc } { if j.spread { out.byte('\n') } else { end_line(j, mut out) } }
+
+/// The name, numbers and separators before a line or a match.
+fn Hunt.prefix(mut h: Hunt, j: Job, mut w: Worker, text: [u8], line: u64, offset: u64, column: Option<u64>, row: Row) needs { kit.Sys, std.os.Libc } {
+    let mark = if row == .Chosen { j.plan.field.view_of() } else { j.plan.context_field.view_of() }
+    let p = j.plan.paint
+    if h.named && !j.heading {
+        p.put(mut w.out, PATH, h.name)
+        if j.plan.null { w.out.byte(0) } else { w.out.put(mark) }
+    }
+    if j.numbers {
+        p.put(mut w.out, LINE, decimal(h.number_at(j, text, line)))
+        w.out.put(mark)
+    }
+    if j.column { if column is .Some(n) {
+        p.put(mut w.out, COLUMN, decimal(n))
+        w.out.put(mark)
+    } }
+    if j.plan.offsets {
+        p.put(mut w.out, COLUMN, decimal(offset))
+        w.out.put(mark)
+    }
+}
+
+/// The number of the line that starts at `line`.
+fn Hunt.number_at(mut h: Hunt, j: Job, text: [u8], line: u64) -> u64 {
+    let place = h.base + line
+    if place > h.counted {
+        h.number += kit.count(text[h.counted - h.base..line], j.end)
+        h.counted = place
+    } else if place < h.counted {
+        h.number -= kit.count(text[line..h.counted - h.base], j.end)
+        h.counted = place
+    }
+    h.number + 1
+}
+
+/// Prints the lines `text[from..to]`, or the matches in them.
+fn Hunt.put(mut h: Hunt, j: Job, mut w: Worker, text: [u8], from: u64, to: u64, row: Row) needs { kit.Sys, std.os.Libc } {
+    h.open(j, mut w)
+    let given = text[from..to]
+    // Only whole lines end with it, not single matches.
+    h.extra = if h.base + to > h.last && !(j.plan.only && !w.spans.is_empty()) { h.base + to - h.last } else { 0 }
+    let spans: Vec<kit.Span> = []
+    std.mem.swap(mut spans, mut w.spans)
+    let many = spans.len()
+    if j.plan.replace.is_some() && many > 0 {
+        let new = std.bytes.Bytes.new()
+        let places: Vec<kit.Span> = []
+        h.fill_in(j, mut w, text, from, to, spans, mut new, mut places)
+        h.put_lines(j, mut w, text, from, new, places, many, row)
+    } else { h.put_lines(j, mut w, text, from, given, spans, many, row) }
+    std.mem.swap(mut spans, mut w.spans)
+}
+
+/// Prints `t`, which stands for the lines that start at `from` in `text`, with matches at `spans`.
+fn Hunt.put_lines(mut h: Hunt, j: Job, mut w: Worker, text: [u8], from: u64, t: [u8], spans: Vec<kit.Span>, many: u64, row: Row) needs { kit.Sys, std.os.Libc } {
+    let base = h.base + from
+    let index: u64 = 0
+    let several = j.multi && row == .Chosen
+    if spans.is_empty() {
+        let at: u64 = 0
+        loop {
+            let to = if several { std.num.min(std.bytes.find_byte(t, at, t.len(), j.end) + 1, t.len()) } else { t.len() }
+            h.prefix_nth(j, mut w, text, from, t, at, base + at, .None, row)
+            h.plain_line(j, mut w, t[at..to], spans, many, row)
+            at = to
+            if at >= t.len() { return }
+        }
+    }
+    let first = spans[0].from + 1
+    if !several {
+        if j.plan.only {
+            for m in spans {
+                h.prefix(j, mut w, text, from, base + m.from, .Some(m.from + 1), row)
+                h.coloured_line(j, mut w, t[m.from..m.to], [kit.Span { from: 0, to: m.to - m.from }], many, row)
+            }
+        } else if j.plan.vimgrep {
+            for m in spans {
+                h.prefix(j, mut w, text, from, base + m.from, .Some(m.from + 1), row)
+                h.coloured_line(j, mut w, t, [m], many, row)
+            }
+        } else {
+            h.prefix(j, mut w, text, from, base, .Some(first), row)
+            h.coloured_line(j, mut w, t, spans, many, row)
+        }
+        return
+    }
+    if j.plan.vimgrep && !j.plan.only {
+        for m in spans {
+            let at: u64 = 0
+            while at < t.len() && at < m.to {
+                let to = std.num.min(std.bytes.find_byte(t, at, t.len(), j.end) + 1, t.len())
+                if to <= m.from {
+                    at = to
+                    continue
+                }
+                h.prefix_nth(j, mut w, text, from, t, at, base + at, .Some(if m.from > at { m.from - at + 1 } else { 1 }), row)
+                let none: u64 = 0
+                let line = trimmed(j, t, at, to)
+                line.to = unended(j, t, line.from, to)
+                if h.too_long(j, line.to - line.from) {
+                    // The original then goes on to the next line of the match.
+                    h.long_line(j, mut w, t, line, [m], many, mut none, row)
+                    at = to
+                    continue
+                }
+                h.inside(j, mut w, t, line, [m], mut none, row)
+                end_line(j, mut w.out)
+                break
+            }
+        }
+        return
+    }
+    let at: u64 = 0
+    while at < t.len() {
+        let to = std.num.min(std.bytes.find_byte(t, at, t.len(), j.end) + 1, t.len())
+        if j.plan.only {
+            let line = trimmed(j, t, at, unended(j, t, at, to))
+            while line.from < line.to {
+                let m = spans[index]
+                if m.to <= line.from {
+                    if index + 1 == spans.len() { break }
+                    index += 1
+                } else if line.from < m.from { line.from = std.num.min(line.to, m.from) } else {
+                    let upto = std.num.min(line.to, m.to)
+                    h.prefix_nth(j, mut w, text, from, t, at, base + m.from, .Some(m.from + 1), row)
+                    if h.too_long(j, upto - line.from) { h.long_line(j, mut w, t, kit.Span { from: line.from, to: upto }, spans, many, mut index, row) } else {
+                        j.plan.paint.put_if(mut w.out, MATCH, t[line.from..upto])
+                        end_line(j, mut w.out)
+                    }
+                    line.from = upto
+                }
+            }
+        } else {
+            h.prefix_nth(j, mut w, text, from, t, at, base + at, .Some(first), row)
+            h.part(j, mut w, t, trimmed(j, t, at, to), spans, many, mut index, row)
+        }
+        at = to
+    }
+}
+
+/// The prefix of the line that starts at `at` in `t`. Replacements may have changed how many lines there are.
+fn Hunt.prefix_nth(mut h: Hunt, j: Job, mut w: Worker, text: [u8], from: u64, t: [u8], at: u64, offset: u64, column: Option<u64>, row: Row) needs { kit.Sys, std.os.Libc } {
+    if at == 0 || !j.numbers { return h.prefix(j, mut w, text, from, offset, column, row) }
+    let _ = h.number_at(j, text, from)
+    let extra = kit.count(t[..at], j.end)
+    h.number += extra
+    h.prefix(j, mut w, text, from, offset, column, row)
+    h.number -= extra
+}
+
+fn Hunt.too_long(h: Hunt, j: Job, size: u64) -> bool { if j.plan.widest is .Some(n) { size > n } else { false } }
+
+/// Leaves out white space at the start if that was asked.
+fn trimmed(j: Job, t: [u8], from: u64, to: u64) -> kit.Span {
+    let k = from
+    if j.plan.trim { while k < to && t[k] != j.end && !(j.plan.crlf && t[k] == '\r') && blank(t[k]) { k += 1 } }
+    kit.Span { from: k, to }
+}
+
+/// Where the line ends, without its line end.
+fn unended(j: Job, t: [u8], from: u64, to: u64) -> u64 {
+    if to == from || t[to - 1] != j.end { return to }
+    if j.plan.crlf && to - 1 > from && t[to - 2] == '\r' { to - 2 } else { to - 1 }
+}
+
+/// A line without any colour in it.
+fn Hunt.plain_line(mut h: Hunt, j: Job, mut w: Worker, t: [u8], spans: [kit.Span], many: u64, row: Row) needs { kit.Sys, std.os.Libc } {
+    let line = trimmed(j, t, 0, t.len())
+    if h.too_long(j, line.to - line.from - (if line.to == t.len() { h.extra } else { 0 })) {
+        let index: u64 = 0
+        return h.long_line(j, mut w, t[line.from..], kit.Span { from: 0, to: line.to - line.from }, spans, many, mut index, row)
+    }
+    let ended = t.len() > 0 && t[t.len() - 1] == j.end
+    if j.plan.paint.on && !j.plan.paint.plain(HIGHLIGHT) && row == .Chosen && !(j.plan.vimgrep && j.multi) && !spans.is_empty() {
+        j.plan.paint.start(mut w.out, HIGHLIGHT)
+        w.out.put(t[line.from..unended(j, t, line.from, line.to)])
+        j.plan.paint.stop(mut w.out)
+        return end_line(j, mut w.out)
+    }
+    let added = h.extra > 0 && ended && line.to == t.len()
+    w.out.put(t[line.from..if added { line.to - h.extra } else { line.to }])
+    if added || !ended { end_line(j, mut w.out) }
+}
+
+fn Hunt.coloured_line(mut h: Hunt, j: Job, mut w: Worker, t: [u8], spans: [kit.Span], many: u64, row: Row) needs { kit.Sys, std.os.Libc } {
+    if j.plan.paint.plain(MATCH) { return h.plain_line(j, mut w, t, spans, many, row) }
+    let index: u64 = 0
+    h.part(j, mut w, t, trimmed(j, t, 0, t.len()), spans, many, mut index, row)
+}
+
+/// One line of `t`, with colours, and its end.
+fn Hunt.part(mut h: Hunt, j: Job, mut w: Worker, t: [u8], line: kit.Span, spans: [kit.Span], many: u64, mut index: u64, row: Row) needs { kit.Sys, std.os.Libc } {
+    if h.too_long(j, line.to - line.from - (if line.to == t.len() { h.extra } else { 0 })) { return h.long_line(j, mut w, t, line, spans, many, mut index, row) }
+    h.inside(j, mut w, t, line, spans, mut index, row)
+    end_line(j, mut w.out)
+}
+
+fn Hunt.inside(mut h: Hunt, j: Job, mut w: Worker, t: [u8], given: kit.Span, spans: [kit.Span], mut index: u64, row: Row) needs { kit.Sys, std.os.Libc } {
+    let line = kit.Span { from: given.from, to: unended(j, t, given.from, given.to) }
+    let p = j.plan.paint
+    let lit = p.on && !p.plain(HIGHLIGHT) && row == .Chosen && !(j.plan.vimgrep && j.multi) && !spans.is_empty()
+    if spans.len() == 0 || p.plain(MATCH) {
+        if lit { p.start(mut w.out, HIGHLIGHT) }
+        w.out.put(t[line.from..line.to])
+        if lit { p.stop(mut w.out) }
+        return
+    }
+    if lit { p.start(mut w.out, HIGHLIGHT) }
+    let inside = false
+    while line.from < line.to {
+        let m = spans[index]
+        if m.to <= line.from && index + 1 < spans.len() {
+            index += 1
+            continue
+        }
+        let on = m.to > line.from && line.from >= m.from
+        if inside && !on {
+            if lit { p.start(mut w.out, HIGHLIGHT) } else { p.stop(mut w.out) }
+            inside = false
+        }
+        let upto = if m.to <= line.from { line.to } else if on { std.num.min(line.to, m.to) } else { std.num.min(line.to, m.from) }
+        if on && !inside {
+            p.start(mut w.out, MATCH)
+            inside = true
+        }
+        w.out.put(t[line.from..upto])
+        line.from = upto
+    }
+    if inside { if lit { p.start(mut w.out, HIGHLIGHT) } else { p.stop(mut w.out) } }
+    if lit { p.stop(mut w.out) }
+}
+
+/// What is printed instead of a line with too many columns.
+fn Hunt.long_line(mut h: Hunt, j: Job, mut w: Worker, t: [u8], line: kit.Span, spans: [kit.Span], many: u64, mut index: u64, row: Row) needs { kit.Sys, std.os.Libc } {
+    if j.plan.preview {
+        let upto = line.from
+        let left = j.plan.widest ?? 0
+        while left > 0 && upto < line.to {
+            upto = next_cluster(t, upto, line.to)
+            left -= 1
+        }
+        h.inside(j, mut w, t, kit.Span { from: line.from, to: upto }, spans, mut index, row)
+        if spans.len() == 0 { w.out.put(b" [... omitted end of long line]") } else {
+            let more: u64 = 0
+            for m in spans { if m.from >= upto && m.from < line.to { more += 1 } }
+            w.out.put(b" [... ")
+            w.out.put(decimal(more))
+            w.out.put(if more == 1 { b" more match]"[..] } else { b" more matches]"[..] })
+        }
+        return end_line(j, mut w.out)
+    }
+    if many == 0 || j.plan.only { w.out.put(if row == .Context { b"[Omitted long context line]"[..] } else { b"[Omitted long matching line]"[..] }) } else {
+        w.out.put(b"[Omitted long line with ")
+        w.out.put(decimal(many))
+        w.out.put(b" matches]")
+    }
+    end_line(j, mut w.out)
+}
+
+/// Where the next letter with its marks ends.
+fn next_cluster(t: [u8], from: u64, to: u64) -> u64 {
+    let at = from
+    let first = first_char(t[at..to])
+    at += if first is .Some(_) { width(t, at) } else { bad_size(t[..to], at) }
+    if first == .Some(13) { return if at < to && t[at] == '\n' { at + 1 } else { at } }
+    if first == .Some(10) { return at }
+    while at < to && t[at] >= 128 {
+        let .Some(c) = first_char(t[at..to]) else { break }
+        if c != 0x200D && !in_table("gcb=ex", c) && !in_table("gcb=sm", c) { break }
+        at += width(t, at)
+    }
+    at
+}
+
+/// Puts replacements in `text[from..to]`.
+fn Hunt.fill_in(mut h: Hunt, j: Job, mut w: Worker, text: [u8], from: u64, to: u64, spans: [kit.Span], mut new: std.bytes.Bytes, mut places: Vec<kit.Span>) {
+    let at = from
+    let limit = if j.multi { std.num.min(text.len(), to + 128) } else { unended(j, text, from, to) }
+    let slots = 2 * (j.r.groups + 1)
+    let needs = false
+    for p in j.parts { if p.group.is_some() { needs = true } }
+    for m in spans {
+        new.push_bytes(text[at..from + m.from])
+        let start = new.len()
+        if needs { let _ = w.s.pike.run(j.r, text[..limit], from + m.from, slots, true, false) }
+        for p in j.parts {
+            if p.group is .Some(n) {
+                let a = w.s.pike.best[2 * n]
+                let b = w.s.pike.best[2 * n + 1]
+                if a != FOREVER && b != FOREVER { new.push_bytes(text[a..b]) }
+            } else { new.push_bytes(p.text) }
+        }
+        places.push(kit.Span { from: start, to: new.len() })
+        at = from + m.to
+    }
+    if at < to { new.push_bytes(text[at..to]) }
+}
+
+/// Splits a replacement into text and groups. A group that doesn't exist is replaced by nothing.
+fn read_parts(d: [u8], p: Syntax) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let text = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < d.len() {
+        if d[k] != '$' || k + 1 == d.len() {
+            text.push_byte(d[k])
+            k += 1
+            continue
+        }
+        if d[k + 1] == '$' {
+            text.push_byte('$')
+            k += 2
+            continue
+        }
+        let from = k + 1
+        let to = from
+        let after = from
+        if d[from] == '{' {
+            from += 1
+            to = std.bytes.find_byte(d, from, d.len(), '}')
+            after = to + 1
+            if to == d.len() { to = from }
+        } else {
+            while to < d.len() && is_word(d[to]) { to += 1 }
+            after = to
+        }
+        if from == to || !is_text(d[from..to]) {
+            text.push_byte('$')
+            k += 1
+            continue
+        }
+        k = after
+        let name = d[from..to]
+        let number: Option<u64> = .Some(0)
+        let plain = true
+        for c in name {
+            if c < '0' || c > '9' { plain = false } else if number is .Some(x) { number = if x > 1000000 { .Some(x) } else { .Some(x * 10 + (c - '0').to_u64()) } }
+        }
+        if !plain {
+            number = .None
+            for (place, n) in p.names { if place.of(p.text) == name { number = .Some(n) } }
+        }
+        let .Some(n) = number else { continue }
+        if n > p.groups { continue }
+        if !text.is_empty() {
+            parts.push(Part { text: text.clone(), group: .None })
+            text.clear()
+        }
+        parts.push(Part { text: std.bytes.Bytes.new(), group: .Some(n) })
+    }
+    if !text.is_empty() { parts.push(Part { text, group: .None }) }
+    parts
+}
+
+/// After the last line of a file.
+fn Hunt.finish(mut h: Hunt, j: Job, mut w: Worker) needs { kit.Sys, std.os.Libc } {
+    if j.plan.mode == .Json { return h.json_end(j, mut w) }
+    let p = j.plan
+    h.close(j, mut w)
+    w.totals.files += 1
+    w.totals.lines += h.lines
+    w.totals.matches += h.matches
+    w.totals.searched += h.searched(j)
+    if h.hits > 0 { w.totals.with += 1 }
+    if p.mode == .Lines { w.totals.printed += w.out.size() - h.from }
+}
+
+/// How much of the file counts as searched.
+fn Hunt.searched(h: Hunt, j: Job) -> u64 {
+    if h.nul is .Some(k) { if j.multi && !j.quits(h) { return k } else if h.whole || j.quits(h) { return std.num.min(k, h.pos) } }
+    h.pos
+}
+
+/// Prints what comes after the lines of a file, or instead of them.
+fn Hunt.close(mut h: Hunt, j: Job, mut w: Worker) needs { kit.Sys, std.os.Libc } {
+    let p = j.plan
+    // A file with a NUL that is left alone doesn't count, even if something was found before.
+    let left = h.nul.is_some() && j.quits(h) && p.mode != .Lines
+    let found = h.hits > 0
+    if left { if p.mode == .Without { w.hit = true } } else { if if p.mode == .Without { !found } else { found } { w.hit = true } }
+    if p.quiet || left { return }
+    if p.mode == .Lines {
+        let .Some(k) = h.nul else { return }
+        if !found { return }
+        // This message belongs to the file but isn't one of its lines, so nothing goes before it unless threads collect output.
+        if w.out.text.is_empty() { w.apart = j.spread } else if j.spread && !h.begun {
+            let size = w.out.size()
+            between(j, mut w.out)
+            h.from += w.out.size() - size
+        }
+        w.any = true
+        h.begun = true
+        if h.named {
+            p.paint.put(mut w.out, PATH, h.name)
+            w.out.put(b": ")
+        }
+        w.out.put(if j.quits(h) { b"WARNING: stopped searching binary file after match (found \"\\0\" byte around offset "[..] } else { b"binary file matches (found \"\\0\" byte around offset "[..] })
+        w.out.put(decimal(k))
+        w.out.put(b")\n")
+        return
+    }
+    if p.mode == .With || p.mode == .Without {
+        if found != (p.mode == .With) { return }
+        p.paint.put(mut w.out, PATH, h.name)
+        if p.null { w.out.byte(0) } else { end_line(j, mut w.out) }
+        return
+    }
+    if !found && !p.zeros { return }
+    if h.named {
+        p.paint.put(mut w.out, PATH, h.name)
+        if p.null { w.out.byte(0) } else { w.out.byte(':') }
+    }
+    w.out.put(decimal(if (p.mode == .Matches || j.multi) && !p.invert { h.matches } else { h.hits }))
+    end_line(j, mut w.out)
+}

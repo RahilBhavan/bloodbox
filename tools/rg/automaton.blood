@@ -1,0 +1,1010 @@
+/// Turns a pattern into a program, and runs that as a state machine whose states are built when they are first reached.
+///
+/// `hunt` finds out where a match ends for the first time, wherever it starts. `pin` starts at a fixed place and finds the end
+/// of the match that is preferred there. Both read bytes: a step inside a character remembers the part it has seen.
+/// Where Unicode word boundaries meet text beyond ASCII, or where that would take too long, `Pike` follows all ways at once.
+namespace rg
+
+@derive(Copy)
+enum Op {
+    Bytes { set: u64 }
+    Chars { from: u64, to: u64 }
+    /// Goes on at both, and prefers `a`.
+    Split { a: u64, b: u64 }
+    Jump { to: u64 }
+    /// Notes the place in slot `k`.
+    Slot { k: u64 }
+    At { look: Look, wide: bool }
+    Match
+}
+
+const MOST_OPS: u64 = 400000
+
+struct Regex {
+    ops: Vec<Op>
+    sets: Vec<Bits>
+    ranges: Vec<Range>
+    class: [u8; 256]
+    classes: u64 = 0
+    groups: u64 = 0
+    /// Whether the text is one line at a time, and then the byte that ends lines.
+    by_line: bool
+    end: u8
+    crlf: bool = false
+    /// Whether a `\r` before a line's end is part of that end.
+    ends: bool = false
+    /// Whether it asks for the start or end of the whole text.
+    edges: bool = false
+    /// Whether a plain `\n` is left on each line, the way the original does it when it looks at lines one by one.
+    raw: bool = false
+    looks: bool = false
+    /// Whether it matters which characters beyond ASCII are parts of words, and which are.
+    wide: bool = false
+    words: Vec<Range>
+    /// Text that every match holds. `exact` says that a match is just that.
+    needle: kit.Needle
+    exact: bool = false
+    sieve: kit.Sieve
+    /// The bytes that a match can start with, unless it can be empty.
+    first: Bits
+    hollow: bool = false
+    /// The most line ends that a match can hold.
+    tall: u64 = 0
+}
+
+/// Something that takes too much room.
+struct TooBig { }
+
+fn compile(p: Syntax, root: u64, by_line: bool) -> Regex fails { TooBig } {
+    let r = Regex {
+        ops: [], sets: p.sets.clone(), ranges: p.ranges.clone(), class: [0; 256], groups: p.groups, by_line, end: p.end, crlf: p.flags.crlf, ends: p.flags.crlf && by_line && p.end == '\n', words: [],
+        needle: kit.Needle.new(), sieve: kit.Sieve.new(), first: Bits { w: [0; 4] },
+    }
+    let run = Run { best: kit.Needle.new(), now: kit.Needle.new() }
+    run.walk(p, root)
+    run.pause()
+    r.needle = run.best.clone()
+    r.exact = run.whole && r.needle.size() > 0
+    if by_line && r.needle.holds(p.end) {
+        r.needle.clear()
+        r.exact = false
+    }
+    r.needle.aim()
+    r.emit(p, root)?
+    r.ops.push(.Match)
+    for op in r.ops {
+        if op is .At { look, wide } {
+            r.looks = true
+            match look {
+                .Start | .End => { r.edges = true }
+                .LineStart | .LineEnd => { if wide { r.crlf = true } }
+                _ => { if wide { r.wide = true } }
+            }
+        }
+    }
+    if r.wide { let _ = add_table("\\w", mut r.words) }
+    r.tall = p.ends_in(root, p.end)
+    r.sift(p.end)
+    r.sort_bytes()
+    r
+}
+
+/// Collects the longest text that every match holds.
+struct Run { best: kit.Needle, now: kit.Needle, whole: bool = true }
+
+fn Run.pause(mut u: Run) {
+    if u.now.size() > u.best.size() { u.best = u.now.clone() }
+    u.now.clear()
+}
+
+fn Run.push(mut u: Run, c: u8, fold: u8) {
+    if u.now.push(c, fold) { return }
+    u.whole = false
+    u.pause()
+    let _ = u.now.push(c, fold)
+}
+
+fn Run.walk(mut u: Run, p: Syntax, at: u64) {
+    match p.nodes[at] {
+        .Empty => (),
+        .At { .. } => { u.whole = false }
+        .Cat { a, b } => {
+            u.walk(p, a)
+            u.walk(p, b)
+        }
+        .Group { a, .. } => u.walk(p, a),
+        .Bytes { set } => {
+            if single(p.sets[set]) is .Some((c, fold)) { u.push(c, fold) } else {
+                u.whole = false
+                u.pause()
+            }
+        }
+        .Chars { from, to } => {
+            if to == from + 1 && p.ranges[from].lo == p.ranges[from].hi {
+                let bytes: [u8; 4] = [0; 4]
+                let n = encode(p.ranges[from].lo, mut bytes)
+                for c in bytes[..n] { u.push(c, 0) }
+            } else {
+                u.whole = false
+                u.pause()
+            }
+        }
+        .Repeat { a, min, max, .. } => {
+            // A few fixed rounds are like the text written out.
+            let few = min > 0 && min <= 8
+            for _ in 0..(if few { min } else { 0 }) { u.walk(p, a) }
+            if !few || max != min {
+                u.whole = false
+                u.pause()
+            }
+        }
+        .Alt { .. } => {
+            u.whole = false
+            u.pause()
+        }
+    }
+}
+
+/// The byte this set stands for, and the bit that may differ between its two cases.
+fn single(s: Bits) -> Option<(u8, u8)> {
+    let many: u64 = 0
+    let first: u64 = 256
+    let last: u64 = 0
+    for k in 0..4u64 {
+        many += std.u64.popcount(s.w[k])
+        if s.w[k] != 0 {
+            if first == 256 { first = k * 64 + std.u64.trailing_zeros(s.w[k]) }
+            last = k * 64 + 63 - std.u64.leading_zeros(s.w[k])
+        }
+    }
+    if many == 1 { return .Some((first.to_u8(), 0)) }
+    if many == 2 && last == first + 32 && is_letter(first) && first < 'a' { .Some((last.to_u8(), 32)) } else { .None }
+}
+
+/// Writes `c` as UTF-8 and returns its size.
+fn encode(c: u64, mut into: [u8; 4]) -> u64 {
+    if c < 0x80 {
+        into[0] = c.to_u8()
+        return 1
+    }
+    let n: u64 = if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    let rest = c
+    for k in 1..n {
+        into[n - k] = (0x80 | (rest & 0x3F)).to_u8()
+        rest = rest >> 6
+    }
+    into[0] = (rest | (if n == 2 { 0xC0 } else if n == 3 { 0xE0 } else { 0xF0 })).to_u8()
+    n
+}
+
+fn Regex.emit(mut r: Regex, p: Syntax, at: u64) fails { TooBig } {
+    if r.ops.len() > MOST_OPS { fail TooBig { } }
+    match p.nodes[at] {
+        .Empty => (),
+        .Bytes { set } => r.ops.push(.Bytes { set }),
+        .Chars { from, to } => {
+            if to != from + 1 || p.ranges[from].lo != p.ranges[from].hi { return r.ops.push(.Chars { from, to }) }
+            let bytes: [u8; 4] = [0; 4]
+            let n = encode(p.ranges[from].lo, mut bytes)
+            for c in bytes[..n] {
+                let s = Bits { w: [0; 4] }
+                s.add(c)
+                r.ops.push(.Bytes { set: r.set(s) })
+            }
+        }
+        .At { look, wide } => r.ops.push(.At { look, wide }),
+        .Cat { a, b } => {
+            r.emit(p, a)?
+            r.emit(p, b)?
+        }
+        .Group { a, n } => {
+            r.ops.push(.Slot { k: 2 * n })
+            r.emit(p, a)?
+            r.ops.push(.Slot { k: 2 * n + 1 })
+        }
+        .Alt { a, b } => {
+            let split = r.ops.len()
+            r.ops.push(.Match)
+            r.emit(p, a)?
+            let jump = r.ops.len()
+            r.ops.push(.Match)
+            r.ops[split] = .Split { a: split + 1, b: jump + 1 }
+            r.emit(p, b)?
+            r.ops[jump] = .Jump { to: r.ops.len() }
+        }
+        .Repeat { a, min, max, lazy } => {
+            if max == FOREVER && (min > 0 || may_be_empty(p, a)) {
+                // `a*` is like `(a+)?` if `a` may be empty.
+                let skip = r.ops.len()
+                if min == 0 { r.ops.push(.Match) }
+                for _ in 1..min { r.emit(p, a)? }
+                let start = r.ops.len()
+                r.emit(p, a)?
+                let end = r.ops.len() + 1
+                r.ops.push(if lazy { .Split { a: end, b: start } } else { .Split { a: start, b: end } })
+                if min == 0 { r.ops[skip] = if lazy { .Split { a: end, b: skip + 1 } } else { .Split { a: skip + 1, b: end } } }
+                return
+            }
+            for _ in 0..min { r.emit(p, a)? }
+            let splits: Vec<u64> = []
+            for _ in min..(if max == FOREVER { min + 1 } else { max }) {
+                if r.ops.len() > MOST_OPS { fail TooBig { } }
+                splits.push(r.ops.len())
+                r.ops.push(.Match)
+                r.emit(p, a)?
+            }
+            if max == FOREVER { r.ops.push(.Jump { to: splits[0] }) }
+            let end = r.ops.len()
+            for s in splits { r.ops[s] = if lazy { .Split { a: end, b: s + 1 } } else { .Split { a: s + 1, b: end } } }
+        }
+    }
+}
+
+fn Regex.set(mut r: Regex, s: Bits) -> u64 {
+    for k in 0..r.sets.len() { if r.sets[k] == s { return k } }
+    r.sets.push(s)
+    r.sets.len() - 1
+}
+
+fn may_be_empty(p: Syntax, at: u64) -> bool {
+    match p.nodes[at] {
+        .Empty | .At { .. } => true,
+        .Bytes { .. } | .Chars { .. } => false,
+        .Group { a, .. } => may_be_empty(p, a),
+        .Cat { a, b } => may_be_empty(p, a) && may_be_empty(p, b),
+        .Alt { a, b } => may_be_empty(p, a) || may_be_empty(p, b),
+        .Repeat { a, min, .. } => min == 0 || may_be_empty(p, a),
+    }
+}
+
+/// Finds out which bytes a match can start with, for its first few places.
+fn Regex.sift(mut r: Regex, end: u8) {
+    let share: u64 = 65536
+    let seen: Vec<u64> = Vec.filled(r.ops.len(), 0u64)
+    let todo: Vec<u64> = []
+    // Where a place is inside a character, any byte beyond ASCII will do.
+    let next: Vec<(u64, u64)> = [(0, 0)]
+    let s = kit.Sieve.new()
+    let round: u64 = 1
+    while !s.full() && r.ops.len() < 3000 {
+        let set = Bits { w: [0; 4] }
+        let after: Vec<(u64, u64)> = []
+        let ends = false
+        for (start, inside) in next {
+            if inside > 0 {
+                set.w[2] = FOREVER
+                after.push((start, inside - 1))
+                continue
+            }
+            todo.push(start)
+            while !ends {
+                if todo.is_empty() { break }
+                let at = todo[todo.len() - 1]
+                todo.truncate(todo.len() - 1)
+                if seen[at] == round { continue }
+                seen[at] = round
+                match r.ops[at] {
+                    .Match => { ends = true }
+                    .Bytes { set: k } => {
+                        for w in 0..4 { set.w[w] |= r.sets[k].w[w] }
+                        after.push((at + 1, 0))
+                    }
+                    .Chars { from, to } => {
+                        let sizes: [bool; 5] = [false; 5]
+                        for q in r.ranges[from..to] {
+                            for (n, low, high) in [(1u64, 0u64, 0x7Fu64), (2, 0x80, 0x7FF), (3, 0x800, 0xFFFF), (4, 0x10000, LAST_CHAR)] {
+                                let lo = std.num.max(q.lo, low)
+                                let hi = std.num.min(q.hi, high)
+                                if lo > hi { continue }
+                                sizes[n] = true
+                                let a: [u8; 4] = [0; 4]
+                                let b: [u8; 4] = [0; 4]
+                                let _ = encode(lo, mut a)
+                                let _ = encode(hi, mut b)
+                                for c in a[0].to_u64()..b[0].to_u64() + 1 { set.add(c.to_u8()) }
+                            }
+                        }
+                        for n in 1..5u64 { if sizes[n] { after.push((at + 1, n - 1)) } }
+                    }
+                    .Split { a, b } => {
+                        todo.push(b)
+                        todo.push(a)
+                    }
+                    .Jump { to } => todo.push(to),
+                    _ => todo.push(at + 1),
+                }
+            }
+        }
+        if ends || after.len() > 4000 {
+            if round == 1 { r.hollow = true }
+            break
+        }
+        if round == 1 { r.first = set }
+        s.push(set.w, mut share)
+        round += 1
+        next = after
+    }
+    if r.ops.len() >= 3000 { r.hollow = true }
+    if r.needle.size() < 2 && !r.exact {
+        if share < (if r.needle.size() == 1 { r.needle.share() } else { 65536 / 6 }) { r.sieve = s.clone() }
+        if r.sieve.size() > 0 { r.needle.clear() }
+    }
+    let _ = end
+}
+
+/// Bytes that no part of the pattern tells apart share a class.
+fn Regex.sort_bytes(mut r: Regex) {
+    // Whether every class takes all characters beyond ASCII or none.
+    let coarse = true
+    let used: Vec<(u64, u64)> = []
+    for op in r.ops { if op is .Chars { from, to } {
+        let known = false
+        for (f, t) in used { if f == from && t == to { known = true } }
+        if known { continue }
+        used.push((from, to))
+        let n = to - from
+        if n < 2 || r.ranges[to - 1] != (Range { lo: 0xE000, hi: LAST_CHAR }) || r.ranges[to - 2].hi != 0xD7FF || r.ranges[to - 2].lo > 0x80 { coarse = false }
+    } }
+    // For each byte, which classes hold it.
+    let shown: [u8; 256] = [0; 256]
+    let marks: Vec<u64> = Vec.filled(256, 0u64)
+    let count: u64 = 0
+    for (from, to) in used {
+        count += 1
+        for q in r.ranges[from..to] {
+            if q.lo > 127 { break }
+            for c in q.lo..std.num.min(q.hi, 127) + 1 { marks[c] = marks[c].wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(count) }
+        }
+    }
+    if !used.is_empty() { for c in 128..256u64 { marks[c] = if coarse { lead_kind(c) } else { c } + 1000 } }
+    for c in 0..256u64 {
+        let found = r.classes
+        if r.by_line && c.to_u8() == r.end { continue }
+        for k in 0..r.classes {
+            let other = shown[k]
+            if found == r.classes && marks[c] == marks[other.to_u64()] && r.alike(c.to_u8(), other) { found = k }
+        }
+        if found == r.classes {
+            shown[found] = c.to_u8()
+            r.classes += 1
+        }
+        r.class[c] = found.to_u8()
+    }
+    if r.by_line { r.class[r.end.to_u64()] = r.classes.to_u8() }
+}
+
+/// Tells bytes beyond ASCII apart as far as it matters for whether text is valid.
+fn lead_kind(c: u64) -> u64 {
+    if c < 0x90 { 0 } else if c < 0xA0 { 1 } else if c < 0xC0 { 2 } else if c < 0xC2 || c > 0xF4 { 3 } else if c < 0xE0 { 4 } else if c == 0xE0 { 5 } else if c == 0xED { 6 } else if c < 0xF0 { 7 } else if c == 0xF0 { 8 } else if c == 0xF4 { 9 } else { 10 }
+}
+
+fn Regex.alike(r: Regex, a: u8, b: u8) -> bool {
+    if r.looks && r.kind(a) != r.kind(b) { return false }
+    for s in r.sets { if s.has(a) != s.has(b) { return false } }
+    true
+}
+
+/// What is next to a place, as far as anchors care.
+const OTHER: u8 = 0
+const WORD: u8 = 1
+/// Where the text starts or ends.
+const EDGE: u8 = 2
+const NEWLINE: u8 = 3
+const RETURN: u8 = 4
+/// A byte beyond ASCII.
+const HIGH: u8 = 5
+
+@inline
+fn Regex.kind(r: Regex, c: u8) -> u8 { if is_word(c) { WORD } else if c >= 128 { HIGH } else if c == '\n' || (c == r.end && r.by_line) { NEWLINE } else if c == '\r' && r.crlf { RETURN } else { OTHER } }
+
+/// Whether `look` holds between two places. None if only the characters can tell.
+fn holds(look: Look, wide: bool, before: u8, after: u8) -> Option<bool> {
+    match look {
+        .Start => return .Some(before == EDGE),
+        .End => return .Some(after == EDGE),
+        .LineStart => return .Some(before == EDGE || before == NEWLINE || (wide && before == RETURN && after != NEWLINE)),
+        .LineEnd => return .Some(after == EDGE || (after == NEWLINE && !(wide && before == RETURN)) || (wide && after == RETURN)),
+        _ => (),
+    }
+    if wide && (before == HIGH || after == HIGH) { return .None }
+    .Some(is_edge(look, before == WORD, after == WORD))
+}
+
+fn is_edge(look: Look, before: bool, after: bool) -> bool {
+    match look {
+        .Edge => before != after,
+        .NoEdge => before == after,
+        .WordStart => !before && after,
+        .WordEnd => before && !after,
+        .HalfStart => !before,
+        _ => !after,
+    }
+}
+
+/// How much of the characters from `lo` to `hi` a class holds: 0 for none, 1 for some and 2 for all.
+fn Regex.covers(r: Regex, from: u64, to: u64, lo: u64, hi: u64) -> u64 {
+    let a = from
+    let b = to
+    // The first range that ends at `lo` or later.
+    while a < b {
+        let m = (a + b) / 2
+        if r.ranges[m].hi < lo { a = m + 1 } else { b = m }
+    }
+    if a == to || r.ranges[a].lo > hi { return 0 }
+    if r.ranges[a].lo <= lo && r.ranges[a].hi >= hi { 2 } else { 1 }
+}
+
+/// A step is the number of an operation, and inside a character also how many bytes are to come (from bit 32 on),
+/// whether any will do (bit 34) and otherwise what is known of the character (from bit 36 on).
+const INSIDE: u64 = 1 << 32
+const SURE: u64 = 1 << 34
+const SEEN: u64 = 1 << 36
+
+/// Where a step at a class goes on byte `b`. None if it doesn't fit.
+fn Regex.advance(r: Regex, step: u64, from: u64, to: u64, b: u8) -> Option<u64> {
+    let c = b.to_u64()
+    let op = step & 0xFFFFFFFF
+    let left = (step >> 32) & 3
+    if left == 0 {
+        if c < 0x80 { return if r.covers(from, to, c, c) == 2 { .Some(op + 1) } else { .None } }
+        if c < 0xC2 || c > 0xF4 { return .None }
+        let n: u64 = if c < 0xE0 { 1 } else if c < 0xF0 { 2 } else { 3 }
+        let part = c & (if n == 1 { 0x1F } else if n == 2 { 0x0F } else { 0x07 })
+        let lo = part << (6 * n)
+        let hi = lo + (1u64 << (6 * n)) - 1
+        let much = r.covers(from, to, lo, hi)
+        if much == 0 { return .None }
+        if much == 2 && c != 0xE0 && c != 0xF0 && c != 0xF4 { return .Some(op + n * INSIDE + SURE) }
+        return .Some(op + n * INSIDE + part * SEEN)
+    }
+    if c & 0xC0 != 0x80 { return .None }
+    let n = left - 1
+    if step & SURE != 0 { return .Some(if n == 0 { op + 1 } else { op + n * INSIDE + SURE }) }
+    let part = ((step >> 36) << 6) | (c & 0x3F)
+    // A longer form than needed isn't valid.
+    if (n == 1 && part < 0x20) || (n == 2 && part < 0x10) { return .None }
+    let lo = part << (6 * n)
+    let much = r.covers(from, to, lo, lo + (1u64 << (6 * n)) - 1)
+    if much == 0 { return .None }
+    if n == 0 { return .Some(op + 1) }
+    .Some(op + n * INSIDE + (if much == 2 { SURE } else { part * SEEN }))
+}
+
+const UNKNOWN: u32 = 0
+const YES: u32 = 1
+const NO: u32 = 2
+/// Only the characters around can tell.
+const QUIT: u32 = 3
+/// Where the row of the first state begins. Smaller numbers are answers.
+const FIRST: u32 = 4
+/// Added by a matcher that starts at a fixed place where a match can end before the byte.
+const ENDS: u32 = 0x80000000
+const MOST_STATES: u64 = 2000
+
+/// Working memory for one `Regex`. Each thread needs its own.
+struct Matcher {
+    next: Vec<u32>
+    width: u64
+    /// The steps each state waits at, one state after the other, and where each state's steps begin.
+    steps: Vec<u64>
+    starts: Vec<u64>
+    marks: Vec<u32>
+    fixed: bool
+    before: Vec<u8>
+    /// The round in which each step was last reached.
+    seen: Vec<u32>
+    round: u32
+    stack: Vec<u64>
+    held: Vec<u64>
+    skipped: u64
+    wasted: u64
+    /// The states at the start of a search, by what is before it. 0 where that isn't known yet.
+    rows: [u32; 6]
+}
+
+fn Matcher.new(fixed: bool) -> Matcher { Matcher { next: [], width: 0, steps: [], starts: [], marks: [], fixed, before: [], seen: [], round: 0, stack: [], held: [], skipped: 4096, wasted: 0, rows: [0; 6] } }
+
+fn Matcher.reset(mut m: Matcher, r: Regex) {
+    m.width = r.classes + 1
+    m.next.clear()
+    for _ in 0..FIRST { m.next.push(UNKNOWN) }
+    m.steps.clear()
+    m.starts.clear()
+    m.marks.clear()
+    m.before.clear()
+    m.rows = [0; 6]
+    if m.seen.len() != r.ops.len() { m.seen = Vec.filled(r.ops.len(), 0u32) }
+}
+
+/// Makes the first state the one where a line or the text starts.
+fn Matcher.start(mut m: Matcher, r: Regex) {
+    m.reset(r)
+    let _ = m.begin(r, EDGE)
+}
+
+fn Matcher.begin(mut m: Matcher, r: Regex, before: u8) -> u32 {
+    let b = if r.looks { before } else { 0 }
+    let known = m.rows[b.to_u64()]
+    if known != 0 { return known }
+    m.held.clear()
+    m.held.push(0)
+    let row = m.state(b)
+    m.rows[b.to_u64()] = row
+    row
+}
+
+fn Matcher.end_of(m: Matcher, s: u64) -> u64 { if s + 1 < m.starts.len() { m.starts[s + 1] } else { m.steps.len() } }
+
+/// The row of the state that waits at the steps in `held`, which is made if it is new.
+fn Matcher.state(mut m: Matcher, before: u8) -> u32 {
+    let mark = before.to_u32()
+    for x in m.held { mark = (mark ^ (x & 0xFFFFFFFF).to_u32() ^ (x >> 32).to_u32()).wrapping_mul(0x9E3779B1) }
+    for s in 0..m.before.len() {
+        if m.marks[s] == mark && m.before[s] == before && m.steps[m.starts[s]..m.end_of(s)] == m.held[..] { return FIRST + (s * m.width).to_u32() }
+    }
+    let row = m.next.len()
+    m.starts.push(m.steps.len())
+    for x in m.held { m.steps.push(x) }
+    m.before.push(before)
+    m.marks.push(mark)
+    for _ in 0..m.width { m.next.push(UNKNOWN) }
+    row.to_u32()
+}
+
+/// Sorts a list of steps and leaves each one in once.
+fn sort_steps(mut f: Vec<u64>) {
+    let sorted = true
+    for k in 1..f.len() { if f[k] <= f[k - 1] { sorted = false } }
+    if sorted { return }
+    std.slice.sort_by(mut f, |a, b| a.cmp(b))
+    let kept: u64 = 0
+    for i in 0..f.len() {
+        let x = f[i]
+        if kept == 0 || f[kept - 1] != x {
+            f[kept] = x
+            kept += 1
+        }
+    }
+    f.truncate(kept)
+}
+
+/// Works out where the state at `row` goes on byte `c`, or at the end of the text if there is none.
+@inline(never)
+fn Matcher.build(mut m: Matcher, r: Regex, row: u32, c: Option<u8>) -> u32 {
+    let s = (row - FIRST).to_u64() / m.width
+    let before = m.before[s]
+    let after: u8 = if c is .Some(b) { r.kind(b) } else { EDGE }
+    m.round += 1
+    m.stack.clear()
+    let k = m.end_of(s)
+    while k > m.starts[s] {
+        k -= 1
+        m.stack.push(m.steps[k])
+    }
+    m.held.clear()
+    let found = false
+    let quit = false
+    while !m.stack.is_empty() {
+        let step = m.stack[m.stack.len() - 1]
+        m.stack.truncate(m.stack.len() - 1)
+        let i = step & 0xFFFFFFFF
+        if step == i {
+            if m.seen[i] == m.round { continue }
+            m.seen[i] = m.round
+        }
+        match r.ops[i] {
+            .Match => {
+                found = true
+                break
+            }
+            .Bytes { set } => { if c is .Some(b) { if r.sets[set].has(b) { m.held.push(step + 1) } } }
+            .Chars { from, to } => { if c is .Some(b) { if r.advance(step, from, to, b) is .Some(next) { m.held.push(next) } } }
+            .Split { a, b } => {
+                m.stack.push(b)
+                m.stack.push(a)
+            }
+            .Jump { to } => m.stack.push(to),
+            .Slot { .. } => m.stack.push(step + 1),
+            .At { look, wide } => {
+                // If this `\r` belongs to the line's end, only a look at the line without it can tell.
+                if r.ends && ((look == .End && after == RETURN) || (before == RETURN && c.is_none())) {
+                    quit = true
+                    break
+                }
+                if holds(look, wide, before, after) is .Some(yes) { if yes { m.stack.push(step + 1) } } else {
+                    quit = true
+                    break
+                }
+            }
+        }
+    }
+    let ends = if found && m.fixed { ENDS } else { 0 }
+    let b = if r.looks { after } else { 0 }
+    let answer = if quit { QUIT } else if found && !m.fixed {
+        YES
+    } else if c.is_none() {
+        // The next line starts in the first state.
+        if m.fixed { NO | ends } else { FIRST }
+    } else if m.fixed && m.held.is_empty() {
+        NO | ends
+    } else {
+        // A match may also start at the next byte.
+        if !m.fixed {
+            m.held.push(0)
+            sort_steps(mut m.held)
+        }
+        if m.before.len() >= MOST_STATES {
+            // Too many states: start over with just this one. The old one's row is gone.
+            let kept = m.held.clone()
+            m.reset(r)
+            let _ = m.begin(r, EDGE)
+            m.held = kept
+            return m.state(b) | ends
+        }
+        m.state(b) | ends
+    }
+    m.next[row.to_u64() + if c is .Some(b) { r.class[b.to_u64()].to_u64() } else { r.classes }] = answer
+    answer
+}
+
+/// Follows `next` from `row` at `text[at]`. Returns an answer, or `UNKNOWN` where the table has none yet.
+@overflow(wrap)
+fn follow(next: [u32], class: [u8; 256], classes: u64, text: [u8], mut row: u32, mut at: u64) -> u32 {
+    let here = row
+    let k = at
+    while k < text.len() {
+        let go = next[here.to_u64() + class[text[k].to_u64()].to_u64()]
+        if go < FIRST {
+            row = here
+            at = k
+            return go
+        }
+        here = go
+        k += 1
+    }
+    row = here
+    at = k
+    next[here.to_u64() + classes]
+}
+
+/// Whether a match ends in `text`, and where for the first time, from `from` on. `text` is a line without its end, or everything.
+fn Matcher.reaches(mut m: Matcher, r: Regex, text: [u8], from: u64) -> (u32, u64) {
+    if m.width == 0 { m.start(r) }
+    let row = if from == 0 { FIRST } else { m.begin(r, r.kind(text[from - 1])) }
+    let at = from
+    loop {
+        let go = follow(m.next, r.class, r.classes, text, mut row, mut at)
+        if go == UNKNOWN { go = m.build(r, row, if at < text.len() { .Some(text[at]) } else { .None }) }
+        if go == YES || go == QUIT { return (go, at) }
+        if at >= text.len() { return (NO, at) }
+        row = go
+        at += 1
+    }
+}
+
+/// A place in the first line from `from` on where a match ends or only the characters can tell. `text` holds whole lines.
+fn Matcher.first(mut m: Matcher, r: Regex, text: [u8], from: u64) -> (u32, u64) {
+    if m.width == 0 { m.start(r) }
+    let at = from
+    let row = FIRST
+    loop {
+        let go = follow(m.next, r.class, r.classes, text, mut row, mut at)
+        if at >= text.len() { return (NO, at) }
+        if go == UNKNOWN { go = m.build(r, row, if text[at] == r.end { .None } else { .Some(text[at]) }) }
+        if go == YES || go == QUIT { return (go, at) }
+        row = go
+        at += 1
+    }
+}
+
+/// Where the preferred match that starts at `from` ends. `left` is how many bytes it may still look at.
+fn Matcher.pin(mut m: Matcher, r: Regex, text: [u8], from: u64, mut left: u64) -> (u32, u64) {
+    if m.width == 0 { m.start(r) }
+    let row = if from == 0 { FIRST } else { m.begin(r, r.kind(text[from - 1])) }
+    let at = from
+    let to = FOREVER
+    loop {
+        let class = if at < text.len() { r.class[text[at].to_u64()].to_u64() } else { r.classes }
+        let go = m.next[row.to_u64() + class]
+        if go == UNKNOWN { go = m.build(r, row, if at < text.len() { .Some(text[at]) } else { .None }) }
+        if go == QUIT { return (QUIT, 0) }
+        if go & ENDS != 0 { to = at }
+        row = go & (ENDS - 1)
+        if row < FIRST || at == text.len() { return if to == FOREVER { (NO, 0) } else { (YES, to) } }
+        at += 1
+        if left == 0 { return (QUIT, 0) }
+        left -= 1
+    }
+}
+
+/// What one thread needs to search with a `Regex`.
+struct Seeker { hunt: Matcher, fixed: Matcher, pike: Pike }
+
+fn Seeker.new() -> Seeker { Seeker { hunt: Matcher.new(false), fixed: Matcher.new(true), pike: Pike { steps: [], slots: [], next: [], later: [], seen: [], round: 0, stack: [], now: [], best: [] } } }
+
+/// The first match in `text` from `from` on. What is before `from` still counts for anchors. `fresh` says that nothing is known
+/// about this part of the text yet.
+fn Seeker.find(mut s: Seeker, r: Regex, text: [u8], from: u64, fresh: bool) -> Option<kit.Span> {
+    if r.exact {
+        return if r.needle.find(text, from) is .Some(at) { .Some(kit.Span { from: at, to: at + r.needle.size() }) } else { .None }
+    }
+    let start = from
+    if r.sieve.size() > 0 {
+        let .Some(at) = r.sieve.find(text, from) else { return .None }
+        start = at
+    } else if r.needle.size() > 0 && !r.by_line && r.tall != FOREVER {
+        // A match holds the needle, so it is around one, within as many lines as a match can go over.
+        let next = from
+        loop {
+            let .Some(k) = r.needle.find(text, next) else { return .None }
+            start = k
+            for _ in 0..r.tall + 1 {
+                if start == from { break }
+                start = if std.bytes.rfind_byte(text[from..start - 1], r.end) is .Some(e) { from + e + 1 } else { from }
+            }
+            let to = k
+            for _ in 0..r.tall + 2 { if to < text.len() { to = std.num.min(std.bytes.find_byte(text, to, text.len(), r.end) + 1, text.len()) } }
+            let (answer, _) = s.hunt.reaches(r, text[..to], start)
+            if answer != NO { break }
+            next = k + 1
+        }
+    } else if r.needle.size() > 0 && fresh && r.needle.find(text, from).is_none() { return .None }
+    let (answer, last) = s.hunt.reaches(r, text, start)
+    if answer == NO { return .None }
+    if answer == YES {
+        let left = 4 * (last - start) + 4096
+        let at = start
+        while at <= last {
+            if r.hollow || (at < text.len() && r.first.has(text[at])) {
+                let (found, to) = s.fixed.pin(r, text, at, mut left)
+                if found == YES { return .Some(kit.Span { from: at, to }) }
+                if found == QUIT { return s.pike.span(r, text, at, false) }
+            }
+            at += 1
+        }
+    }
+    s.pike.span(r, text, start, false)
+}
+
+/// Whether anything in `line` matches.
+fn Seeker.matches(mut s: Seeker, r: Regex, line: [u8]) -> bool {
+    if r.exact { return r.needle.find(line, 0).is_some() }
+    let (answer, _) = s.hunt.reaches(r, line, 0)
+    answer == YES || (answer == QUIT && s.pike.span(r, line, 0, true).is_some())
+}
+
+fn Seeker.line_around(text: [u8], low: u64, p: u64, end: u8) -> kit.Span {
+    let from = if std.bytes.rfind_byte(text[low..p], end) is .Some(k) { low + k + 1 } else { low }
+    kit.Span { from, to: std.bytes.find_byte(text, p, text.len(), end) + 1 }
+}
+
+/// Where a line ends without its line end.
+fn Regex.bare(r: Regex, text: [u8], line: kit.Span) -> u64 {
+    if (r.ends || r.raw) && line.to - 1 > line.from && text[line.to - 2] == '\r' { line.to - 2 } else if r.raw { line.to } else { line.to - 1 }
+}
+
+/// The first line of `text` from `from` on that matches, with its end. `text` holds whole lines.
+fn Seeker.line(mut s: Seeker, r: Regex, text: [u8], from: u64) -> Option<kit.Span> {
+    let at = from
+    while r.raw && at < text.len() {
+        let line = Seeker.line_around(text, at, at, r.end)
+        if s.matches(r, text[line.from..r.bare(text, line)]) { return .Some(line) }
+        at = line.to
+    }
+    if r.raw { return .None }
+    while r.sieve.size() > 0 && s.hunt.wasted <= s.hunt.skipped {
+        let .Some(p) = r.sieve.find(text, at) else { return .None }
+        let line = Seeker.line_around(text, at, p, r.end)
+        let (answer, _) = s.hunt.reaches(r, text[line.from..r.bare(text, line)], p - line.from)
+        if answer == YES || (answer == QUIT && s.pike.span(r, text[line.from..r.bare(text, line)], p - line.from, true).is_some()) { return .Some(line) }
+        // If it stops for nothing too often, it isn't used any more.
+        s.hunt.skipped += p - at
+        s.hunt.wasted += 64
+        at = line.to
+    }
+    while at < text.len() {
+        let sure = r.exact
+        let p: u64 = 0
+        if r.needle.size() > 0 {
+            let .Some(k) = r.needle.find(text, at) else { return .None }
+            p = k
+        } else {
+            let (answer, k) = s.hunt.first(r, text, at)
+            if answer == NO { return .None }
+            sure = answer == YES
+            p = k
+        }
+        let line = Seeker.line_around(text, at, p, r.end)
+        if sure || s.matches(r, text[line.from..r.bare(text, line)]) { return .Some(line) }
+        at = line.to
+    }
+    .None
+}
+
+/// Follows every way to match at the same time, the preferred ones first, and remembers where groups are.
+struct Pike {
+    steps: Vec<u64>
+    /// The slots of each step, one after the other.
+    slots: Vec<u64>
+    next: Vec<u64>
+    later: Vec<u64>
+    seen: Vec<u32>
+    round: u32
+    /// Steps to go through, or slots to put back: `(operation, FOREVER)` or `(slot, old value)`.
+    stack: Vec<(u64, u64)>
+    now: Vec<u64>
+    best: Vec<u64>
+}
+
+fn Pike.span(mut k: Pike, r: Regex, text: [u8], from: u64, any: bool) -> Option<kit.Span> {
+    if k.run(r, text, from, 2, false, any) { .Some(kit.Span { from: k.best[0], to: k.best[1] }) } else { .None }
+}
+
+/// Finds the first match from `from` on, or with `here` the one that starts there. `best` gets `size` slots. With `any`, any match will do.
+fn Pike.run(mut k: Pike, r: Regex, text: [u8], from: u64, size: u64, here: bool, any: bool) -> bool {
+    if k.seen.len() != r.ops.len() {
+        k.seen = Vec.filled(r.ops.len(), 0u32)
+        k.round = 0
+    }
+    k.steps.clear()
+    k.slots.clear()
+    let found = false
+    let at = from
+    loop {
+        // What is waiting at this place goes through its operations; `next` holds what waits at the next one.
+        k.round += 1
+        k.next.clear()
+        k.later.clear()
+        let done = false
+        for j in 0..k.steps.len() {
+            k.now.clear()
+            for x in k.slots[j * size..(j + 1) * size] { k.now.push(x) }
+            if k.enter(r, text, k.steps[j], at, size) {
+                found = true
+                done = true
+                break
+            }
+        }
+        if !done && !found && (!here || at == from) {
+            k.now.clear()
+            for _ in 0..size { k.now.push(FOREVER) }
+            k.now[0] = at
+            if k.enter(r, text, 0, at, size) { found = true }
+        }
+        if found && any { return true }
+        if at == text.len() || (k.next.is_empty() && (found || here)) { return found }
+        std.mem.swap(mut k.steps, mut k.next)
+        std.mem.swap(mut k.slots, mut k.later)
+        at += 1
+    }
+}
+
+/// Follows `step` at `at`. True if it matches, and then `best` holds the slots.
+fn Pike.enter(mut k: Pike, r: Regex, text: [u8], step: u64, at: u64, size: u64) -> bool {
+    k.stack.clear()
+    k.stack.push((step, FOREVER))
+    while !k.stack.is_empty() {
+        let (here, old) = k.stack[k.stack.len() - 1]
+        k.stack.truncate(k.stack.len() - 1)
+        if old != FOREVER {
+            k.now[here] = old.wrapping_add(FOREVER)
+            continue
+        }
+        let i = here & 0xFFFFFFFF
+        if here == i {
+            if k.seen[i] == k.round { continue }
+            k.seen[i] = k.round
+        }
+        match r.ops[i] {
+            .Match => {
+                k.best.clear()
+                for x in k.now { k.best.push(x) }
+                k.best[1] = at
+                return true
+            }
+            .Bytes { set } => { if at < text.len() && r.sets[set].has(text[at]) { k.wait(here + 1) } }
+            .Chars { from, to } => { if at < text.len() { if r.advance(here, from, to, text[at]) is .Some(next) { k.wait(next) } } }
+            .Split { a, b } => {
+                k.stack.push((b, FOREVER))
+                k.stack.push((a, FOREVER))
+            }
+            .Jump { to } => k.stack.push((to, FOREVER)),
+            .Slot { k: n } => {
+                if n < size {
+                    k.stack.push((n, k.now[n].wrapping_add(1)))
+                    k.now[n] = at
+                }
+                k.stack.push((here + 1, FOREVER))
+            }
+            .At { look, wide } => { if r.looks_right(look, wide, text, at) { k.stack.push((here + 1, FOREVER)) } }
+        }
+    }
+    false
+}
+
+fn Pike.wait(mut k: Pike, step: u64) {
+    k.next.push(step)
+    for x in k.now { k.later.push(x) }
+}
+
+/// Whether `look` holds at `at`, asking the characters there if need be.
+fn Regex.looks_right(r: Regex, look: Look, wide: bool, text: [u8], at: u64) -> bool {
+    let before: u8 = if at == 0 { EDGE } else { r.kind(text[at - 1]) }
+    let after: u8 = if at == text.len() { EDGE } else { r.kind(text[at]) }
+    if holds(look, wide, before, after) is .Some(yes) { return yes }
+    let a = before == WORD
+    let b = after == WORD
+    // Next to bytes that aren't valid, some of these never hold.
+    let strict = look == .NoEdge || look == .HalfStart || look == .HalfEnd
+    if before == HIGH && look != .HalfEnd {
+        if last_char(text[..at]) is .Some(c) { a = r.covers_word(c) } else if strict { return false }
+    }
+    if after == HIGH && look != .HalfStart {
+        if first_char(text[at..]) is .Some(c) { b = r.covers_word(c) } else if strict { return false }
+    }
+    is_edge(look, a, b)
+}
+
+fn Regex.covers_word(r: Regex, c: u64) -> bool {
+    let a: u64 = 0
+    let b = r.words.len()
+    while a < b {
+        let m = (a + b) / 2
+        if r.words[m].hi < c { a = m + 1 } else { b = m }
+    }
+    a < r.words.len() && r.words[a].lo <= c
+}
+
+/// The character that `t` starts with, if it is valid.
+fn first_char(t: [u8]) -> Option<u64> {
+    if t.is_empty() { return .None }
+    let c = t[0]
+    if c < 0x80 { return .Some(c.to_u64()) }
+    if c < 0xC2 || c > 0xF4 { return .None }
+    let n = width(t, 0)
+    if t.len() < n { return .None }
+    for k in 1..n { if t[k] & 0xC0 != 0x80 { return .None } }
+    let x = char_at(t, 0)
+    if (n == 3 && x < 0x800) || (n == 4 && x < 0x10000) || x > LAST_CHAR || (x >= 0xD800 && x < 0xE000) { return .None }
+    .Some(x)
+}
+
+/// The last character of `t`, if it is valid.
+fn last_char(t: [u8]) -> Option<u64> {
+    let k = t.len()
+    let low = if k > 4 { k - 4 } else { 0 }
+    while k > low {
+        k -= 1
+        // As in the original, stray bytes after a character are overlooked.
+        if t[k] & 0xC0 != 0x80 { return first_char(t[k..]) }
+    }
+    .None
+}
+
+/// Where the first match of `pattern` in `text` is, for tests. (9, 9) if there is none, (8, 8) if the pattern is wrong.
+fn place_of(pattern: [u8], text: [u8], by_line: bool) -> (u64, u64) {
+    let p = Syntax.new(copy_of(pattern), Flags {})
+    p.strip = by_line
+    try {
+        let root = p.read()?
+        let r = compile(p, root, by_line)?
+        let s = Seeker.new()
+        return if s.find(r, text, 0, true) is .Some(m) { (m.from, m.to) } else { (9, 9) }
+    } catch { _ => return (8, 8) }
+}
+
+test "patterns find the leftmost match and prefer the first branch" {
+    assert place_of(b"b+", b"abbc", true) == (1, 3)
+    assert place_of(b"ab|abc", b"xabc", true) == (1, 3)
+    assert place_of(b"abc|ab", b"xabc", true) == (1, 4)
+    assert place_of(b"a.*?c", b"abcc", true) == (0, 3)
+    assert place_of(b"\\bb", b"ab b", true) == (3, 4)
+    assert place_of(b"q", b"abc", true) == (9, 9)
+    assert place_of(b"(", b"abc", true) == (8, 8)
+}
+
+test "matches over several lines are found around a needle" {
+    assert place_of(b"a\\nneedle\\n", b"b\na\nneedle\n", false) == (2, 11)
+    assert place_of(b"needle\\n[xy]", b"needle\nz\nneedle\ny", false) == (9, 17)
+    assert place_of(b"needle\\n[xy]", b"needle\nz\nneedle\nz", false) == (9, 9)
+}

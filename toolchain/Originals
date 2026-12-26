@@ -1,5 +1,6 @@
 # The original programs that the tools are checked against, at pinned versions. A dated Arch snapshot,
-# because other systems ship other versions, and their output differs.
+# because other systems ship other versions, and their output differs. ripgrep has its own pin.
 FROM docker.io/library/archlinux:base-20261220.0.641360@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
 RUN echo 'Server=https://archive.archlinux.org/repos/2026/12/20/$repo/os/$arch' > /etc/pacman.d/mirrorlist \
- && pacman -Syu --noconfirm --needed python bubblewrap git && rm -rf /var/cache/pacman/pkg
+ && pacman -Syu --noconfirm --needed python bubblewrap git \
+ && pacman -U --noconfirm https://archive.archlinux.org/packages/r/ripgrep/ripgrep-15.2.0-1-x86_64.pkg.tar.zst && rm -rf /var/cache/pacman/pkg

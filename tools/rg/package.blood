@@ -1,0 +1,5 @@
+Package {
+    name: "rg"
+    deps: [Dep { name: "kit", allow_ffi: true, caps: [.Env] }]
+    ffi: Ffi {}
+}

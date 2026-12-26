@@ -1,0 +1,200 @@
+/// What comes out: text that is collected before it is written, and colours.
+namespace rg
+
+/// Output that is collected so that small writes share one system call. With `keep`, nothing is written: a thread waits for its
+/// turn and then takes everything from `text`.
+struct Sheet { text: std.bytes.Bytes, keep: bool, lost: i32 = 0, sent: u64 = 0, codes: u64 = 0 }
+
+fn Sheet.new(keep: bool) -> Sheet { Sheet { text: std.bytes.Bytes.new(), keep } }
+
+fn Sheet.flush(mut s: Sheet) needs { std.os.Libc } {
+    if s.lost == 0 && !s.text.is_empty() { try { kit.write_all(1, s.text)? } catch { std.os.Errno { code } => { s.lost = code } } }
+    s.sent += s.text.len()
+    s.text.clear()
+}
+
+/// How much was printed so far, not counting what only sets colours.
+/// Forgets what wasn't written yet.
+fn Sheet.wipe(mut s: Sheet) {
+    s.text.clear()
+    s.codes = 0
+}
+
+fn Sheet.size(s: Sheet) -> u64 { s.sent + s.text.len() - s.codes }
+
+@inline
+fn Sheet.put(mut s: Sheet, d: [u8]) needs { std.os.Libc } {
+    s.text.push_bytes(d)
+    if !s.keep && s.text.len() >= 32768 { s.flush() }
+}
+
+fn Sheet.byte(mut s: Sheet, c: u8) needs { std.os.Libc } { s.text.push_byte(c) }
+
+const PATH: u64 = 0
+const LINE: u64 = 1
+const COLUMN: u64 = 2
+const MATCH: u64 = 3
+const HIGHLIGHT: u64 = 4
+
+/// The look of one part. `fg` and `bg` hold what goes into the escape sequence.
+struct Style { fg: std.bytes.Bytes, bg: std.bytes.Bytes, named: bool = false, bold: bool = false, bright: bool = false, line: bool = false, slant: bool = false }
+
+struct Paint { styles: Vec<Style>, on: bool = false }
+
+fn Style.none() -> Style { Style { fg: std.bytes.Bytes.new(), bg: std.bytes.Bytes.new() } }
+
+fn Paint.usual() -> Paint {
+    let p = Paint { styles: [] }
+    for k in 0..5u64 {
+        let s = Style.none()
+        let c: u8 = if k == PATH { '5' } else if k == LINE { '2' } else if k == MATCH { '1' } else { 0 }
+        if c != 0 {
+            s.fg.push_byte(c)
+            s.named = true
+        }
+        s.bold = k == MATCH
+        p.styles.push(s)
+    }
+    p
+}
+
+fn lowered(t: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for c in t { b.push_byte(lower(c.to_u64()).to_u8()) }
+    b
+}
+
+/// Reads a number from 0 to 255, plain or as `0x` and digits.
+fn small_number(t: [u8]) -> Option<u64> {
+    let hex = t.starts_with(b"0x")
+    let digits = if hex { t[2..] } else { t }
+    if digits.is_empty() { return .None }
+    let x: u64 = 0
+    for c in digits {
+        let .Some(d) = hex_digit(c) else { return .None }
+        if d > 9 && !hex { return .None }
+        x = x * (if hex { 16 } else { 10 }) + d
+        if x > 255 { return .None }
+    }
+    .Some(x)
+}
+
+/// Applies one `--colors`.
+fn Paint.change(mut p: Paint, name: [u8], spec: [u8]) needs { kit.Io } {
+    let a = std.bytes.find_byte(spec, 0, spec.len(), ':')
+    let part = lowered(spec[..a])
+    let n = part.view_of()
+    let bad: Vec<std.bytes.Bytes> = []
+    if a == spec.len() {
+        wrong_value(name, [b"invalid color spec format: '", spec, b"'. Valid format is '(path|line|column|match|highlight):(fg|bg|style):(value)'."])
+        return
+    }
+    let b = std.bytes.find_byte(spec, a + 1, spec.len(), ':')
+    let kind = lowered(spec[a + 1..b])
+    let which = if n == b"path"[..] { PATH } else if n == b"line"[..] { LINE } else if n == b"column"[..] { COLUMN } else if n == b"match"[..] { MATCH } else if n == b"highlight"[..] { HIGHLIGHT } else { 9 }
+    if which == 9 { wrong_value(name, [b"unrecognized output type '", spec[..a], b"'. Choose from: path, line, column, match, highlight."]) }
+    let q = kind.view_of()
+    if q == b"none"[..] {
+        p.styles[which] = Style.none()
+        return
+    }
+    if q != b"fg"[..] && q != b"bg"[..] && q != b"style"[..] { wrong_value(name, [b"unrecognized spec type '", spec[a + 1..b], b"'. Choose from: fg, bg, style, none."]) }
+    if b == spec.len() || std.bytes.find_byte(spec, b + 1, spec.len(), ':') < spec.len() {
+        wrong_value(name, [b"invalid color spec format: '", spec, b"'. Valid format is '(path|line|column|match|highlight):(fg|bg|style):(value)'."])
+    }
+    let value = spec[b + 1..]
+    let low = lowered(value)
+    let w = low.view_of()
+    let s = p.styles[which].clone()
+    if q == b"style"[..] {
+        if w == b"bold"[..] { s.bold = true } else if w == b"nobold"[..] { s.bold = false } else if w == b"intense"[..] { s.bright = true } else if w == b"nointense"[..] { s.bright = false } else if w == b"underline"[..] { s.line = true } else if w == b"nounderline"[..] { s.line = false } else if w == b"italic"[..] { s.slant = true } else if w == b"noitalic"[..] { s.slant = false } else {
+            wrong_value(name, [b"unrecognized style attribute '", value, b"'. Choose from: nobold, bold, nointense, intense, nounderline, underline, noitalic, italic."])
+        }
+        p.styles[which] = s
+        return
+    }
+    let code = std.bytes.Bytes.new()
+    let named = false
+    let names = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+    for k in 0..8u64 { if std.bytes.of_str(names[k]).view_of() == w {
+        code.push_byte('0' + k.to_u8())
+        named = true
+    } }
+    if !named {
+        let commas = kit.count(value, ',')
+        if commas == 0 {
+            if small_number(value) is .Some(x) {
+                code.push_str("8;5;")
+                code.push_bytes(decimal(x))
+            } else {
+                let digits = true
+                for c in value { if hex_digit(c).is_none() { digits = false } }
+                if digits && !value.is_empty() { wrong_value(name, [b"unrecognized ansi256 color number, should be '[0-255]' (or a hex number), but is '", value, b"'"]) }
+                wrong_value(name, [b"unrecognized color name '", value, b"'. Choose from: black, blue, green, red, cyan, magenta, yellow, white"])
+            }
+        } else {
+            let from: u64 = 0
+            let good = commas == 2
+            code.push_str("8;2")
+            while good && from <= value.len() {
+                let to = std.bytes.find_byte(value, from, value.len(), ',')
+                if small_number(value[from..to]) is .Some(x) {
+                    code.push_byte(';')
+                    code.push_bytes(decimal(x))
+                } else { good = false }
+                from = to + 1
+            }
+            if !good { wrong_value(name, [b"unrecognized RGB color triple, should be '[0-255],[0-255],[0-255]' (or a hex triple), but is '", value, b"'"]) }
+        }
+    }
+    if q == b"fg"[..] {
+        s.fg = code
+        s.named = named
+    } else { s.bg = code }
+    p.styles[which] = s
+    let _ = bad.len()
+}
+
+/// Whether `part` looks like everything else.
+fn Paint.plain(p: Paint, part: u64) -> bool {
+    let s = p.styles[part]
+    !p.on || (s.fg.is_empty() && s.bg.is_empty() && !s.bold && !s.bright && !s.line && !s.slant)
+}
+
+fn Paint.start(p: Paint, mut out: Sheet, part: u64) needs { std.os.Libc } {
+    if !p.on { return }
+    let s = p.styles[part]
+    let before = out.size()
+    out.put(b"\x1b[0m")
+    if s.bold { out.put(b"\x1b[1m") }
+    if s.slant { out.put(b"\x1b[3m") }
+    if s.line { out.put(b"\x1b[4m") }
+    // '3' and '4' come before the code of a text colour and of a background.
+    for (code, base) in [(s.fg, 51u8), (s.bg, 52u8)] {
+        if code.is_empty() { continue }
+        out.put(b"\x1b[")
+        out.byte(base)
+        // Bright colours are the second eight of the 256.
+        if s.bright && code.len() == 1 {
+            out.put(b"8;5;")
+            out.put(decimal((code.byte(0) - '0').to_u64() + 8))
+        } else { out.put(code) }
+        out.byte('m')
+    }
+    out.codes += out.size() - before
+}
+
+fn Paint.stop(p: Paint, mut out: Sheet) needs { std.os.Libc } {
+    if !p.on { return }
+    out.put(b"\x1b[0m")
+    out.codes += 4
+}
+
+fn Paint.put(p: Paint, mut out: Sheet, part: u64, d: [u8]) needs { std.os.Libc } {
+    p.start(mut out, part)
+    out.put(d)
+    p.stop(mut out)
+}
+
+/// Like `put`, but adds nothing where `part` looks like everything else.
+fn Paint.put_if(p: Paint, mut out: Sheet, part: u64, d: [u8]) needs { std.os.Libc } { if p.plain(part) { out.put(d) } else { p.put(mut out, part, d) } }

@@ -1,0 +1,537 @@
+/// Going through one file: which lines match, and which others are printed with them.
+namespace rg
+
+/// The original reads this much at a time. It shows where a file stops when a NUL turns up.
+const BLOCK: u64 = 65536
+
+/// What all threads share.
+struct Job {
+    /// Whether several threads search.
+    spread: bool = false
+    plan: Plan
+    r: Regex
+    /// Settled questions: whether lines carry names, numbers and columns, whether names go on lines of their own.
+    named: bool
+    numbers: bool
+    column: bool
+    heading: bool
+    before: u64
+    after: u64
+    end: u8
+    /// Whether matches may go over several lines.
+    multi: bool
+    /// Whether the original looks at lines one by one, instead of looking for the next match.
+    slow: bool
+    /// Whether to find out where matches are in each line.
+    exact: bool
+    /// Whether files that the user named are looked at as a whole, the way the original maps them, and whether time is measured.
+    mapped: bool
+    timed: bool
+    /// The parts of the replacement: text, or the number of a group.
+    parts: Vec<Part>
+}
+
+/// Text, or what a group matched.
+struct Part { text: std.bytes.Bytes, group: Option<u64> }
+
+/// What was found in all files.
+@derive(Copy)
+struct Totals { matches: u64 = 0, lines: u64 = 0, with: u64 = 0, files: u64 = 0, printed: u64 = 0, searched: u64 = 0, nanos: u64 = 0 }
+
+@derive(Eq, Copy)
+enum Row { Chosen, Context }
+
+/// One thread's memory.
+struct Worker {
+    s: Seeker
+    out: Sheet
+    /// Where matches are in the line at hand, from its start.
+    spans: Vec<kit.Span>
+    /// The line with its replacements, and where those are.
+    new: std.bytes.Bytes
+    places: Vec<kit.Span>
+    buffer: std.bytes.Bytes
+    /// A file that had to be converted, and how much of it was searched.
+    held: std.bytes.Bytes
+    used: u64 = 0
+    totals: Totals
+    /// Whether anything was printed for an earlier file, if this thread prints right away.
+    any: bool = false
+    /// Whether something has to go between the output of other threads and what this one has collected.
+    apart: bool = false
+    /// Whether this thread printed anything.
+    wrote: bool = false
+    hit: bool = false
+    failed: bool = false
+}
+
+fn Worker.new(keep: bool) -> Worker { Worker { s: Seeker.new(), out: Sheet.new(keep), spans: [], new: std.bytes.Bytes.new(), places: [], buffer: std.bytes.Bytes.new(), held: std.bytes.Bytes.new(), totals: Totals {} } }
+
+/// Where the search of one file stands. Places are counted from the start of the file.
+struct Hunt {
+    name: std.bytes.Bytes
+    named: bool
+    /// A file that wasn't named by the user: one with a NUL is left alone.
+    implied: bool
+    /// Where the text at hand starts.
+    base: u64 = 0
+    /// How many lines there are before `counted`.
+    number: u64 = 0
+    counted: u64 = 0
+    hits: u64 = 0
+    matches: u64 = 0
+    lines: u64 = 0
+    /// When the search began, if somebody wants to know how long it took.
+    began: u64 = 0
+    /// Lines still to print after the last chosen one, and where the last printed line ends.
+    trailing: u64 = 0
+    shown: u64 = 0
+    /// Whether any line was handed on, and how much was printed before this file.
+    any: bool = false
+    begun: bool = false
+    from: u64 = 0
+    nul: Option<u64> = .None
+    /// The whole file is at hand, so NULs are noticed only where the original looks for them.
+    whole: bool = false
+    /// Where the search has got to.
+    pos: u64 = 0
+    done: bool = false
+    /// Whether as many matches as were asked for have been found.
+    full: bool = false
+    due: bool = false
+    /// With `-v`, where the line ends that ended the lines at hand.
+    bound: u64 = 0
+    /// With `-v` and `--stop-on-nonmatch`, the original goes on taking lines after the limit, if that wasn't reached in the first group
+    /// of lines.
+    odd: bool = false
+    /// Where the file ends, once that is known. A line end after it was added here.
+    last: u64 = 0xFFFFFFFFFFFFFFFF
+    /// How much of the line at hand was added.
+    extra: u64 = 0
+    /// Only lines that start between these places are printed and counted. The rest is another thread's work.
+    low: u64 = 0
+    high: u64 = 0xFFFFFFFFFFFFFFFF
+    /// Whether the first thing printed starts a new group of lines.
+    apart: bool = false
+}
+
+fn Hunt.new(name: [u8], named: bool, implied: bool) -> Hunt { Hunt { name: copy_of(name), named, implied } }
+
+fn Job.quits(j: Job, h: Hunt) -> bool { h.implied && j.plan.binary == .Auto && !j.plan.nulls }
+fn Job.converts(j: Job, h: Hunt) -> bool { j.plan.binary != .Text && !j.plan.nulls && !(h.implied && j.plan.binary == .Auto) }
+
+/// Whether the line at `from` is this thread's to print.
+fn Hunt.mine(h: Hunt, from: u64) -> bool { h.base + from >= h.low && h.base + from < h.high }
+
+/// Goes through the lines in `text[from..]`, all of them whole. Lines before `from` may be needed as context.
+fn Hunt.scan(mut h: Hunt, j: Job, mut w: Worker, text: [u8], from: u64) needs { kit.Sys, std.os.Libc } {
+    let at = from
+    if h.full && h.trailing == 0 && !j.plan.passthru && !h.whole {
+        h.done = true
+        return
+    }
+    if j.plan.invert && h.full && h.trailing > 0 && !h.whole {
+        // Of lines that were read after the limit was reached, the first one is taken, whether it matches or not.
+        h.full = false
+        h.odd = j.plan.stop
+        h.bound = h.base + text.len()
+        while at < text.len() && !h.done && (h.odd || at == from) {
+            let stop = std.bytes.find_byte(text, at, text.len(), j.end) + 1
+            h.choose(j, mut w, text, at, stop)
+            at = stop
+        }
+        at = text.len()
+    }
+    while at < text.len() && !h.done {
+        let found = w.s.line(j.r, text, at)
+        if j.plan.invert {
+            let line = found ?? kit.Span { from: text.len(), to: text.len() }
+            h.bound = h.base + line.to
+            if !h.full { h.odd = j.plan.stop && !j.plan.passthru && h.hits > 0 }
+            if j.plan.stop && h.hits > 0 && at == line.from && !(h.full && !h.odd) {
+                h.halt(j, mut w, text, line, at == from)
+                break
+            }
+            while at < line.from && !h.done {
+                let stop = std.bytes.find_byte(text, at, line.from, j.end) + 1
+                h.choose(j, mut w, text, at, stop)
+                at = stop
+            }
+            if h.done && !h.full && h.nul.is_some() && !j.plan.passthru && j.converts(h) {
+                if h.whole {
+                    h.pos = h.bound
+                    return
+                }
+                // The original then leaves out the rest of the lines at hand, but goes on with those it reads next, unless context
+                // is due from before or the limit is reached.
+                h.pos = if h.hits >= (j.plan.most ?? FOREVER) && j.after == 0 { h.bound } else { h.base + text.len() }
+                if (h.any && j.after > 0) || (j.plan.most is .Some(n) && h.hits >= n) { return }
+                h.done = false
+                h.trailing = 0
+                return
+            }
+            if h.odd && h.full && !h.done {
+                // Then the original takes all lines that are left at hand, whether they match or not.
+                at = line.from
+                while at < text.len() && !h.done {
+                    let stop = std.bytes.find_byte(text, at, text.len(), j.end) + 1
+                    h.choose(j, mut w, text, at, stop)
+                    at = stop
+                }
+                break
+            }
+            if h.odd && !h.done && found.is_some() {
+                // From the second group on, the first line that matches is the end.
+                h.halt(j, mut w, text, line, false)
+                break
+            }
+            at = line.to
+        } else if found is .Some(line) {
+            if j.plan.stop && h.hits > 0 && line.from > at {
+                h.stop_at(j, mut w, text, at)
+                break
+            }
+            h.choose(j, mut w, text, line.from, line.to)
+            at = line.to
+        } else {
+            if j.plan.stop && h.hits > 0 { h.stop_at(j, mut w, text, at) }
+            break
+        }
+    }
+    if !h.done {
+        h.trail(j, mut w, text, text.len())
+        if !h.done { h.pos = h.base + text.len() }
+    }
+}
+
+/// Ends a search with `-v` at `line`, which matches. Of the lines after the last chosen one, only this one is shown.
+fn Hunt.halt(mut h: Hunt, j: Job, mut w: Worker, text: [u8], line: kit.Span, first: bool) needs { kit.Sys, std.os.Libc } {
+    if j.plan.passthru || h.full { h.trail(j, mut w, text, if first { line.to } else { line.from }) }
+    if h.done { return }
+    if h.trailing > 0 { h.aside(j, mut w, text, line.from, line.to) }
+    h.pos = h.bound
+    h.done = true
+}
+
+/// Ends the search at the line at `at`, which doesn't match. It may still be context.
+fn Hunt.stop_at(mut h: Hunt, j: Job, mut w: Worker, text: [u8], at: u64) needs { kit.Sys, std.os.Libc } {
+    let to = std.num.min(std.bytes.find_byte(text, at, text.len(), j.end) + 1, text.len())
+    h.trail(j, mut w, text, to)
+    h.pos = h.base + to
+    h.done = true
+}
+
+/// Takes the lines `text[from..to]` that match, or that don't if that was asked. Only matches over several lines give more than one.
+@inline
+fn Hunt.choose(mut h: Hunt, j: Job, mut w: Worker, text: [u8], from: u64, to: u64) needs { kit.Sys, std.os.Libc } {
+    if h.full && !h.odd { return h.trail(j, mut w, text, to) }
+    let old = h.pos
+    h.pos = if j.multi && !j.plan.invert { std.num.max(h.pos, h.base + to) } else { h.base + to }
+    // The match at hand counts before the lines above it are printed.
+    if !j.multi { h.due = !j.plan.invert && h.hits + 1 >= (j.plan.most ?? FOREVER) }
+    if !h.odd || h.full { h.trail(j, mut w, text, from) }
+    h.due = false
+    if h.done { return }
+    if j.before > 0 || j.plan.passthru {
+        h.lead(j, mut w, text, from)
+        if h.done && !j.plan.passthru { h.pos = old }
+    }
+    // A match after the last line end is on no line.
+    if h.done || from == to { return }
+    if (j.before > 0 || j.after > 0) && h.base + from > h.shown { h.gap(j, mut w, h.base + from) }
+    if h.whole && h.look(j, text, from, to) {
+        h.done = true
+        return
+    }
+    if h.mine(from) {
+        h.hits += 1
+        h.matched(j, mut w, text, from, to)
+    }
+    if h.done && h.nul.is_some() && j.converts(h) { return }
+    h.any = true
+    h.shown = h.base + to
+    h.trailing = j.after
+    if j.plan.most is .Some(n) { if h.hits >= n && (!j.multi || j.plan.invert) {
+        h.full = true
+        if j.plan.invert && !j.multi && !h.odd { h.pos = h.bound }
+    } }
+    // Looking at lines one by one, the original notices that at the next line, which it may still have to read.
+    if h.full && j.after == 0 && !j.plan.passthru { h.done = !j.slow || j.multi || h.whole || to < text.len() }
+}
+
+/// In a file that is at hand as a whole, looks for a NUL in the part that matters. True if that ends the search.
+fn Hunt.look(mut h: Hunt, j: Job, text: [u8], from: u64, to: u64) -> bool {
+    if h.nul.is_none() && (j.quits(h) || j.converts(h)) {
+        let k = std.bytes.find_byte(text, from, to, 0)
+        if k < to { h.nul = .Some(h.base + k) }
+    }
+    h.nul.is_some() && j.quits(h)
+}
+
+/// The lines before the chosen one at `at`.
+fn Hunt.lead(mut h: Hunt, j: Job, mut w: Worker, text: [u8], at: u64) needs { kit.Sys, std.os.Libc } {
+    let low = if h.shown > h.base { h.shown - h.base } else { 0 }
+    let start = at
+    let left = if j.plan.passthru { FOREVER } else { j.before }
+    while left > 0 && start > low {
+        start = if std.bytes.rfind_byte(text[low..start - 1], j.end) is .Some(k) { low + k + 1 } else { low }
+        left -= 1
+    }
+    if start == at { return }
+    if !j.plan.passthru && h.base + start > h.shown && !(h.nul.is_some() && !h.whole && j.converts(h)) { h.gap(j, mut w, h.base + start) }
+    while start < at && !h.done {
+        let stop = std.num.min(std.bytes.find_byte(text, start, at, j.end) + 1, at)
+        h.aside(j, mut w, text, start, stop)
+        start = stop
+    }
+}
+
+/// Lines after the last chosen one, as many as are due and end by `to`.
+fn Hunt.trail(mut h: Hunt, j: Job, mut w: Worker, text: [u8], to: u64) needs { kit.Sys, std.os.Libc } {
+    if h.trailing == 0 && !j.plan.passthru { return }
+    let at = if h.shown > h.base { h.shown - h.base } else { 0 }
+    while (h.trailing > 0 || j.plan.passthru) && at < to && !h.done {
+        let stop = std.num.min(std.bytes.find_byte(text, at, to, j.end) + 1, to)
+        h.aside(j, mut w, text, at, stop)
+        if h.trailing > 0 { h.trailing -= 1 }
+        at = stop
+        if j.plan.stop && if j.plan.invert { j.plan.passthru && h.hits > 0 && !h.full } else { h.full } {
+            h.pos = h.base + stop
+            h.done = true
+        }
+    }
+    if h.full && h.trailing == 0 && !j.plan.passthru { h.done = true }
+}
+
+/// A line that is printed though it wasn't chosen.
+fn Hunt.aside(mut h: Hunt, j: Job, mut w: Worker, text: [u8], from: u64, to: u64) needs { kit.Sys, std.os.Libc } {
+    if h.whole && h.look(j, text, from, to) {
+        h.done = true
+        return
+    }
+    h.shown = h.base + to
+    h.any = true
+    // After the last match that was asked for, other lines are looked at one by one, and those that match are still marked.
+    if h.full && j.plan.passthru && j.plan.invert {
+        h.hits += 1
+        return h.matched(j, mut w, text, from, to)
+    }
+    if (h.full || h.due) && !j.slow && (!j.plan.stop || j.plan.invert && !h.odd) {
+        let end = if text[to - 1] == j.end { to - 1 } else { to }
+        if j.plan.crlf && h.base + to <= h.last { end = if end > from && end < to && text[end - 1] == '\r' { end - 1 } else { to } }
+        if w.s.find(j.r, text[from..end], 0, true).is_some() != j.plan.invert {
+            h.pos = h.base + to
+            h.hits += 1
+            return h.matched(j, mut w, text, from, to)
+        }
+    }
+    if h.mine(from) { h.context(j, mut w, text, from, to) }
+    if if j.multi { h.done && j.plan.passthru } else { j.slow } { h.pos = h.base + to }
+}
+
+/// Notes a NUL before the lines in `text[from..to]` are searched, and makes line ends of all of them if the search goes on.
+fn Hunt.check(mut h: Hunt, j: Job, mut text: [u8], from: u64, to: u64) -> bool {
+    let quits = j.quits(h)
+    if !quits && !j.converts(h) { return false }
+    let k = std.bytes.find_byte(text, from, to, 0)
+    if k == to { return false }
+    if h.nul.is_none() { h.nul = .Some(h.base + k) }
+    if quits { return true }
+    while k < to {
+        text[k] = '\n'
+        k = std.bytes.find_byte(text, k, to, 0)
+    }
+    false
+}
+
+/// Searches what can be read from `fd` from `have` bytes in `w.buffer` on, block by block. `peeked` says whether the original
+/// has looked for a byte order mark and found none.
+fn Hunt.read_on(mut h: Hunt, fd: i32, j: Job, mut w: Worker, have: u64, peeked: bool) needs { kit.Sys, std.os.Libc } fails { std.os.Errno } {
+    // The buffer is lent out, and kept for the next file.
+    let text = std.bytes.Bytes.new()
+    std.mem.swap(mut text, mut w.buffer)
+    let code = 0i32
+    try { h.read_with(fd, j, mut w, mut text, have, peeked)? } catch { std.os.Errno { code: c } => { code = c } }
+    std.mem.swap(mut text, mut w.buffer)
+    if code != 0 { fail std.os.Errno { code } }
+}
+
+/// More of the file: from `fd`, or from `w.held` if there is none.
+fn more(fd: i32, mut w: Worker, mut into: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if fd >= 0 { return kit.read(fd, mut into)? }
+    let n = std.num.min(into.len(), w.held.len() - w.used)
+    for k in 0..n { into[k] = w.held.byte(w.used + k) }
+    w.used += n
+    n
+}
+
+/// Drops the lines before `start` that aren't needed any more from `text`, which holds `to` bytes.
+fn Hunt.shift(mut h: Hunt, j: Job, mut text: std.bytes.Bytes, mut start: u64, mut to: u64) {
+    let keep = if j.before > 0 || (j.timed && j.after > 0) { h.reach_back(j, text, start) } else { start }
+    if keep > 0 {
+        // Lines have to be counted before they are gone.
+        if j.numbers && h.counted < h.base + keep { let _ = h.number_at(j, text, keep) }
+        let size = text.len()
+        std.slice.copy_within(mut text.slice_mut(0, size), 0, keep, to - keep)
+        h.base += keep
+        start -= keep
+        to -= keep
+    }
+}
+
+fn Hunt.read_with(mut h: Hunt, fd: i32, j: Job, mut w: Worker, mut text: std.bytes.Bytes, have: u64, peeked: bool) needs { kit.Sys, std.os.Libc } fails { std.os.Errno } {
+    let to = have
+    // Where the first line starts that wasn't searched yet.
+    let start: u64 = 0
+    let fresh = have > 0
+    loop {
+        if !fresh {
+            h.shift(j, mut text, mut start, mut to)
+            if to + 1 >= text.len() { text.resize(text.len() * 2 - 1, 0) }
+            let size = text.len() - 1
+            let got = more(fd, mut w, mut text.slice_mut(to, size))?
+            if got == 0 { break }
+            if !h.whole && h.check(j, mut text.slice_mut(0, size), to, to + got) {
+                if j.before > 0 || j.after > 0 { h.pos = h.base }
+                h.finish(j, mut w)
+                return
+            }
+            to += got
+        } else {
+            let size = text.len()
+            // The original reads three bytes on their own, to look for a byte order mark. Lines in them are searched before the rest.
+            if peeked && to > 3 {
+                let k = std.bytes.find_byte(text, 0, 3, 0)
+                if k == 3 || !(j.quits(h) || j.converts(h)) { if std.bytes.rfind_byte(text.view_range(0, 3), j.end) is .Some(e) {
+                    h.scan(j, mut w, text.view_range(0, e + 1), 0)
+                    start = e + 1
+                    if h.done { return h.finish(j, mut w) }
+                    h.shift(j, mut text, mut start, mut to)
+                } }
+            }
+            if h.whole {
+                if h.look(j, text, 0, std.num.min(to, BLOCK)) { return h.finish(j, mut w) }
+            } else if h.check(j, mut text.slice_mut(0, size), 0, to) {
+                if j.before > 0 || j.after > 0 { h.pos = h.base + h.reach_back(j, text, start) }
+                return h.finish(j, mut w)
+            }
+        }
+        let from = start
+        fresh = false
+        if std.bytes.rfind_byte(text.view_range(from, to), j.end) is .Some(k) {
+            let whole = from + k + 1
+            h.scan(j, mut w, text.view_range(0, whole), start)
+            start = whole
+            if h.done || w.out.lost != 0 { return h.finish(j, mut w) }
+        }
+    }
+    if to > start {
+        // The last line has no end of its own.
+        h.last = h.base + to
+        let end = to
+        if j.plan.crlf && text.byte(to - 1) == '\r' && j.end == '\n' {
+            // This one isn't part of a line end.
+            if to + 2 > text.len() { text.resize(to + 2, 0) }
+            text.set(to, '\r')
+            end += 1
+        }
+        text.set(end, j.end)
+        h.scan(j, mut w, text.view_range(0, end + 1), start)
+        h.pos = std.num.min(h.pos, h.base + to)
+    }
+    h.finish(j, mut w)
+}
+
+/// Where the lines start that may go before a chosen line at `start`.
+fn Hunt.reach_back(h: Hunt, j: Job, text: [u8], start: u64) -> u64 {
+    let low = if h.shown > h.base { h.shown - h.base } else { 0 }
+    let at = start
+    // One more than needed, because the original counts what it keeps as not searched yet if it stops at a NUL.
+    let left = if j.timed { j.before + 1 } else { j.before }
+    while left > 0 && at > low {
+        at = if std.bytes.rfind_byte(text[low..at - 1], j.end) is .Some(k) { low + k + 1 } else { low }
+        left -= 1
+    }
+    at
+}
+
+/// Searches a file that is at hand as a whole. `text` has room for a line end after its `size` bytes.
+fn Hunt.run_whole(mut h: Hunt, j: Job, mut w: Worker, mut text: std.bytes.Bytes) needs { kit.Sys, std.os.Libc } {
+    let size = text.len()
+    h.whole = true
+    if h.look(j, text, 0, std.num.min(size, BLOCK)) { return h.finish(j, mut w) }
+    if j.multi {
+        h.last = size
+        h.run_multi(j, mut w, text)
+        return h.finish(j, mut w)
+    }
+    if size > 0 && text.byte(size - 1) != j.end {
+        if j.plan.crlf && text.byte(size - 1) == '\r' && j.end == '\n' { text.push_byte('\r') }
+        text.push_byte(j.end)
+    }
+    h.last = size
+    h.scan(j, mut w, text, 0)
+    h.pos = std.num.min(h.pos, size)
+    h.finish(j, mut w)
+}
+
+/// Finds matches that may go over several lines. Those on neighbouring lines are printed together.
+fn Hunt.run_multi(mut h: Hunt, j: Job, mut w: Worker, text: [u8]) needs { kit.Sys, std.os.Libc } {
+    let at: u64 = 0
+    let last: Option<kit.Span> = .None
+    let taken: u64 = 0
+    let most = j.plan.most ?? FOREVER
+    let fresh = true
+    while at < text.len() && !h.done {
+        // The original takes what is left for a text of its own, so `^` and `\\A` can match again wherever the last match ended.
+        let found = w.s.find(j.r, text[at..], 0, fresh)
+        if found is .Some(m) { found = .Some(kit.Span { from: at + m.from, to: at + m.to }) }
+        fresh = false
+        if j.plan.invert {
+            let from = at
+            let to = text.len()
+            if found is .Some(m) {
+                let line = lines_of(text, m, j.end)
+                to = line.from
+                at = if line.to > line.from { line.to } else { line.to + 1 }
+            } else { at = text.len() }
+            while from < to && !h.done {
+                let stop = std.num.min(std.bytes.find_byte(text, from, to, j.end) + 1, to)
+                h.choose(j, mut w, text, from, stop)
+                from = stop
+            }
+            continue
+        }
+        let .Some(m) = found else { break }
+        if taken == most { break }
+        taken += 1
+        at = if m.from == m.to { m.to + 1 } else { m.to }
+        let line = lines_of(text, m, j.end)
+        if last is .Some(before) {
+            if before.to >= line.from {
+                last = .Some(kit.Span { from: before.from, to: line.to })
+                continue
+            }
+            h.due = taken > most
+            h.choose(j, mut w, text, before.from, before.to)
+            if h.done && h.nul.is_some() { h.pos = at }
+        }
+        last = .Some(line)
+    }
+    if last is .Some(before) { if !h.done {
+        h.pos = text.len()
+        h.due = taken == most
+        h.choose(j, mut w, text, before.from, before.to)
+    } }
+    if h.done { return }
+    if last.is_none() { h.pos = text.len() }
+    h.full = h.full || taken == most
+    h.trail(j, mut w, text, text.len())
+}
+
+/// The whole lines that `m` is on.
+fn lines_of(text: [u8], m: kit.Span, end: u8) -> kit.Span {
+    let from = if std.bytes.rfind_byte(text[..m.from], end) is .Some(k) { k + 1 } else { 0 }
+    if m.to > from && text[m.to - 1] == end { return kit.Span { from, to: m.to } }
+    kit.Span { from, to: std.num.min(std.bytes.find_byte(text, m.to, text.len(), end) + 1, text.len()) }
+}

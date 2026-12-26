@@ -1,0 +1,465 @@
+/// Finding files: folders, ignore files and other filters.
+namespace rg
+
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// What the ignore files in one folder say. Folders that have none don't get a layer.
+struct Layer {
+    /// The next layer above, or `NONE`.
+    up: u64
+    /// Where names in this folder start in a full path.
+    at: u64
+    own: Vec<Rule>
+    dot: Vec<Rule>
+    vcs: Vec<Rule>
+    exclude: Vec<Rule>
+    /// Whether a git repository starts here.
+    git: bool
+    /// Whether this is a folder above the one the user named.
+    above: bool = false
+}
+
+/// Filters that are the same everywhere.
+struct Filters {
+    /// From `-g`, turned around: what they name is wanted.
+    picks: Vec<Rule>
+    picky: bool
+    /// Names of the chosen kinds of files, and whether they are unwanted.
+    kinds: Vec<(std.bytes.Bytes, bool)>
+    kindly: bool
+    common: Vec<Rule>
+    extra: Vec<Rule>
+    /// The current folder with a slash at its end.
+    here: std.bytes.Bytes
+    out_dev: u64 = 0
+    out_ino: u64 = 0
+    /// Whether errors are worded the way the original does with one thread.
+    single: bool = false
+}
+
+@derive(Copy)
+struct Known { dev: u64, ino: u64, size: u64 }
+
+/// Something to do: look through a folder or, if `names` isn't empty, search files in it. Each name ends in a NUL.
+struct Task {
+    path: std.bytes.Bytes
+    real: std.bytes.Bytes
+    names: std.bytes.Bytes
+    depth: u64
+    layer: u64
+    dev: u64
+    /// Folders above, to notice links that lead back.
+    above: Vec<Known>
+    /// A path that the user named, and one that nobody named.
+    given: bool = false
+    bare: bool = false
+}
+
+/// `path` with `name` after it.
+fn below(path: [u8], name: [u8]) -> std.bytes.Bytes {
+    let b = copy_of(path)
+    if !path.is_empty() && !path.ends_with(b"/") { b.push_byte('/') }
+    b.push_bytes(name)
+    b
+}
+
+fn ended(path: [u8]) -> std.bytes.Bytes {
+    let b = copy_of(path)
+    b.push_byte(0)
+    b
+}
+
+/// Reads the rules in the file `path`. What is wrong with them is added to `wrong`, one problem on each line.
+fn read_rules(path: [u8], d: [u8], fold: bool, mut rules: Vec<Rule>, mut wrong: std.bytes.Bytes) {
+    let at: u64 = if d.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 }
+    let line: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        line += 1
+        let to = if end > at && end < d.len() && d[end - 1] == '\r' { end - 1 } else { end }
+        try {
+            if read_rule(d[at..to], fold, true)? is .Some(u) { rules.push(u) }
+        } catch {
+            BadGlob { why } => {
+                if !wrong.is_empty() { wrong.push_byte('\n') }
+                wrong.push_bytes(shown(path))
+                wrong.push_str(": line ")
+                wrong.push_bytes(decimal(line))
+                wrong.push_str(": error parsing glob '")
+                wrong.push_bytes(glob_shown(d[at..to]))
+                wrong.push_str("': ")
+                wrong.push_bytes(why)
+            }
+        }
+        at = end + 1
+    }
+}
+
+/// The pattern in a line as error messages show it.
+fn glob_shown(line: [u8]) -> [u8] from { line } {
+    let t = line
+    while t.len() > 0 && blank(t[t.len() - 1]) && !(t.len() > 1 && t[t.len() - 2] == '\\') { t = t[..t.len() - 1] }
+    t
+}
+
+/// One of the ignore files in a folder. What is wrong with it is added to `wrong`.
+fn load_rules(path: [u8], j: Job, needed: bool, mut rules: Vec<Rule>, mut wrong: std.bytes.Bytes) needs { kit.Sys, std.os.Libc } {
+    let d = std.bytes.Bytes.new()
+    let code = slurp(path, mut d)
+    if code != 0 {
+        if needed || code != 2 && code != 20 {
+            if !wrong.is_empty() { wrong.push_byte('\n') }
+            wrong.push_bytes(shown(path))
+            wrong.push_str(": ")
+            wrong.push_bytes(system_error(code))
+        }
+        return
+    }
+    read_rules(path, d, j.plan.fold_ignore && !needed, mut rules, mut wrong)
+}
+
+/// Tells what is wrong with some ignore files, if anything. All of it is one message.
+fn tell_rules(j: Job, wrong: std.bytes.Bytes) needs { std.os.Libc } {
+    if !wrong.is_empty() && !j.plan.silent && !j.plan.quiet_ignore { say([wrong]) }
+}
+
+/// What a folder holds that matters for ignoring.
+@derive(Copy)
+struct Signs { own: bool, dot: bool, vcs: bool, git: bool }
+
+/// Reads the ignore files in `path`. None if there is nothing to know.
+fn read_layer(path: [u8], real: [u8], up: u64, s: Signs, j: Job, mut wrong: std.bytes.Bytes) -> Option<Layer> needs { kit.Sys, std.os.Libc } {
+    let p = j.plan
+    let y = Layer { up, at: if real == b"/"[..] { 1 } else { real.len() + 1 }, own: [], dot: [], vcs: [], exclude: [], git: s.git }
+    if s.own && !p.no_dot { load_rules(below(path, b".rgignore"), j, false, mut y.own, mut wrong) }
+    if s.dot && !p.no_dot { load_rules(below(path, b".ignore"), j, false, mut y.dot, mut wrong) }
+    if s.vcs && !p.no_vcs { load_rules(below(path, b".gitignore"), j, false, mut y.vcs, mut wrong) }
+    if s.git && !p.no_exclude && !p.no_vcs {
+        let git = below(path, b".git")
+        let d = std.bytes.Bytes.new()
+        let code = slurp(git, mut d)
+        let exclude: Option<std.bytes.Bytes> = .None
+        if code == 21 { exclude = .Some(below(git, b"info/exclude")) } else if code == 0 && d.view_of().starts_with(b"gitdir: ") {
+            // A work tree of a repository that is somewhere else.
+            let to = std.bytes.find_byte(d, 0, d.len(), '\n')
+            let name = d.view_range(8, to)
+            let folder = if name.starts_with(b"/") { copy_of(name) } else { below(path, name) }
+            let c = std.bytes.Bytes.new()
+            if slurp(below(folder, b"commondir"), mut c) == 0 {
+                let end = std.bytes.find_byte(c, 0, c.len(), '\n')
+                let common = c.view_range(0, end)
+                exclude = .Some(below(if common.starts_with(b"/") { copy_of(common) } else { below(folder, common) }, b"info/exclude"))
+            }
+        }
+        if exclude is .Some(e) { load_rules(e, j, false, mut y.exclude, mut wrong) }
+    }
+    if !s.git && y.own.is_empty() && y.dot.is_empty() && y.vcs.is_empty() { return .None }
+    .Some(y)
+}
+
+fn exists(path: [u8]) -> bool needs { kit.Sys } { (try kit.Sys.access(ended(path), 0)).is_ok() }
+
+/// Layers of the folders above `real`, from the root down. Returns the last one. Folders in `seen` were read before.
+fn layers_above(real: [u8], j: Job, mut layers: Vec<Layer>, mut seen: Vec<(std.bytes.Bytes, u64)>, mut bad: bool) -> u64 needs { kit.Sys, std.os.Libc } {
+    let up = NONE
+    let wrong = std.bytes.Bytes.new()
+    if real == b"/"[..] { return up }
+    let end: u64 = 1
+    loop {
+        let folder = if end == 1 { real[..1] } else { real[..end - 1] }
+        let known = false
+        for (path, k) in seen { if path.view_of() == folder {
+            known = true
+            up = k
+        } }
+        if !known {
+            let s = Signs { own: true, dot: true, vcs: true, git: exists(below(folder, b".git")) }
+            if read_layer(folder, folder, up, s, j, mut wrong) is .Some(y) {
+                let z = y
+                z.above = true
+                if j.plan.no_parent {
+                    // It still matters whether this is within a repository.
+                    z.own = []
+                    z.dot = []
+                    z.vcs = []
+                    z.exclude = []
+                }
+                layers.push(z)
+                up = layers.len() - 1
+            }
+            seen.push((copy_of(folder), up))
+        }
+        let next = std.bytes.find_byte(real, end, real.len(), '/')
+        if next == real.len() {
+            // This is told even with `--no-ignore-messages`.
+            if !wrong.is_empty() {
+                bad = true
+                if !j.plan.silent { say([wrong]) }
+            }
+            return up
+        }
+        end = next + 1
+    }
+}
+
+/// Whether ignore files want `real` left out. None if they don't say.
+fn Filters.ignored(f: Filters, j: Job, layers: Vec<Layer>, layer: u64, path: [u8], real: [u8], folder: bool) -> Option<bool> {
+    let dot: Option<bool> = .None
+    let vcs: Option<bool> = .None
+    let exclude: Option<bool> = .None
+    let git = false
+    let k = layer
+    while k != NONE {
+        let y = layers[k]
+        // The original gets confused by two of these in a row, and forgets which folder the rules are from.
+        let name = if !y.above && path.starts_with(b"././") { path[4..] } else { real[y.at..] }
+        if verdict(y.own, name, folder) is .Some(v) { return .Some(v) }
+        if dot.is_none() { dot = verdict(y.dot, name, folder) }
+        if !git {
+            if vcs.is_none() { vcs = verdict(y.vcs, name, folder) }
+            if exclude.is_none() { exclude = verdict(y.exclude, name, folder) }
+        }
+        // Rules for `git` hold within a repository, unless they hold everywhere.
+        if y.git && !j.plan.no_git { git = true }
+        k = y.up
+    }
+    if dot is .Some(v) { return .Some(v) }
+    if git || j.plan.no_git {
+        if vcs is .Some(v) { return .Some(v) }
+        if exclude is .Some(v) { return .Some(v) }
+        if !f.common.is_empty() { if verdict(f.common, f.nearby(path), folder) is .Some(v) { return .Some(v) } }
+    }
+    if f.extra.is_empty() { .None } else { verdict(f.extra, f.nearby(path), folder) }
+}
+
+/// `path` as seen from the current folder.
+fn Filters.nearby(f: Filters, path: [u8]) -> [u8] from { path } {
+    if path.starts_with(b"././") { path[4..] } else if path.starts_with(b"./") { path[2..] } else if path.starts_with(f.here) { path[f.here.len()..] } else { path }
+}
+
+/// Whether what the walk found at `path` is left out.
+fn Filters.skips(f: Filters, j: Job, layers: Vec<Layer>, layer: u64, path: [u8], real: [u8], name: [u8], folder: bool) -> bool {
+    if !f.picks.is_empty() {
+        if verdict(f.picks, f.nearby(path), folder) is .Some(v) { return v }
+        if f.picky && !folder { return true }
+    }
+    let welcome = false
+    if layer != NONE || !f.extra.is_empty() || (j.plan.no_git && !f.common.is_empty()) {
+        if f.ignored(j, layers, layer, path, real, folder) is .Some(v) {
+            if v { return true }
+            welcome = true
+        }
+    }
+    if !folder && !f.kinds.is_empty() {
+        // A name that ends in a dot has no type in the original.
+        let k = if name.ends_with(b".") { 0 } else { f.kinds.len() }
+        let known = false
+        while k > 0 && !known {
+            k -= 1
+            let (glob, not) = f.kinds[k]
+            if fits(glob, name, false, false) {
+                if not { return true }
+                known = true
+            }
+        }
+        if known { return false }
+        if f.kindly { return true }
+    }
+    !welcome && !j.plan.hidden && name[0] == '.'
+}
+
+const FOLDER: u32 = 0x4000
+const FILE: u32 = 0x8000
+
+/// One name in a folder that passed all filters.
+struct Entry1 { name: std.bytes.Bytes, folder: bool, dev: u64 = 0, ino: u64 = 0 }
+
+/// One thread's view of the walk.
+struct Scout { layers: Vec<Layer>, block: std.bytes.Bytes, failed: bool = false }
+
+fn Scout.new() -> Scout { Scout { layers: [], block: std.bytes.Bytes.new() } }
+
+/// Says that something couldn't be walked into.
+fn Scout.lost(mut o: Scout, f: Filters, j: Job, path: [u8], code: i32) needs { std.os.Libc } {
+    o.failed = true
+    if j.plan.silent { return }
+    if f.single { say([shown(path), b": IO error for operation on ", shown(path), b": ", system_error(code)]) } else { say([shown(path), b": ", system_error(code)]) }
+}
+
+/// Lists what is in the folder of `t`, without what the filters leave out. `t.layer` becomes the folder's own if it has one, which
+/// is added to `new`.
+fn Scout.list(mut o: Scout, mut t: Task, f: Filters, j: Job, mut new: Option<Layer>) -> Vec<Entry1> needs { kit.Sys, std.os.Libc } {
+    let found: Vec<Entry1> = []
+    let all: Vec<(kit.Span, u8, u64)> = []
+    let text = std.bytes.Bytes.new()
+    let signs = Signs { own: false, dot: false, vcs: false, git: false }
+    if o.block.is_empty() { o.block.resize(32768, 0) }
+    let st = std.sys.CStat { words: [0; 18] }
+    try {
+        let fd = kit.open(t.path, 0o2200000)?
+        defer { kit.Sys.close(fd) }
+        if j.plan.follow || j.plan.one_system {
+            let _ = std.os.Libc.fstat(fd, mut st)?
+            t.above.push(Known { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st), size: t.path.len() })
+            if t.given { t.dev = std.sys.stat_dev(st) }
+        }
+        loop {
+            let size = o.block.len()
+            let got = kit.Sys.getdents64(fd, mut o.block.slice_mut(0, size))?.to_u64()
+            if got == 0 { break }
+            let at: u64 = 0
+            while at < got {
+                let b = o.block.view_range(at, got)
+                let size = b[16].to_u64() | (b[17].to_u64() << 8)
+                let name = b[19..std.bytes.find_byte(b, 19, size, 0)]
+                let ino: u64 = 0
+                for k in 0..8u64 { ino |= b[k].to_u64() << (8 * k) }
+                let kind = b[18]
+                at += size
+                if name[0] == '.' {
+                    if name == b"."[..] || name == b".."[..] { continue }
+                    if name == b".gitignore"[..] { signs.vcs = true }
+                    if name == b".ignore"[..] { signs.dot = true }
+                    if name == b".rgignore"[..] { signs.own = true }
+                    if name == b".git"[..] { signs.git = true }
+                }
+                let from = text.len()
+                text.push_bytes(name)
+                all.push((kit.Span { from, to: text.len() }, kind, ino))
+            }
+        }
+    } catch {
+        std.os.Errno { code } => {
+            o.lost(f, j, t.path, code)
+            if all.is_empty() { return found }
+        }
+    }
+    if signs.own || signs.dot || signs.vcs || signs.git {
+        let wrong = std.bytes.Bytes.new()
+        let layer = read_layer(t.path, t.real, t.layer, signs, j, mut wrong)
+        tell_rules(j, wrong)
+        if layer is .Some(y) {
+            t.layer = o.layers.len()
+            o.layers.push(y.clone())
+            new = .Some(y)
+        }
+    }
+    if j.plan.depth is .Some(n) { if t.depth >= n { return found } }
+    let path = below(t.path, b"")
+    let real = below(t.real, b"")
+    let a = path.len()
+    let b = real.len()
+    for (place, kind, ino) in all {
+        let name = place.of(text)
+        path.truncate(a)
+        path.push_bytes(name)
+        let mode: u32 = if kind == 4 { FOLDER } else if kind == 8 { FILE } else { 0 }
+        if kind == 0 {
+            if (try kit.Sys.lstat(ended(path), mut st)).is_ok() { mode = std.sys.stat_mode(st).to_u32() & 0xF000 }
+        } else if kind == 10 { mode = 0xA000 }
+        let dev: u64 = 0
+        let same = ino
+        if mode == 0xA000 {
+            if !j.plan.follow { continue }
+            try { let _ = kit.Sys.stat(ended(path), mut st)? } catch {
+                std.os.Errno { code } => {
+                    o.lost(f, j, path, code)
+                    continue
+                }
+            }
+            mode = std.sys.stat_mode(st).to_u32() & 0xF000
+            same = std.sys.stat_ino(st)
+            dev = std.sys.stat_dev(st)
+            if mode == FOLDER {
+                let size = NONE
+                for k in t.above { if k.dev == dev && k.ino == same { size = k.size } }
+                if size != NONE {
+                    o.failed = true
+                    if !j.plan.silent { say([b"File system loop found: ", shown(path), b" points to an ancestor ", shown(path.view_range(0, size))]) }
+                    continue
+                }
+            }
+        }
+        if mode != FOLDER && mode != FILE { continue }
+        real.truncate(b)
+        real.push_bytes(name)
+        if f.skips(j, o.layers, t.layer, path, real, name, mode == FOLDER) { continue }
+        if mode == FOLDER {
+            if j.plan.one_system {
+                if dev == 0 && (try kit.Sys.stat(ended(path), mut st)).is_ok() { dev = std.sys.stat_dev(st) }
+                if dev != t.dev { continue }
+            }
+        } else {
+            if same == f.out_ino && f.out_ino != 0 {
+                if (try kit.Sys.stat(ended(path), mut st)).is_ok() && std.sys.stat_dev(st) == f.out_dev { continue }
+            }
+            if j.plan.max_size is .Some(n) {
+                if (try kit.Sys.stat(ended(path), mut st)).is_ok() && std.sys.stat_size(st).to_u64() > n { continue }
+            }
+        }
+        found.push(Entry1 { name: copy_of(name), folder: mode == FOLDER })
+    }
+    found
+}
+
+/// No task.
+fn Task.none() -> Task { Task { path: std.bytes.Bytes.new(), real: std.bytes.Bytes.new(), names: std.bytes.Bytes.new(), depth: 0, layer: NONE, dev: 0, above: [] } }
+
+/// The task for the folder `name` in the folder of `t`.
+fn Task.into(t: Task, name: [u8]) -> Task {
+    Task { path: below(t.path, name), real: below(t.real, name), names: std.bytes.Bytes.new(), depth: t.depth + 1, layer: t.layer, dev: t.dev, above: t.above.clone(), bare: t.bare }
+}
+
+/// The task to look through the folder `path` that the user named.
+fn Task.at(path: [u8], bare: bool) -> Task needs { kit.Sys } {
+    let real = std.bytes.Bytes.zeroed(4097)
+    let good = kit.Sys.realpath(ended(path), mut real.slice_mut(0, 4097)).is_some()
+    let size = std.bytes.find_byte(real, 0, real.len(), 0)
+    real.truncate(size)
+    if !good { real = copy_of(path) }
+    Task { path: copy_of(path), real, names: std.bytes.Bytes.new(), depth: 0, layer: NONE, dev: 0, above: [], given: true, bare }
+}
+
+/// `git`'s own list of names to ignore everywhere.
+fn common_rules(j: Job, mut rules: Vec<Rule>) needs { kit.Io } {
+    let home = std.os.env_bytes("HOME") ?? std.bytes.Bytes.new()
+    let config = std.os.env_bytes("XDG_CONFIG_HOME") ?? std.bytes.Bytes.new()
+    if config.is_empty() {
+        if home.is_empty() { return }
+        config = below(home, b".config")
+    }
+    let path = below(config, b"git/ignore")
+    let places = [below(config, b"git/config"), below(home, b".gitconfig")]
+    for place in places {
+        let d = std.bytes.Bytes.new()
+        if slurp(place, mut d) != 0 { continue }
+        if excludes_file(d) is .Some(name) {
+            path = if name.view_of().starts_with(b"~/") { below(home, name.view_range(2, name.len())) } else { name }
+        }
+    }
+    // Nothing wrong with this file is ever told.
+    let d = std.bytes.Bytes.new()
+    let wrong = std.bytes.Bytes.new()
+    if slurp(path, mut d) == 0 { read_rules(path, d, j.plan.fold_ignore, mut rules, mut wrong) }
+}
+
+/// The value of `core.excludesFile` in a configuration file.
+fn excludes_file(d: [u8]) -> Option<std.bytes.Bytes> {
+    let at: u64 = 0
+    let key = b"excludesfile"
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let from = at
+        at = end + 1
+        while from < end && blank(d[from]) { from += 1 }
+        if from + key.len() >= end || lowered(d[from..from + key.len()]).view_of() != key[..] { continue }
+        from += key.len()
+        while from < end && blank(d[from]) { from += 1 }
+        if from == end || d[from] != '=' { continue }
+        from += 1
+        while from < end && (blank(d[from]) || d[from] == '"') { from += 1 }
+        while end > from && (blank(d[end - 1]) || d[end - 1] == '"') { end -= 1 }
+        return .Some(copy_of(d[from..end]))
+    }
+    .None
+}

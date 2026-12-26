@@ -1,0 +1,270 @@
+/// Name patterns: those of ignore files, of `-g` and of file types.
+namespace rg
+
+/// Why a pattern was refused.
+struct BadGlob { why: std.bytes.Bytes }
+
+fn bad_glob(why: str) -> BadGlob { BadGlob { why: kit.phrase_plain(why, b"") } }
+
+/// Whether `glob` can be read at all. With `open`, a bracket that is never closed is fine, and its place is returned.
+fn check_glob(glob: [u8], open: bool) -> Option<u64> fails { BadGlob } {
+    let depth: u64 = 0
+    let k: u64 = 0
+    while k < glob.len() {
+        let c = glob[k]
+        k += 1
+        if c == '\\' {
+            if k == glob.len() { fail bad_glob("dangling '\\'") }
+            k += 1
+        } else if c == '{' { depth += 1 } else if c == '}' {
+            if depth == 0 { fail bad_glob("unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)") }
+            depth -= 1
+        } else if c == '[' {
+            let at = k - 1
+            if k < glob.len() && (glob[k] == '!' || glob[k] == '^') { k += 1 }
+            let first = true
+            let low: Option<u64> = .None
+            let ranged = false
+            loop {
+                if k >= glob.len() {
+                    // Ignore files may hold a bracket that is never closed. It stands for itself.
+                    if open { return .Some(at) }
+                    fail bad_glob("unclosed character class; missing ']'")
+                }
+                let x = char_at(glob, k)
+                let n = width(glob, k)
+                if x == ']' && !first { break }
+                k += n
+                if x == '-' && !first && !ranged && low is .Some(_) && k < glob.len() && glob[k] != ']' {
+                    ranged = true
+                    continue
+                }
+                if ranged {
+                    if low is .Some(a) { if a > x {
+                        let why = kit.phrase_plain("invalid range; '", b"")
+                        push_char(mut why, a)
+                        why.push_str("' > '")
+                        push_char(mut why, x)
+                        why.push_byte('\'')
+                        fail BadGlob { why }
+                    } }
+                    ranged = false
+                    low = .None
+                } else { low = .Some(x) }
+                first = false
+            }
+            k += 1
+        }
+    }
+    if depth > 0 { fail bad_glob("unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)") }
+    .None
+}
+
+fn push_char(mut to: std.bytes.Bytes, c: u64) {
+    let bytes: [u8; 4] = [0; 4]
+    let n = encode(c, mut bytes)
+    to.push_bytes(bytes[..n])
+}
+
+fn lower(c: u64) -> u64 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Whether the class that starts after the bracket before `at` holds the byte `c`. Moves past it. A character of several bytes in a
+/// class stands for each of them, which is how the original has it.
+fn class_holds(p: [u8], mut at: u64, c: u8, fold: bool) -> bool {
+    let not = p[at] == '!' || p[at] == '^'
+    if not { at += 1 }
+    let other = if fold && is_letter(c.to_u64()) { c ^ 32 } else { c }
+    let first = true
+    let hit = false
+    let low: Option<u8> = .None
+    while p[at] != ']' || first {
+        let n = width(p, at)
+        if p[at] == '-' && !first && low is .Some(a) && p[at + 1] != ']' {
+            // From the last byte of one character to the first byte of the next.
+            let b = p[at + 1]
+            if (c >= a && c <= b) || (other >= a && other <= b) { hit = true }
+            low = .None
+            at += 1
+            n = width(p, at)
+            for k in at + 1..at + n { if p[k] == c { hit = true } }
+        } else {
+            for k in at..at + n { if p[k] == c || p[k] == other { hit = true } }
+            low = .Some(p[at + n - 1])
+        }
+        at += n
+        first = false
+    }
+    at += 1
+    hit != not
+}
+
+/// Where the group that is open at `at` goes on: its next comma, or its end.
+fn group_end(p: [u8], from: u64, comma: bool) -> u64 {
+    let depth: u64 = 0
+    let k = from
+    while k < p.len() {
+        let c = p[k]
+        if c == '\\' { k += 1 } else if c == '[' {
+            k += 1
+            if p[k] == '!' || p[k] == '^' { k += 1 }
+            k += 1
+            while p[k] != ']' { k += 1 }
+        } else if c == '{' { depth += 1 } else if c == '}' {
+            if depth == 0 { return k }
+            depth -= 1
+        } else if c == ',' && comma && depth == 0 { return k }
+        k += 1
+    }
+    k
+}
+
+/// Whether `t` from `k` on matches the pattern `p` from `i` on. With `path`, a slash is only matched by a slash or `**`.
+/// `rest` holds the places where the pattern goes on after the groups that are open.
+fn glob_fits(p: [u8], from: u64, t: [u8], start: u64, path: bool, fold: bool, mut rest: Vec<u64>) -> bool {
+    let i = from
+    let k = start
+    loop {
+        if i == p.len() { return k == t.len() }
+        let c = p[i]
+        if !rest.is_empty() && (c == ',' || c == '}') {
+            // This branch is over.
+            i = rest[rest.len() - 1]
+            rest.truncate(rest.len() - 1)
+            let good = glob_fits(p, i, t, k, path, fold, mut rest)
+            rest.push(i)
+            return good
+        }
+        if c == '{' {
+            let end = group_end(p, i + 1, false)
+            let at = i + 1
+            rest.push(end + 1)
+            let any = false
+            loop {
+                let next = group_end(p, at, true)
+                // Empty branches don't count, unless there is no other.
+                if next > at || (next >= end && !any) {
+                    any = true
+                    if glob_fits(p, at, t, k, path, fold, mut rest) {
+                        rest.truncate(rest.len() - 1)
+                        return true
+                    }
+                }
+                if next >= end { break }
+                at = next + 1
+            }
+            rest.truncate(rest.len() - 1)
+            return false
+        }
+        if c == '*' {
+            let first = i
+            while i < p.len() && p[i] == '*' { i += 1 }
+            if i - first == 2 && (first == 0 || p[first - 1] == '/' || (!rest.is_empty() && (p[first - 1] == '{' || p[first - 1] == ','))) && (i == p.len() || p[i] == '/') {
+                // Any number of folders. At the end there has to be something, and at the start there may be nothing.
+                if i == p.len() { return if first == 0 { true } else { k < t.len() || path == false } }
+                if glob_fits(p, i + 1, t, k, path, fold, mut rest) { return true }
+                // The slash before it may be all there is.
+                for j in k..t.len() { if t[j] == '/' { if glob_fits(p, i + 1, t, j + 1, path, fold, mut rest) { return true } } }
+                return false
+            }
+            if i == p.len() { return !path || std.bytes.find_byte(t, k, t.len(), '/') == t.len() }
+            for j in k..t.len() + 1 {
+                if glob_fits(p, i, t, j, path, fold, mut rest) { return true }
+                if j < t.len() && t[j] == '/' && path { return false }
+            }
+            return false
+        }
+        if k >= t.len() { return false }
+        let x = t[k]
+        i += 1
+        if c == '?' { if path && x == '/' { return false } } else if c == '[' {
+            // Unlike everything else, a class can match a slash.
+            if !class_holds(p, mut i, x, fold) { return false }
+        } else {
+            if c == '\\' { i += 1 }
+            if p[i - 1] != x && !(fold && lower(p[i - 1].to_u64()) == lower(x.to_u64())) { return false }
+        }
+        k += 1
+    }
+}
+
+fn fits(p: [u8], t: [u8], path: bool, fold: bool) -> bool {
+    // Most patterns are just an ending or a name.
+    if !path && p == b"**/"[..] { return true }
+    let special = false
+    let from: u64 = if p.len() > 0 && p[0] == '*' && !(p.len() > 1 && p[1] == '*') { 1 } else { 0 }
+    for c in p[from..] { if c == '*' || c == '?' || c == '[' || c == '{' || c == '\\' || c == '}' { special = true } }
+    if !special && !fold {
+        if from == 0 { return p == t }
+        return t.ends_with(p[1..]) && (!path || std.bytes.find_byte(t, 0, t.len() + 1 - p.len(), '/') == t.len() + 1 - p.len())
+    }
+    let rest: Vec<u64> = []
+    glob_fits(p, 0, t, 0, path, fold, mut rest)
+}
+
+/// One line of an ignore file, or one `-g`.
+struct Rule { text: std.bytes.Bytes, not: bool, folder: bool, name: bool, fold: bool }
+
+/// Reads one pattern in the syntax of `.gitignore`. None if the line holds none.
+fn read_rule(given: [u8], fold: bool, open: bool) -> Option<Rule> fails { BadGlob } {
+    if given.is_empty() || given[0] == '#' { return .None }
+    let line = given
+    // White space at the end doesn't count, unless a backslash is before it.
+    while line.len() > 0 && is_space(line[line.len() - 1].to_u64()) && !(line.len() > 1 && line[line.len() - 2] == '\\') { line = line[..line.len() - 1] }
+    if line.is_empty() { return .None }
+    let not = false
+    let rooted = false
+    if line.starts_with(b"\\!") || line.starts_with(b"\\#") {
+        line = line[1..]
+        rooted = line.starts_with(b"/")
+    } else {
+        if line[0] == '!' {
+            not = true
+            line = line[1..]
+        }
+        if line.starts_with(b"/") {
+            rooted = true
+            line = line[1..]
+        }
+    }
+    let folder = line.ends_with(b"/")
+    if folder {
+        line = line[..line.len() - 1]
+        if line.ends_with(b"\\") { line = line[..line.len() - 1] }
+    }
+    let text = copy_of(line)
+    let name = !rooted && std.bytes.find_byte(line, 0, line.len(), '/') == line.len()
+    if name && std.bytes.find_byte(text, 0, text.len(), '[') < text.len() {
+        // A class may match the slash before the name, so the name isn't enough.
+        let old = copy_of(text)
+        text = copy_of(b"**/")
+        text.push_bytes(old)
+        name = false
+    }
+    // `foo/**` is about what is inside.
+    if text.view_of().ends_with(b"/**") { text.push_str("/*") }
+    while check_glob(text, open)? is .Some(k) {
+        // It stands for itself.
+        let rest = copy_of(text.view_range(k, text.len()))
+        text.truncate(k)
+        text.push_byte('\\')
+        text.push_bytes(rest)
+    }
+    .Some(Rule { text, not, folder, name, fold })
+}
+
+fn last_name(path: [u8]) -> [u8] from { path } { if std.bytes.rfind_byte(path, '/') is .Some(k) { path[k + 1..] } else { path } }
+
+fn Rule.fits(u: Rule, path: [u8], folder: bool) -> bool {
+    if u.folder && !folder { return false }
+    if u.name { fits(u.text, last_name(path), true, u.fold) } else { fits(u.text, path, true, u.fold) }
+}
+
+/// What the last rule that fits says: ignored or not, or nothing.
+fn verdict(rules: Vec<Rule>, path: [u8], folder: bool) -> Option<bool> {
+    let k = rules.len()
+    while k > 0 {
+        k -= 1
+        if rules[k].fits(path, folder) { return .Some(!rules[k].not) }
+    }
+    .None
+}

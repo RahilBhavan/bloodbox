@@ -1,0 +1,681 @@
+/// The command line and the configuration file.
+namespace rg
+
+@derive(Eq, Copy)
+enum Mode { Lines, With, Without, Count, Matches, Json, Files, Types }
+
+@derive(Eq, Copy)
+enum Case { Exact, Any, Smart }
+
+@derive(Eq, Copy)
+enum Around { Anything, Words, Lines }
+
+/// What happens to files that hold a NUL.
+@derive(Eq, Copy)
+enum Binary { Auto, Search, Text }
+
+@derive(Eq, Copy)
+enum Sort { None, Path, Modified, Accessed }
+
+@derive(Copy)
+enum Flag {
+    After, Before, Binary, Case, Clear, Color, Colors, Column, Config, Context, ContextMark, Count, Crlf, Depth, Dot, Dotall, Encoding, Engine, Exclude, Fields, FieldsContext, File, FileSystem, Files, FilesWith, FilesWithout, Fixed, Fold, Follow, Glob, GlobFold, Global, Heading, Hidden, Hyperlink, Iglob, IgnoreFile, IgnoreFiles, IgnoreFold, IgnoreMessages, Ignored, Invert, Json, LineNumber, Lines, Matches, MaxColumns, MaxCount, MaxSize, Messages, Mmap, Multiline, NoIgnore, NoLineNumber, NoName, Null, NullData, Offsets, Only, Parent, Passthru, PathMark, Pattern, Pretty, Preview, Quiet, Refused, Replace, RequireGit, Size, Smart, Sort, SortFiles, Sorted, Stats, Stop, Text, Threads, Trim, Type, TypeAdd, TypeList, TypeNot, Unicode, Unrestricted, Vcs, Vimgrep, WithName, Word, Zeros
+}
+
+/// A long option, its letter or a space, whether it takes a value, and whether it switches something off.
+@derive(Copy)
+struct Entry { name: kit.Span, letter: u8, takes: bool, off: bool, flag: Flag }
+
+/// Every name in the order of the manual. `+` marks a value, `!` an option that switches off.
+const FLAGS: str = "regexp e+ file f+ pre  + no-pre  ! pre-glob  + search-zip z no-search-zip  ! case-sensitive s crlf   no-crlf  ! dfa-size-limit  + encoding E+ no-encoding  ! engine  + fixed-strings F no-fixed-strings  ! ignore-case i invert-match v no-invert-match  ! line-regexp x max-count m+ mmap   no-mmap  ! multiline U no-multiline  ! multiline-dotall   no-multiline-dotall  ! no-unicode   unicode  ! null-data   pcre2 P no-pcre2  ! regex-size-limit  + smart-case S stop-on-nonmatch   text a no-text  ! threads j+ word-regexp w auto-hybrid-regex   no-auto-hybrid-regex  ! no-pcre2-unicode   pcre2-unicode  ! binary   no-binary  ! follow L no-follow  ! glob g+ glob-case-insensitive   no-glob-case-insensitive  ! hidden . no-hidden  ! iglob  + ignore-file  + ignore-file-case-insensitive   no-ignore-file-case-insensitive  ! max-depth d+ maxdepth  + max-filesize  + no-ignore   ignore  ! no-ignore-dot   ignore-dot  ! no-ignore-exclude   ignore-exclude  ! no-ignore-files   ignore-files  ! no-ignore-global   ignore-global  ! no-ignore-parent   ignore-parent  ! no-ignore-vcs   ignore-vcs  ! no-require-git   require-git  ! one-file-system   no-one-file-system  ! type t+ type-not T+ type-add  + type-clear  + unrestricted u after-context A+ before-context B+ block-buffered   no-block-buffered  ! byte-offset b no-byte-offset  ! color  + colors  + column   no-column  ! context C+ context-separator  + no-context-separator  ! field-context-separator  + field-match-separator  + heading   no-heading  ! help h hostname-bin  + hyperlink-format  + include-zero   no-include-zero  ! line-buffered   no-line-buffered  ! line-number n no-line-number N max-columns M+ max-columns-preview   no-max-columns-preview  ! null 0 only-matching o path-separator  + passthru   passthrough   pretty p quiet q replace r+ sort  + sortr  + trim   no-trim  ! vimgrep   with-filename H no-filename I sort-files   no-sort-files  ! count c count-matches   files-with-matches l files-without-match   json   no-json  ! debug   no-ignore-messages   ignore-messages  ! no-messages   messages  ! stats   no-stats  ! trace   files   generate  + no-config   pcre2-version   type-list   version V "
+
+fn flag_of(name: [u8]) -> Flag {
+    let base = name
+    if base.starts_with(b"no-") && base != b"no-line-number"[..] && base != b"no-filename"[..] && base != b"no-ignore"[..] && base != b"no-config"[..] { base = base[3..] }
+    let all: [(str, Flag); 87] = [
+        ("regexp", .Pattern), ("file", .File), ("pre", .Refused), ("pre-glob", .Ignored), ("search-zip", .Refused), ("case-sensitive", .Case), ("crlf", .Crlf), ("dfa-size-limit", .Size), ("encoding", .Encoding), ("engine", .Engine),
+        ("fixed-strings", .Fixed), ("ignore-case", .Fold), ("invert-match", .Invert), ("line-regexp", .Lines), ("max-count", .MaxCount), ("mmap", .Mmap), ("multiline", .Multiline), ("multiline-dotall", .Dotall), ("unicode", .Unicode), ("null-data", .NullData),
+        ("pcre2", .Refused), ("regex-size-limit", .Size), ("smart-case", .Smart), ("stop-on-nonmatch", .Stop), ("text", .Text), ("threads", .Threads), ("word-regexp", .Word), ("auto-hybrid-regex", .Ignored), ("pcre2-unicode", .Ignored), ("binary", .Binary),
+        ("follow", .Follow), ("glob", .Glob), ("glob-case-insensitive", .GlobFold), ("hidden", .Hidden), ("iglob", .Iglob), ("ignore-file", .IgnoreFile), ("ignore-file-case-insensitive", .IgnoreFold), ("max-depth", .Depth), ("maxdepth", .Depth), ("max-filesize", .MaxSize),
+        ("no-ignore", .NoIgnore), ("ignore", .NoIgnore), ("ignore-dot", .Dot), ("ignore-exclude", .Exclude), ("ignore-files", .IgnoreFiles), ("ignore-global", .Global), ("ignore-parent", .Parent), ("ignore-vcs", .Vcs), ("require-git", .RequireGit), ("one-file-system", .FileSystem),
+        ("type", .Type), ("type-not", .TypeNot), ("type-add", .TypeAdd), ("type-clear", .Clear), ("unrestricted", .Unrestricted), ("after-context", .After), ("before-context", .Before), ("byte-offset", .Offsets), ("color", .Color), ("colors", .Colors),
+        ("column", .Column), ("context", .Context), ("context-separator", .ContextMark), ("field-context-separator", .FieldsContext), ("field-match-separator", .Fields), ("heading", .Heading), ("hyperlink-format", .Hyperlink), ("line-number", .LineNumber), ("no-line-number", .NoLineNumber), ("max-columns", .MaxColumns),
+        ("max-columns-preview", .Preview), ("null", .Null), ("only-matching", .Only), ("path-separator", .PathMark), ("passthru", .Passthru), ("passthrough", .Passthru), ("pretty", .Pretty), ("quiet", .Quiet), ("replace", .Replace), ("sort", .Sort),
+        ("sortr", .Sorted), ("trim", .Trim), ("vimgrep", .Vimgrep), ("with-filename", .WithName), ("no-filename", .NoName), ("sort-files", .SortFiles), ("stats", .Stats),
+    ]
+    for (n, f) in all { if std.bytes.of_str(n).view_of() == base { return f } }
+    if base == b"count"[..] { return .Count }
+    if base == b"count-matches"[..] { return .Matches }
+    if base == b"files-with-matches"[..] { return .FilesWith }
+    if base == b"files-without-match"[..] { return .FilesWithout }
+    if base == b"json"[..] { return .Json }
+    if base == b"files"[..] { return .Files }
+    if base == b"type-list"[..] { return .TypeList }
+    if base == b"messages"[..] { return .Messages }
+    if base == b"ignore-messages"[..] { return .IgnoreMessages }
+    if base == b"include-zero"[..] { return .Zeros }
+    if base == b"no-config"[..] { return .Config }
+    if base == b"hostname-bin"[..] || base == b"block-buffered"[..] || base == b"line-buffered"[..] { return .Ignored }
+    .Refused
+}
+
+/// Goes to the next name in `FLAGS`. None at the end.
+fn next_entry(all: [u8], mut at: u64) -> Option<Entry> {
+    if at >= all.len() { return .None }
+    let end = std.bytes.find_byte(all, at, all.len(), ' ')
+    let name = kit.Span { from: at, to: end }
+    let letter = all[end + 1]
+    let mark = all[end + 2]
+    at = end + 3
+    if mark != ' ' { at += 1 }
+    .Some(Entry { name, letter, takes: mark == '+', off: mark == '!', flag: .Refused })
+}
+
+/// Finds an option by its name or, if `name` is empty, by its letter.
+fn find_entry(name: [u8], letter: u8) -> Option<Entry> {
+    let all = std.bytes.of_str(FLAGS)
+    let at: u64 = 0
+    loop {
+        let .Some(e) = next_entry(all, mut at) else { return .None }
+        if if name.is_empty() { e.letter == letter && letter != ' ' } else { e.name.of(all) == name } {
+            return .Some(Entry { name: e.name, letter: e.letter, takes: e.takes, off: e.off, flag: flag_of(e.name.of(all)) })
+        }
+    }
+}
+
+/// Everything the command line asked for.
+struct Plan {
+    mode: Mode = .Lines
+    case: Case = .Exact
+    around: Around = .Anything
+    fixed: bool = false
+    unicode: bool = true
+    multi: bool = false
+    dotall: bool = false
+    crlf: bool = false
+    nulls: bool = false
+    invert: bool = false
+    stop: bool = false
+    binary: Binary = .Auto
+    /// Whether a byte order mark is looked at.
+    marks: bool = true
+    mmap: Option<bool> = .None
+    most: Option<u64> = .None
+    threads: u64 = 0
+    follow: bool = false
+    hidden: bool = false
+    fold_globs: bool = false
+    fold_ignore: bool = false
+    depth: Option<u64> = .None
+    max_size: Option<u64> = .None
+    no_dot: bool = false
+    no_exclude: bool = false
+    no_files: bool = false
+    no_global: bool = false
+    no_parent: bool = false
+    no_vcs: bool = false
+    no_git: bool = false
+    one_system: bool = false
+    loose: u64 = 0
+    before: Option<u64> = .None
+    after: Option<u64> = .None
+    near: Option<u64> = .None
+    passthru: bool = false
+    offsets: bool = false
+    color: u64 = 1
+    column: Option<bool> = .None
+    mark: Option<std.bytes.Bytes>
+    field: std.bytes.Bytes
+    context_field: std.bytes.Bytes
+    heading: Option<bool> = .None
+    zeros: bool = false
+    numbers: Option<bool> = .None
+    widest: Option<u64> = .None
+    preview: bool = false
+    null: bool = false
+    only: bool = false
+    path_mark: Option<u8> = .None
+    quiet: bool = false
+    replace: Option<std.bytes.Bytes>
+    sort: Sort = .None
+    backwards: bool = false
+    trim: bool = false
+    vimgrep: bool = false
+    names: Option<bool> = .None
+    silent: bool = false
+    quiet_ignore: bool = false
+    stats: bool = false
+    config: bool = true
+    paint: Paint
+    /// Patterns: a text with 'e', or a file with 'f' to read them from.
+    patterns: Vec<(u8, std.bytes.Bytes)>
+    globs: Vec<(bool, std.bytes.Bytes)>
+    ignore_files: Vec<std.bytes.Bytes>
+    /// Changes to file types and choices among them, in order: '+' adds, '-' clears, 't' and 'T' choose.
+    kinds: Vec<(u8, std.bytes.Bytes)>
+    operands: Vec<std.bytes.Bytes>
+}
+
+fn Plan.new() -> Plan {
+    Plan {
+        mark: .Some(copy_of(b"--")), field: copy_of(b":"), context_field: copy_of(b"-"), replace: .None, paint: Paint.usual(),
+        patterns: [], globs: [], ignore_files: [], kinds: [], operands: [],
+    }
+}
+
+/// Says what is wrong and ends the program.
+fn stop(parts: [[u8]]) needs { kit.Io } {
+    let line = std.bytes.Bytes.new()
+    line.push_str("rg: ")
+    for p in parts { line.push_bytes(p) }
+    line.push_byte('\n')
+    let _ = try kit.write_all(2, line)
+    kit.Sys.exit(2)
+}
+
+fn refuse(name: [u8]) needs { kit.Io } { stop([b"this rebuild has no ", name]) }
+
+/// The arguments, one after the other.
+fn split_args(text: [u8]) -> Vec<std.bytes.Bytes> {
+    let list: Vec<std.bytes.Bytes> = []
+    let at = std.bytes.find_byte(text, 0, text.len(), 0) + 1
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), 0)
+        list.push(copy_of(text[at..end]))
+        at = end + 1
+    }
+    list
+}
+
+/// Whether `text` is valid UTF-8.
+fn is_text(t: [u8]) -> bool {
+    let at: u64 = 0
+    while at < t.len() {
+        if first_char(t[at..]) is .Some(_) { at += width(t, at) } else { return false }
+    }
+    true
+}
+
+/// Text for an error message, with a mark where it isn't valid.
+fn shown(t: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < t.len() {
+        if first_char(t[at..]) is .Some(_) {
+            let n = width(t, at)
+            out.push_bytes(t[at..at + n])
+            at += n
+        } else {
+            out.push_str("\u{FFFD}")
+            at += bad_size(t, at)
+        }
+    }
+    out
+}
+
+/// How many bytes at `at` belong to one broken character.
+fn bad_size(t: [u8], at: u64) -> u64 {
+    let c = t[at]
+    if c < 0xC2 || c > 0xF4 { return 1 }
+    let n = width(t, at)
+    let k: u64 = 1
+    while k < n && at + k < t.len() {
+        let x = t[at + k]
+        let low: u8 = if k == 1 && c == 0xE0 { 0xA0 } else if k == 1 && c == 0xF0 { 0x90 } else { 0x80 }
+        let high: u8 = if k == 1 && c == 0xED { 0x9F } else if k == 1 && c == 0xF4 { 0x8F } else { 0xBF }
+        if x < low || x > high { break }
+        k += 1
+    }
+    k
+}
+
+/// Tells about an option that doesn't exist, and names similar ones.
+fn unknown(name: [u8]) needs { kit.Io } {
+    let near = std.bytes.Bytes.new()
+    if name.len() >= 5 {
+        let all = std.bytes.of_str(FLAGS)
+        let at: u64 = 0
+        let mine = name[2..]
+        loop {
+            let .Some(e) = next_entry(all, mut at) else { break }
+            let other = e.name.of(all)
+            if other.len() < 3 { continue }
+            // How many of the pieces of three letters they share.
+            let both: u64 = 0
+            let a = pieces(mine)
+            let b = pieces(other)
+            for x in a { for y in b { if x == y { both += 1 } } }
+            if 10 * both < 4 * (a.len() + b.len() - both) { continue }
+            near.push_str(if near.is_empty() { "\n\nsimilar flags that are available: --" } else { ", --" })
+            near.push_bytes(other)
+        }
+    }
+    stop([b"unrecognized flag ", shown(name), near])
+}
+
+fn pieces(t: [u8]) -> Vec<u32> {
+    let list: Vec<u32> = []
+    for k in 2..t.len() {
+        let x = t[k - 2].to_u32() << 16 | t[k - 1].to_u32() << 8 | t[k].to_u32()
+        let new = true
+        for y in list { if x == y { new = false } }
+        if new { list.push(x) }
+    }
+    list
+}
+
+fn wrong_value(name: [u8], parts: [[u8]]) needs { kit.Io } {
+    let all = std.bytes.Bytes.new()
+    for p in parts { all.push_bytes(p) }
+    stop([b"error parsing flag ", name, b": ", all])
+}
+
+fn number(name: [u8], v: [u8]) -> u64 needs { kit.Io } {
+    if v.is_empty() { wrong_value(name, [b"value is not a valid number: cannot parse integer from empty string"]) }
+    let x: u64 = 0
+    let digits = if v[0] == '+' && v.len() > 1 { v[1..] } else { v }
+    let large = false
+    for c in digits {
+        if c < '0' || c > '9' { wrong_value(name, [b"value is not a valid number: invalid digit found in string"]) }
+        let d = (c - '0').to_u64()
+        if x > (FOREVER - d) / 10 { large = true } else { x = x * 10 + d }
+    }
+    if large { wrong_value(name, [b"value is not a valid number: number too large to fit in target type"]) }
+    x
+}
+
+/// A size with an optional `K`, `M` or `G`.
+fn size_of(name: [u8], v: [u8]) -> u64 needs { kit.Io } {
+    let k: u64 = 0
+    let x: u64 = 0
+    let large = false
+    while k < v.len() && v[k] >= '0' && v[k] <= '9' {
+        let d = (v[k] - '0').to_u64()
+        if x > (FOREVER - d) / 10 { large = true } else { x = x * 10 + d }
+        k += 1
+    }
+    let unit: u64 = 1
+    if k + 1 == v.len() { unit = if v[k] == 'K' { 1024 } else if v[k] == 'M' { 1048576 } else if v[k] == 'G' { 1073741824 } else { 0 } }
+    if k == 0 || k + 1 < v.len() || unit == 0 { wrong_value(name, [b"invalid size: invalid format for size '", v, b"', which should be a non-empty sequence of digits followed by an optional 'K', 'M' or 'G' suffix"]) }
+    if large { wrong_value(name, [b"invalid size: invalid integer found in size '", v, b"': number too large to fit in target type"]) }
+    if x > FOREVER / unit { wrong_value(name, [b"invalid size: size too big in '", v, b"'"]) }
+    x * unit
+}
+
+/// `v` with escapes such as `\t` and `\x00` replaced.
+fn unescaped(v: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < v.len() {
+        let c = v[k]
+        k += 1
+        if c != '\\' || k == v.len() {
+            out.push_byte(c)
+            continue
+        }
+        let e = v[k]
+        k += 1
+        match e {
+            '0' => out.push_byte(0),
+            '\\' => out.push_byte('\\'),
+            'n' => out.push_byte('\n'),
+            'r' => out.push_byte('\r'),
+            't' => out.push_byte('\t'),
+            'x' => {
+                let high: Option<u64> = if k < v.len() { hex_digit(v[k]) } else { .None }
+                let low: Option<u64> = if k + 1 < v.len() { hex_digit(v[k + 1]) } else { .None }
+                if high is .Some(a) { if low is .Some(b) {
+                    out.push_byte((a * 16 + b).to_u8())
+                    k += 2
+                    continue
+                } }
+                out.push_str("\\x")
+            }
+            _ => {
+                out.push_byte('\\')
+                out.push_byte(e)
+            }
+        }
+    }
+    out
+}
+
+/// Reads the options in `args` and changes the plan as they say.
+fn Plan.read(mut p: Plan, args: Vec<std.bytes.Bytes>) needs { kit.Io } {
+    let k: u64 = 0
+    while k < args.len() {
+        let arg = args[k].clone()
+        k += 1
+        if arg.len() < 2 || arg.byte(0) != '-' {
+            p.operands.push(arg)
+            continue
+        }
+        if arg.view_of() == b"--"[..] {
+            while k < args.len() {
+                p.operands.push(args[k].clone())
+                k += 1
+            }
+            break
+        }
+        if arg.byte(1) == '-' {
+            let eq = std.bytes.find_byte(arg, 0, arg.len(), '=')
+            let name = copy_of(arg.view_range(0, eq))
+            let found: Option<Entry> = if eq > 2 { find_entry(arg.view_range(2, eq), ' ') } else { .None }
+            let .Some(e) = found else {
+                unknown(name)
+                return
+            }
+            if !e.takes {
+                if eq < arg.len() { stop([b"invalid CLI arguments: unexpected argument for option '", name, b"': ", quoted(arg.view_range(eq + 1, arg.len()))]) }
+                p.set(e.flag, e.off, name, b"")
+            } else if eq < arg.len() {
+                p.set(e.flag, false, name, arg.view_range(eq + 1, arg.len()))
+            } else {
+                if k == args.len() { stop([b"missing value for flag ", name, b": missing argument for option '", name, b"'"]) }
+                p.set(e.flag, false, name, args[k].clone())
+                k += 1
+            }
+            continue
+        }
+        let at: u64 = 1
+        while at < arg.len() {
+            let n = if first_char(arg.view_range(at, arg.len())) is .Some(_) { width(arg, at) } else { bad_size(arg, at) }
+            let name = copy_of(b"-")
+            name.push_bytes(arg.view_range(at, at + n))
+            let found: Option<Entry> = if n == 1 { find_entry(b"", arg.byte(at)) } else { .None }
+            let .Some(e) = found else {
+                unknown(name)
+                return
+            }
+            at += n
+            if !e.takes {
+                if at < arg.len() && arg.byte(at) == '=' { stop([b"invalid CLI arguments: unexpected argument for option '", name, b"': ", quoted(arg.view_range(at + 1, arg.len()))]) }
+                p.set(e.flag, false, name, b"")
+                continue
+            }
+            if at < arg.len() {
+                if arg.byte(at) == '=' { at += 1 }
+                p.set(e.flag, false, name, arg.view_range(at, arg.len()))
+            } else {
+                if k == args.len() { stop([b"missing value for flag ", name, b": missing argument for option '", name, b"'"]) }
+                p.set(e.flag, false, name, args[k].clone())
+                k += 1
+            }
+            break
+        }
+    }
+}
+
+/// `t` in quotes, the way a program shows a text to its author.
+fn quoted(t: [u8]) -> std.bytes.Bytes {
+    let out = copy_of(b"\"")
+    for c in t {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            0 => out.push_str("\\0"),
+            _ => out.push_byte(c),
+        }
+    }
+    out.push_byte('"')
+    out
+}
+
+/// Search modes override each other, but not the ones that don't search.
+fn Plan.turn(mut p: Plan, mode: Mode) { if (p.mode != .Files && p.mode != .Types) || mode == .Files || mode == .Types { p.mode = mode } }
+
+fn Plan.set(mut p: Plan, flag: Flag, off: bool, name: [u8], v: [u8]) needs { kit.Io } {
+    // These are the only ones that needn't be text.
+    let raw = match flag {
+        .File | .IgnoreFile | .Refused | .Ignored => true,
+        _ => false,
+    }
+    if !raw && !is_text(v) {
+        match flag {
+            .ContextMark | .Fields | .FieldsContext | .PathMark => wrong_value(name, [b"separator must be valid UTF-8 (use escape sequences to provide a separator that is not valid UTF-8)"]),
+            _ => wrong_value(name, [b"value is not valid UTF-8"]),
+        }
+    }
+    match flag {
+        .Pattern => p.patterns.push(('e', copy_of(v))),
+        .File => p.patterns.push(('f', copy_of(v))),
+        .Case => { p.case = .Exact }
+        .Fold => { p.case = .Any }
+        .Smart => { p.case = .Smart }
+        .Crlf => {
+            p.crlf = !off
+            if !off { p.nulls = false }
+        }
+        .NullData => {
+            p.nulls = true
+            p.crlf = false
+        }
+        .Size => { let _ = size_of(name, v) }
+        .Encoding => {
+            if off || v == b"auto"[..] { p.marks = true } else if v == b"none"[..] { p.marks = false } else { refuse(b"other encoding than 'auto' and 'none'") }
+        }
+        .Engine => {
+            if v == b"pcre2"[..] { refuse(b"PCRE2") }
+            if v != b"default"[..] && v != b"auto"[..] { wrong_value(name, [b"unrecognized regex engine '", v, b"'"]) }
+        }
+        .Fixed => { p.fixed = !off }
+        .Invert => { p.invert = !off }
+        .Lines => { p.around = .Lines }
+        .Word => { p.around = .Words }
+        .MaxCount => { p.most = .Some(number(name, v)) }
+        .Mmap => { p.mmap = .Some(!off) }
+        .Multiline => {
+            p.multi = !off
+            if !off { p.stop = false }
+        }
+        .Dotall => { p.dotall = !off }
+        .Unicode => { p.unicode = off }
+        .Stop => {
+            p.stop = true
+            p.multi = false
+        }
+        .Text => { p.binary = if off { .Auto } else { .Text } }
+        .Binary => { p.binary = if off { .Auto } else { .Search } }
+        .Threads => { p.threads = number(name, v) }
+        .Follow => { p.follow = !off }
+        .Glob => p.globs.push((false, copy_of(v))),
+        .Iglob => p.globs.push((true, copy_of(v))),
+        .GlobFold => { p.fold_globs = !off }
+        .Hidden => { p.hidden = !off }
+        .IgnoreFile => p.ignore_files.push(copy_of(v)),
+        .IgnoreFold => { p.fold_ignore = !off }
+        .Depth => { p.depth = .Some(number(name, v)) }
+        .MaxSize => { p.max_size = .Some(size_of(name, v)) }
+        .NoIgnore => p.no_ignore(!off),
+        .Dot => { p.no_dot = !off }
+        .Exclude => { p.no_exclude = !off }
+        .IgnoreFiles => { p.no_files = !off }
+        .Global => { p.no_global = !off }
+        .Parent => { p.no_parent = !off }
+        .Vcs => { p.no_vcs = !off }
+        .RequireGit => { p.no_git = !off }
+        .FileSystem => { p.one_system = !off }
+        .Type => p.kinds.push(('t', copy_of(v))),
+        .TypeNot => p.kinds.push(('T', copy_of(v))),
+        .TypeAdd => p.kinds.push(('+', copy_of(v))),
+        .Clear => p.kinds.push(('-', copy_of(v))),
+        .Unrestricted => {
+            p.loose += 1
+            if p.loose == 1 { p.no_ignore(true) } else if p.loose == 2 { p.hidden = true } else if p.loose == 3 { p.binary = .Search } else { wrong_value(name, [b"flag can only be repeated up to 3 times"]) }
+        }
+        .After => {
+            p.after = .Some(number(name, v))
+            p.passthru = false
+        }
+        .Before => {
+            p.before = .Some(number(name, v))
+            p.passthru = false
+        }
+        .Context => {
+            p.near = .Some(number(name, v))
+            p.passthru = false
+        }
+        .Passthru => {
+            p.passthru = true
+            p.before = .None
+            p.after = .None
+            p.near = .None
+        }
+        .Offsets => { p.offsets = !off }
+        .Color => {
+            p.color = if v == b"never"[..] { 0 } else if v == b"auto"[..] { 1 } else if v == b"always"[..] || v == b"ansi"[..] { 2 } else {
+                wrong_value(name, [b"choice '", v, b"' is unrecognized"])
+                0
+            }
+        }
+        .Colors => p.paint.change(name, v),
+        .Column => { p.column = .Some(!off) }
+        .ContextMark => { p.mark = if off { .None } else { .Some(unescaped(v)) } }
+        .Fields => { p.field = unescaped(v) }
+        .FieldsContext => { p.context_field = unescaped(v) }
+        .Heading => { p.heading = .Some(!off) }
+        .Hyperlink => { if v != b"none"[..] && !v.is_empty() { refuse(b"hyperlinks") } }
+        .Zeros => { p.zeros = !off }
+        .LineNumber => { p.numbers = .Some(true) }
+        .NoLineNumber => { p.numbers = .Some(false) }
+        .MaxColumns => {
+            let n = number(name, v)
+            p.widest = if n == 0 { .None } else { .Some(n) }
+        }
+        .Preview => { p.preview = !off }
+        .Null => { p.null = true }
+        .Only => { p.only = true }
+        .PathMark => {
+            let s = unescaped(v)
+            if s.len() > 1 {
+                wrong_value(name, [b"A path separator must be exactly one byte, but the given separator is ", decimal(s.len()), b" bytes: ", v, b"\nIn some shells on Windows '/' is automatically expanded. Use '//' instead."])
+            }
+            p.path_mark = if s.is_empty() { .None } else { .Some(s.byte(0)) }
+        }
+        .Pretty => {
+            p.color = 2
+            p.heading = .Some(true)
+            p.numbers = .Some(true)
+        }
+        .Quiet => { p.quiet = true }
+        .Replace => { p.replace = .Some(copy_of(v)) }
+        .Sort | .Sorted => {
+            p.backwards = flag is .Sorted
+            p.sort = if v == b"none"[..] { .None } else if v == b"path"[..] { .Path } else if v == b"modified"[..] { .Modified } else if v == b"accessed"[..] { .Accessed } else {
+                if v == b"created"[..] { refuse(b"sorting by when files were created") }
+                wrong_value(name, [b"choice '", v, b"' is unrecognized"])
+                .None
+            }
+        }
+        .SortFiles => {
+            p.sort = if off { .None } else { .Path }
+            p.backwards = false
+        }
+        .Trim => { p.trim = !off }
+        .Vimgrep => { p.vimgrep = true }
+        .WithName => { p.names = .Some(true) }
+        .NoName => { p.names = .Some(false) }
+        .Stats => { p.stats = !off }
+        .Count => p.turn(.Count),
+        .Matches => p.turn(.Matches),
+        .FilesWith => p.turn(.With),
+        .FilesWithout => p.turn(.Without),
+        .Json => p.turn(if off { .Lines } else { .Json }),
+        .Files => p.turn(.Files),
+        .TypeList => p.turn(.Types),
+        .Messages => { p.silent = !off }
+        .IgnoreMessages => { p.quiet_ignore = !off }
+        .Config => { p.config = false }
+        // Nothing depends on these here, or not in what is printed.
+        .Ignored => (),
+        .Refused => {
+            // Switching off what isn't there is fine.
+            if !off && !(name == b"--pre"[..] && v.is_empty()) { stop([b"this rebuild has no option ", name]) }
+        }
+    }
+}
+
+fn Plan.no_ignore(mut p: Plan, on: bool) {
+    p.no_dot = on
+    p.no_exclude = on
+    p.no_global = on
+    p.no_parent = on
+    p.no_vcs = on
+}
+
+/// Reads arguments from the file that `RIPGREP_CONFIG_PATH` names, one on each line.
+fn config_args() -> Vec<std.bytes.Bytes> needs { kit.Io } {
+    let list: Vec<std.bytes.Bytes> = []
+    if !kit.has_env(b"RIPGREP_CONFIG_PATH\0") { return list }
+    let path = std.os.env_bytes("RIPGREP_CONFIG_PATH") ?? std.bytes.Bytes.new()
+    if path.is_empty() { return list }
+    let d = std.bytes.Bytes.new()
+    let code = slurp(path, mut d)
+    if code != 0 {
+        say([b"failed to read the file specified in RIPGREP_CONFIG_PATH: ", shown(path), b": ", system_error(code)])
+        return list
+    }
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        line += 1
+        let from = at
+        let to = end
+        while from < to && blank(d.byte(from)) { from += 1 }
+        while to > from && blank(d.byte(to - 1)) { to -= 1 }
+        if from < to && d.byte(from) != '#' { list.push(copy_of(d.view_range(from, to))) }
+        at = end + 1
+    }
+    list
+}
+
+fn blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// Writes a line to standard error.
+fn say(parts: [[u8]]) needs { std.os.Libc } {
+    let line = std.bytes.Bytes.new()
+    line.push_str("rg: ")
+    for p in parts { line.push_bytes(p) }
+    line.push_byte('\n')
+    let _ = try kit.write_all(2, line)
+}
+
+fn system_error(code: i32) -> std.bytes.Bytes {
+    let m = kit.phrase_plain(kit.reason(code), b" (os error ")
+    m.push_bytes(decimal(code.to_u64()))
+    m.push_byte(')')
+    m
+}
+
+/// Reads a whole file. Returns the error, or 0.
+fn slurp(path: [u8], mut d: std.bytes.Bytes) -> i32 needs { kit.Sys, std.os.Libc } {
+    try {
+        let fd = kit.open(path, 0x80000)?
+        defer { kit.Sys.close(fd) }
+        return slurp_from(fd, mut d)
+    } catch { std.os.Errno { code } => { return code } }
+}
+
+fn slurp_from(fd: i32, mut d: std.bytes.Bytes) -> i32 needs { std.os.Libc } {
+    let have = d.len()
+    try {
+        loop {
+            if d.len() < have + 16384 { d.resize(std.num.max(have + 16384, d.len() * 2), 0) }
+            let size = d.len()
+            let got = kit.read(fd, mut d.slice_mut(have, size))?
+            if got == 0 { break }
+            have += got
+        }
+    } catch {
+        std.os.Errno { code } => {
+            d.truncate(have)
+            return code
+        }
+    }
+    d.truncate(have)
+    0
+}
