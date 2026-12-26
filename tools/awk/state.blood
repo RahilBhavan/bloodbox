@@ -19,9 +19,12 @@ const IGNORECASE: u64 = 15
 const OFMT: u64 = 16
 const CONVFMT: u64 = 17
 const ERRNO: u64 = 18
+const PROCINFO: u64 = 19
+const FIELDWIDTHS: u64 = 20
+const FPAT: u64 = 21
 
 fn Program.special(mut p: Program) {
-    for word in ["FS","OFS","RS","ORS","NF","NR","FNR","FILENAME","ARGIND","ARGC","ARGV","RSTART","RLENGTH","SUBSEP","RT","IGNORECASE","OFMT","CONVFMT","ERRNO"] {
+    for word in ["FS","OFS","RS","ORS","NF","NR","FNR","FILENAME","ARGIND","ARGC","ARGV","RSTART","RLENGTH","SUBSEP","RT","IGNORECASE","OFMT","CONVFMT","ERRNO","PROCINFO","FIELDWIDTHS","FPAT"] {
         let _ = p.intern(word)
     }
 }
@@ -92,6 +95,9 @@ fn Pattern.find(mut pat: Pattern, d: [u8], at: u64) -> Option<kit.Span> {
 }
 
 struct Run {
+    csv: bool = false
+    warned_fs: bool = false
+    warned_rs: bool = false
     vars: Vec<Value> = []
     arrays: Vec<Array> = []
     fields: Vec<Value> = []
@@ -189,7 +195,8 @@ fn Run.record(mut r: Run, d: [u8]) needs { kit.Io } {
     let fields: Vec<Value> = []
     fields.push(input(d))
     let fs = r.vars[FS].text()
-    r.split(d, fs, false, mut fields)
+    if r.csv { csv_fields(d, mut fields) }
+    else { r.split(d, fs, false, mut fields) }
     r.vars[NF] = num((fields.len() - 1).to_f64())
     r.fields = fields
 }

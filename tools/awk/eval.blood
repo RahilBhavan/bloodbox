@@ -56,6 +56,7 @@ fn Run.get(r: Run, loc: Place) -> Value {
 
 fn Run.set(mut r: Run, loc: Place, move v: Value) needs { kit.Io } {
     if loc.kind == ID {
+        r.csv_warning(loc.index, r.line)
         if loc.index == NF {
             let count = v.number().to_i64()
             if count < 0 { r.fatal(b"NF set to negative value") }

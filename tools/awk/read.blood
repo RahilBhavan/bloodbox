@@ -76,6 +76,7 @@ fn Run.open_next(mut r: Run, p: Program) -> bool needs { Effects } {
             if name.is_empty() { continue }
             if r.operand_ids[index - 1] is .Some(id) {
                 if assignment(name) is .Some(eq) {
+                    r.csv_warning(id, 0)
                     r.vars[id] = input(unescape(name.view_range(eq + 1, name.len())))
                     continue
                 }
@@ -160,10 +161,10 @@ fn Run.getline(mut r: Run, p: Program, n: Node) -> Value needs { Effects } {
 
 fn Run.take_record(mut r: Run, stream: u64, dest: Place) -> bool needs { kit.Io } fails { std.os.Errno } {
     let rs = r.vars[RS].text()
-    let index = if rs.len() > 1 { r.pattern(rs) } else { 0u64 }
+    let index = if !r.csv && rs.len() > 1 { r.pattern(rs) } else { 0u64 }
     let record = std.bytes.Bytes.new()
     let terminator = std.bytes.Bytes.new()
-    if !r.readers[stream].next(rs, mut r.patterns, index, mut record, mut terminator)? { return false }
+    if !r.readers[stream].next(rs, r.csv, mut r.patterns, index, mut record, mut terminator)? { return false }
     r.vars[RT] = Value { kind: STRING, data: terminator }
     if stream == 0 {
         r.vars[NR] = num(r.vars[NR].number() + 1.0)
@@ -174,15 +175,29 @@ fn Run.take_record(mut r: Run, stream: u64, dest: Place) -> bool needs { kit.Io 
     true
 }
 
-fn Reader.next(mut reader: Reader, rs: [u8], mut patterns: Vec<Pattern>, index: u64, mut record: std.bytes.Bytes, mut terminator: std.bytes.Bytes) -> bool needs { kit.Io } fails { std.os.Errno } {
+fn Reader.next(mut reader: Reader, rs: [u8], csv: bool, mut patterns: Vec<Pattern>, index: u64, mut record: std.bytes.Bytes, mut terminator: std.bytes.Bytes) -> bool needs { kit.Io } fails { std.os.Errno } {
     let at = reader.at
     let scanned = at
+    let quoted = false
     loop {
         let size = reader.tail.len()
         let end = size
         let after = size
         let ready = false
-        if rs.len() == 1 {
+        if csv {
+            // Two adjacent quotes toggle twice, even across a read boundary.
+            while scanned < size {
+                let ch = reader.tail.byte(scanned)
+                if ch == '"' { quoted = !quoted }
+                if ch == 10 && !quoted {
+                    end = scanned
+                    after = end + 1
+                    ready = true
+                    break
+                }
+                scanned += 1
+            }
+        } else if rs.len() == 1 {
             end = std.bytes.find_byte(reader.tail, std.num.max(at, scanned), size, rs[0])
             if end < size { ready = true
                 after = end + 1
@@ -227,7 +242,14 @@ fn Reader.next(mut reader: Reader, rs: [u8], mut patterns: Vec<Pattern>, index: 
             continue
         }
         if at >= size { return false }
-        record.push_bytes(reader.tail.view_range(at, end))
+        if csv {
+            for i in at..end {
+                let ch = reader.tail.byte(i)
+                if ch != 13 || (i + 1 < end && reader.tail.byte(i + 1) != 10) {
+                    record.push_byte(ch)
+                }
+            }
+        } else { record.push_bytes(reader.tail.view_range(at, end)) }
         terminator.push_bytes(reader.tail.view_range(end, after))
         reader.at = after
         return true

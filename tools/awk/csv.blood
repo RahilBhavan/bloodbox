@@ -1,0 +1,44 @@
+namespace awk
+
+fn Run.csv_warning(mut r: Run, id: u64, line: u64) needs { kit.Io } {
+    if !r.csv { return }
+    let msg = location(line)
+    if id == RS && !r.warned_rs {
+        r.warned_rs = true
+        msg.push_str("warning: assignment to RS has no effect when using --csv")
+    } else if (id == FS || id == FPAT || id == FIELDWIDTHS) && !r.warned_fs {
+        r.warned_fs = true
+        msg.push_str("warning: assignment to FS/FIELDWIDTHS/FPAT has no effect when using --csv")
+    } else { return }
+    kit.complain(msg)
+}
+
+// Keep the original quoting in $0. Only field values lose the enclosing
+// quotes and turn doubled quotes into a single byte.
+fn csv_fields(d: [u8], mut fields: Vec<Value>) {
+    if d.is_empty() { return }
+    let i: u64 = 0
+    loop {
+        if i < d.len() && d[i] == '"' {
+            i += 1
+            let data = std.bytes.Bytes.new()
+            while i < d.len() {
+                let ch = d[i]
+                i += 1
+                if ch == '"' {
+                    if i == d.len() || d[i] != '"' { break }
+                    i += 1
+                }
+                data.push_byte(ch)
+            }
+            fields.push(input(data))
+            i = std.bytes.find_byte(d, i, d.len(), ',')
+        } else {
+            let end = std.bytes.find_byte(d, i, d.len(), ',')
+            fields.push(input(d[i..end]))
+            i = end
+        }
+        if i == d.len() { break }
+        i += 1
+    }
+}

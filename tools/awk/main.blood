@@ -1,4 +1,4 @@
-/// awk [-b] [-F separator] [-v name=value] [-f file | -e source] [program] [file ...]
+/// awk [-b] [-k|--csv] [-F separator] [-v name=value] [-f file | -e source] [program] [file ...]
 /// C locale, byte records, field and record separators, patterns, expressions,
 /// arrays, functions, control flow, print and printf. File redirection and getline, without shell commands.
 namespace awk
@@ -12,6 +12,7 @@ fn builtin(word: [u8]) -> bool {
 
 struct Assignment { id: u64, value: Value }
 struct Arguments {
+    csv: bool = false
     initial: Vec<Assignment> = []
     files: Vec<kit.Span> = []
     ids: Vec<Option<u64>> = []
@@ -62,6 +63,10 @@ fn arguments(mut p: Program, text: [u8]) -> Arguments needs { kit.Io } {
         }
         if options && word.len() > 1 && word[0] == '-' {
             if word == b"-b"[..] || word == b"--characters-as-bytes"[..] { continue }
+            if word == b"-k"[..] || word == b"--csv"[..] {
+                args.csv = true
+                continue
+            }
             let op = word[1]
             let start: u64 = 2
             if op == '-' {
@@ -116,7 +121,13 @@ fn run(text: [u8]) -> u8 needs { Effects } {
     let args = arguments(mut p, text)
     p.compile(args.source)
     let r = Run.new(p)
-    for initial in args.initial { r.vars[initial.id] = initial.value.clone() }
+    r.csv = args.csv
+    if r.csv { r.arrays[PROCINFO].put(b"CSV", num(1.0)) }
+    r.arrays[PROCINFO].put(b"FS", string(b"FS"))
+    for initial in args.initial {
+        r.csv_warning(initial.id, 0)
+        r.vars[initial.id] = initial.value.clone()
+    }
     r.vars[ARGC] = num((args.files.len() + 1).to_f64())
     r.arrays[ARGV].put(b"0", string(b"awk"))
     for i in 0..args.files.len() {

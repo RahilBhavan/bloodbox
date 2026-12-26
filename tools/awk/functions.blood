@@ -147,7 +147,8 @@ fn Run.call(mut r: Run, p: Program, n: Node) -> Value needs { Effects } {
         let regex = p.nodes[c].op == REGEX
         let fs = if c == 0 { r.vars[FS].text() } else if regex { p.values[p.nodes[c].a].text() } else { r.eval(p, c).text() }
         let fields: Vec<Value> = []
-        r.split(text, fs, regex, mut fields)
+        if r.csv && c == 0 { csv_fields(text, mut fields) }
+        else { r.split(text, fs, regex, mut fields) }
         r.arrays[array] = Array {}
         for i in 0..fields.len() {
             let key = num((i + 1).to_f64()).text()

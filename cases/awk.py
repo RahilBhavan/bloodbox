@@ -6,6 +6,9 @@ READS_ONLY = True
 
 
 def PREPARE(folder):
+    with open(os.path.join(folder, 'quoted.csv'), 'wb') as out:
+        out.write(b'a,"x,y","say ""yes"""\r\n1,"two\r\nlines",3\n\n,\n"",,end\n')
+        out.write(b'last,"' + b'a'*65530 + b'\n\xff\0""b",4')
     rng = random.Random(291)
     with open(os.path.join(folder, 'tabs.txt'), 'wb') as out:
         out.write(b'a\tb\tc\n\t\n')
@@ -156,3 +159,15 @@ SCENARIOS = [redirected(code) for code in [
     '{print $2 > "out"} END{print fflush("out"); close("out"); while(getline x < "out") print x}',
     'BEGIN{print "one" > "out"; close("out"); print "two" > "out"}',
 ]]
+
+CHECKS += [
+    ['-k','{print NR,NF,length(RT),$0,$1,$2,$3}', 'quoted.csv'],
+    ['--csv','{print split($0,a),a[1],a[2],a[3]}', '|quoted.csv'],
+    ['-k','{print split($0,a,","),a[2]}', 'quoted.csv'],
+    ['-k','BEGIN{print PROCINFO["CSV"],PROCINFO["FS"],FS,RS}'],
+    ['-F:', '-k', '{print NF,$2}', 'quoted.csv'],
+    ['-k','-v','RS=:', '{print NR,NF}', 'quoted.csv'],
+    ['-k','BEGIN{FS=":"; FS=","; RS="x"} {print $1,$NF}', 'quoted.csv'],
+    ['-k','BEGIN{getline < "quoted.csv";print NF,$2}'],
+    ['-b','--csv','-v','OFS=:', '-e','{print FNR,NF,$1}', 'empty.txt','quoted.csv','rows'],
+]
