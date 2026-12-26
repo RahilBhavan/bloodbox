@@ -23,7 +23,7 @@ const MOST_OPS: u64 = 400000
 struct Regex {
     ops: Vec<Op>
     sets: Vec<Bits>
-    ranges: Vec<Range>
+    ranges: Vec<kit.Range>
     class: [u8; 256]
     classes: u64 = 0
     groups: u64 = 0
@@ -40,7 +40,7 @@ struct Regex {
     looks: bool = false
     /// Whether it matters which characters beyond ASCII are parts of words, and which are.
     wide: bool = false
-    words: Vec<Range>
+    words: Vec<kit.Range>
     /// Text that every match holds. `exact` says that a match is just that.
     needle: kit.Needle
     exact: bool = false
@@ -343,7 +343,7 @@ fn Regex.sort_bytes(mut r: Regex) {
         if known { continue }
         used.push((from, to))
         let n = to - from
-        if n < 2 || r.ranges[to - 1] != (Range { lo: 0xE000, hi: LAST_CHAR }) || r.ranges[to - 2].hi != 0xD7FF || r.ranges[to - 2].lo > 0x80 { coarse = false }
+        if n < 2 || r.ranges[to - 1] != (kit.Range { lo: 0xE000, hi: LAST_CHAR }) || r.ranges[to - 2].hi != 0xD7FF || r.ranges[to - 2].lo > 0x80 { coarse = false }
     } }
     // For each byte, which classes hold it.
     let shown: [u8; 256] = [0; 256]
