@@ -28,7 +28,7 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 | `printf` | C locale checks pass, not measured yet | | measure decimal conversion and small allocations |
 | `rm` | sandbox checks pass, not measured yet | | measure per-file metadata cost and check deep trees |
 | `test` | C locale checks pass, not measured yet | | separate expression parsing from file metadata costs |
-| `find` | sandbox checks pass, coverage open, unmeasured | | cover age predicates and measure metadata calls on name-only walks |
+| `find` | sandbox checks pass, coverage open, unmeasured | | check unusual regex dialects and measure metadata calls on name-only walks |
 
 ## What every tool can reuse
 

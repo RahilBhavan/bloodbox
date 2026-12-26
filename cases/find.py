@@ -1,6 +1,7 @@
 """Synthetic trees for find. Mutating actions get their own disposable trees."""
 import os
 import subprocess
+import time
 
 READS_ONLY = True
 
@@ -37,11 +38,12 @@ TESTS = [['-fstype','tmpfs'], ['-fstype','unknown'], ['-name','*.txt'], ['-iname
          ['-size','+1k'], ['-size','-2b'], ['-size','1'], ['-size','1M'], ['-executable'],
          ['-readable'], ['-writable'], ['-samefile','tree/a.txt'], ['-newer','tree/a.txt'],
          ['-user','root'], ['-group','root'], ['-nouser'], ['-nogroup'], ['-uid','+1'],
-         ['-newermt','@1'], ['-newerct','@1'], ['-newermm','tree/a.txt'], ['-mtime','+10'], ['-mmin','-60'], ['-true'], ['-false'], ['-regex','.*[.]txt'],
+         ['-newermt','@1'], ['-newerct','@1'], ['-newermm','tree/a.txt'], ['-mtime','+10'], ['-mtime','-0.5'], ['-daystart','-mtime','0'], ['-mmin','-60'], ['-true'], ['-false'], ['-regex','.*[.]txt'],
          ['-iregex','.*[.]TXT'], ['-type','l'], ['-type','d'], ['-type','f']]
 FORMATS = ['%F:%S:%10S:%.2S\\n', '%#m %04m %+d %05d %.4m %.1d %08s %-6d\\n', '%t|%TY-%Tm-%Td %TH:%TM:%TS|%T+|%Ts|%TF|%TN|%Tz|%u|%g\\n', '%p\\n', '%P:%H:%f:%h:%d:%y:%Y:%l\\n', '%m %M %s %b %k %i %n %D %U %G\\n',
            '%10s %-14f %.3p %%\\t%p\\0', '%p\\cend', '%T@ %C@\\n']
 CHECKS = [[], ['.'], ['tree/'], ['tree','missing','tree/a.txt'], ['missing'], ['tree/a.txt/'],
+          ['tree','!','-daystart','-false'], ['tree','-daystart'], ['tree','!','-daystart'],
           ['tree','-ls'], ['-files0-from','invalid-roots'], ['tree','-exec','echo','x{}','{}','+'],
           ['tree','-depth'], ['tree','-mount','-noleaf'], ['-H','tree/dirlink'], ['-L','tree'],
           ['tree','-name','sub','-prune','-o','-print'], ['tree','-prune'], ['tree','-quit'],
@@ -60,7 +62,7 @@ CHECKS = [[], ['.'], ['tree/'], ['tree','missing','tree/a.txt'], ['missing'], ['
           ['tree','-type','f','-exec','/usr/bin/printf','<%s>','{}','+'],
           ['tree','-exec','/usr/bin/false',';','-o','-print'], ['tree','-exec','echo'],
           ['-user','bad/name'], ['-group','bad/name'], ['-newermt','bad'], ['-newerzz','x'],
-          ['-newerBt','2020-01-01'], ['tree','-files0-from','roots'], ['-bogus'], ['-name'], ['-size','1z'], ['-perm','bad'], ['-links','xx'], ['-mtime','bad'],
+          ['-newerBt','2020-01-01'], ['tree','-files0-from','roots'], ['-bogus'], ['-name'], ['-size','1z'], ['-perm','bad'], ['-links','xx'], ['-mtime','bad'], ['-used','bad'],
           ['-maxdepth','-1'], ['-mindepth','bad'], ['-newer','missing'], ['-name','a','b'],
           ['-type','x'], ['-type','ff'], ['-type','d,d'], ['-a'], ['-not'], ['-true','-o'],
           ['('], ['(',')'], ['(','-true'], ['-true',')'], ['-delete','-prune']]
@@ -93,6 +95,29 @@ def access_times(cmd, folder):
 
 
 access_times.about = 'access times on files, directories and links'
+
+
+def ages(cmd, folder):
+    now = int(time.time())
+    names = []
+    for age in (-90000, -120, -15, 10, 45, 75, 115, 20000, 50000, 80000, 90000, 130000):
+        name = 'stamp' + str(age)
+        names.append(name)
+        path = os.path.join(folder, name)
+        open(path, 'wb').close()
+        os.utime(path, (now + age, now - age))
+    expr = []
+    for predicate in ('-used', '-mmin', '-mtime'):
+        for value in ('0', '1', '2', '+1', '-1', '0.5', '-0.5', '+0.5'):
+            if expr:
+                expr.append(',')
+            expr.extend([predicate, value, '-printf', predicate + value + ':%p\n'])
+    p = subprocess.run([*cmd, *names, *expr], cwd=folder, capture_output=True,
+                       env={'LC_ALL':'C','PATH':'/usr/bin','TZ':'UTC'}, timeout=10)
+    return p.returncode, p.stdout, p.stderr
+
+
+ages.about = 'fractional minute and day boundaries and access after status change'
 
 
 def confirm(cmd, folder):
@@ -129,6 +154,6 @@ def mutation(args):
     return play
 
 
-SCENARIOS = [access_times, cycle, confirm] + [mutation(a) for a in [['-name','*.txt','-delete'], ['-delete'], ['-empty','-delete','-print'],
+SCENARIOS = [access_times, cycle, confirm, ages] + [mutation(a) for a in [['-name','*.txt','-delete'], ['-delete'], ['-empty','-delete','-print'],
                                    ['-fprint','out'], ['-fprint0','out'], ['-fprintf','out','%P:%y\\n']]]
 BENCH = [['{names}','-print0'], ['{copies}','-type','f','-size','+1k'], ['{copies}','-name','*7','-print']]

@@ -1,7 +1,7 @@
 /// find [-HLP] [-Olevel] [PATH...] [EXPRESSION] in the C locale.
 /// Supports !, parentheses, AND, OR, comma, depth limits, -xdev, -follow, -files0-from,
 /// name/path/link globs, basic and extended regexes, type, -fstype, permissions, access, size,
-/// inode, link count, local owners, times, -samefile, -empty, -prune, -quit,
+/// inode, link count, local owners, times, -daystart, -used, -samefile, -empty, -prune, -quit,
 /// print, -ls, -fls and file output, -exec, -execdir, -ok, -okdir and -delete. Unknown predicates are errors.
 namespace find
 
@@ -50,6 +50,7 @@ struct Node {
     ask: bool = false
     fold: bool = false
     fd: i32 = 1
+    span: f64 = 0.0
     seconds: i64 = 0
     nanos: i64 = 0
 }
@@ -73,6 +74,8 @@ struct Plan {
     plain: bool = true
     extended: bool = false
     now: i64 = 0
+    nanos: i64 = 0
+    tomorrow: i64 = 0
     previous: kit.Span = kit.Span { from: 0, to: 0 }
 }
 
@@ -126,8 +129,20 @@ fn operator(d: [u8]) -> u8 {
     0
 }
 
+// -daystart moves the reference time for later predicates without supplying an operand.
+fn Plan.daystart(mut p: Plan, text: [u8]) needs { kit.Io } {
+    while p.peek(text) == b"-daystart"[..] {
+        p.at += 1
+        let z = kit.Zone.local()
+        let m = z.moment(p.now, p.nanos)
+        p.tomorrow = z.seconds(m.year, m.month, m.day, 0, 0, 0, -1) + 86400
+    }
+}
+
 /// Parse explicit and implicit conjunctions at the same precedence.
 fn Plan.expr(mut p: Plan, text: [u8], limit: u8) -> u64 needs { kit.Io } {
+    p.daystart(text)
+    if p.at == p.words.len() { die(b"expected an expression after '-daystart'") }
     let token = p.argument(b"(")
     let d = token.of(text)
     let result: u64 = 0
@@ -146,6 +161,8 @@ fn Plan.expr(mut p: Plan, text: [u8], limit: u8) -> u64 needs { kit.Io } {
         result = p.primary(text, token)
     }
     while p.at < p.words.len() {
+        p.daystart(text)
+        if p.at == p.words.len() { break }
         let next = p.words.at(p.at).of(text)
         if next == b")"[..] { break }
         let explicit = operator(next)
@@ -185,8 +202,9 @@ fn Plan.roots_from(mut p: Plan, path: [u8]) needs { kit.Io } {
 }
 
 fn run(text: [u8]) -> u8 needs { kit.Io } {
-    let clock: [i64; 1] = [0]
-    let p = Plan { words: kit.Few.new(kit.Span { from: 0, to: 0 }), now: kit.Sys.time(mut clock) }
+    let clock: [i64; 2] = [0; 2]
+    let _ = kit.Sys.clock_gettime(0, mut clock)
+    let p = Plan { words: kit.Few.new(kit.Span { from: 0, to: 0 }), now: clock[0], nanos: clock[1] }
     let at = std.bytes.find_byte(text, 0, text.len(), 0) + 1
     while at < text.len() {
         let end = std.bytes.find_byte(text, at, text.len(), 0)
@@ -208,6 +226,7 @@ fn run(text: [u8]) -> u8 needs { kit.Io } {
         p.roots.push_byte(0)
         p.at += 1
     }
+    p.daystart(text)
     let root = if p.at < p.words.len() { p.expr(text, COMMA) } else { p.add(Node {}) }
     if p.at < p.words.len() { die(b"you have too many ')'") }
     if p.prune && p.depth && !p.explicit_depth { die(b"The -delete action automatically turns on -depth, but -prune does nothing when -depth is in effect.  If you want to carry on anyway, just explicitly use the -depth option.") }

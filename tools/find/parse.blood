@@ -46,6 +46,16 @@ fn Node.number(mut n: Node, word: [u8], d: [u8]) needs { kit.Io } {
         n.sign = d[0]
         from = 1
     }
+    if n.kind == AGE && end > from {
+        let last = d[end - 1]
+        if (last >= '0' && last <= '9') || last == '.' {
+            if kit.read_seconds(d[from..end]) is .Some(value) {
+                n.span = value * (if n.fold { 60.0 } else { 86400.0 })
+                return
+            }
+        }
+        if n.right == 0 { die(message("Invalid argument ", d, " to -used")) }
+    }
     if n.kind == SIZE {
         n.right = 512
         if end > from && (d[end - 1] < '0' || d[end - 1] > '9') {
@@ -129,7 +139,10 @@ fn Plan.primary(mut p: Plan, text: [u8], token: kit.Span) -> u64 needs { kit.Io 
     p.previous = token
     let n = Node {}
     if d == b"-true"[..] || d == b"-noleaf"[..] || d == b"-nowarn"[..] { return p.add(n) }
-    if d == b"-fstype"[..] {
+    if d == b"-used"[..] {
+        n.kind = AGE
+        n.number(d, p.argument(d).of(text))
+    } else if d == b"-fstype"[..] {
         n.kind = FSTYPE
         n.arg = p.argument(d)
     } else if d.len() == 8 && d.starts_with(b"-newer") {
@@ -214,11 +227,13 @@ fn Plan.primary(mut p: Plan, text: [u8], token: kit.Span) -> u64 needs { kit.Io 
             }
             TYPE | XTYPE => { n.left = types(d, arg) }
             SIZE | LINKS | UID | GID | INODE | AGE => {
-                n.number(d, arg)
                 if n.kind == AGE {
                     n.right = if d[1] == 'a' { 9 } else if d[1] == 'c' { 13 } else { 11 }
                     n.fold = d.len() == 5
+                    n.seconds = if p.tomorrow == 0 { p.now } else { p.tomorrow }
+                    n.nanos = if p.tomorrow == 0 { p.nanos } else { 0 }
                 }
+                n.number(d, arg)
             }
             PERM => {
                 let start: u64 = 0

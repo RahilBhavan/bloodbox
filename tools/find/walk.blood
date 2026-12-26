@@ -228,9 +228,16 @@ fn Walk.eval(mut w: Walk, p: Plan, text: [u8], i: u64, parent: i32, name: [u8], 
             !w.owner(n.fold, st, mut tmp)
         }
         AGE => {
-            let age = p.now - st.words[n.right]
-            if age < 0 { return n.sign == '-' }
-            n.accept(if n.fold { (age.to_u64() + 59) / 60 } else { age.to_u64() / 86400 })
+            // -used measures access after the status change. A negative interval never matches.
+            let used = n.right == 0
+            let seconds = if used { st.words[9] - st.words[13] } else { n.seconds - st.words[n.right] }
+            let nanos = if used { st.words[10] - st.words[14] } else { n.nanos - st.words[n.right + 1] }
+            let age = seconds.to_f64() + nanos.to_f64() / 1000000000.0
+            if used && age < 0.0 { return false }
+            if n.sign == '-' { return age < n.span }
+            let end = if n.fold || used { n.span } else { n.span + 86400.0 }
+            if n.sign == '+' { return age > end }
+            age <= end && age > end - (if n.fold { 60.0 } else { 86400.0 })
         }
         PRUNE => {
             w.skip = true
