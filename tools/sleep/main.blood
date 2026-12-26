@@ -1,0 +1,88 @@
+/// sleep NUMBER[SUFFIX]... in the C locale. Supports s, m, h and d, decimal
+/// and hexadecimal fractions, exponents, infinity and --. Other options are errors.
+namespace sleep
+
+fn interval(d: [u8]) -> Option<f64> {
+    let at: u64 = 0
+    while at < d.len() && (d[at] == 32 || (d[at] >= 9 && d[at] <= 13)) { at += 1 }
+    if at < d.len() && d[at] == '-' {
+        // Negative zero is valid when it reaches the operand parser.
+        if at + 1 < d.len() && (d[at + 1] == '.' || d[at + 1] == '0') {
+            if kit.read_seconds(d[at + 1..]) == .Some(0.0) { return .Some(0.0) }
+        }
+        return .None
+    }
+    kit.read_seconds(d)
+}
+
+fn timespec(seconds: f64) -> [i64; 2] {
+    let whole = seconds.to_i64()
+    let ns = std.f64.ceil((seconds - whole.to_f64()) * 1000000000.0).to_i64()
+    [whole + ns / 1000000000, ns % 1000000000]
+}
+
+// Use bounded chunks so an enormous number or infinity never overflows time_t.
+fn pause(seconds: f64) -> u8 needs { kit.Io } {
+    let left = seconds
+    while left > 0.0 {
+        let chunk = if left > 86400000.0 { 86400000.0 } else { left }
+        let request = timespec(chunk)
+        let remain: [i64; 2] = [0; 2]
+        loop {
+            try {
+                let _ = kit.Sys.nanosleep(request, mut remain)?
+                break
+            } catch { std.os.Errno { code } => {
+                if code != 4 {
+                    kit.complain(kit.phrase_plain("cannot read realtime clock: ", kit.reason(code)))
+                    return 1
+                }
+                request = remain
+            } }
+        }
+        left -= chunk
+    }
+    0
+}
+
+fn run(text: [u8]) -> u8 needs { kit.Io } {
+    let w = kit.Walk.start(text)
+    let args = kit.Few.new(kit.Span { from: 0, to: 0 })
+    loop {
+        match w.next(text, b"", [
+            kit.Long { name: "help", takes: .Nothing, code: 'h' },
+            kit.Long { name: "version", takes: .Nothing, code: 'v' },
+        ], 1) {
+            .End => break,
+            .Operand { at } => args.push(at),
+            .Opt { .. } => kit.usage(b"unsupported option", 1),
+        }
+    }
+    if args.len() == 0 && !w.ended { kit.usage(b"missing operand", 1) }
+    let total: f64 = 0.0
+    let bad = false
+    for arg in args.all() {
+        let value = arg.of(text)
+        if interval(value) is .Some(x) { total += x }
+        else {
+            kit.complain(kit.phrase_value("invalid time interval ", value, "", b""))
+            bad = true
+        }
+    }
+    if bad { kit.advise(1) }
+    pause(total)
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys } {
+        let args = kit.Args.load()
+        kit.finish(run(args.text()))
+        0
+    }
+}
+
+test "round fractional nanoseconds up and carry to whole seconds" {
+    assert timespec(0.0000000001) == [0i64, 1]
+    assert timespec(0.9999999999) == [1i64, 0]
+    assert timespec(2.125) == [2i64, 125000000]
+}
