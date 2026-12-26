@@ -1,0 +1,254 @@
+/// Copying what is in a file, and the folders above it for `--parents`.
+namespace cp
+
+/// How the contents were copied, for `--debug`: a word for each question.
+struct Told { offload: str = "unknown", clone: str = "unknown", sparse: str = "unknown" }
+
+/// Copies a file that has contents.
+fn Plan.copy_file(p: Plan, mut w: Work, from: Road, to: Road, a: std.sys.CStat, follow: bool, fresh: bool) -> bool needs { kit.Io } {
+    let source: i32 = 0
+    let told = Told {}
+    if p.share == .Never || p.sparse == .Never { told.clone = "no" }
+    try { source = kit.Sys.open(from.data, if follow { 0o2000000 } else { 0o2400000 }, 0)? } catch { std.os.Errno { code } => return fault("cannot open ", from.view(), " for reading", code) }
+    defer { let _ = kit.Sys.close(source) }
+    let new = fresh
+    let fd: i32 = -1
+    let good = true
+    if !new {
+        try { fd = kit.Sys.open(to.data, if p.empty { 0o2000001 } else { 0o2001001 }, 0)? } catch { std.os.Errno { code } => {
+            if p.force {
+                if p.unlink(mut w, to) { new = true } else { good = false }
+            } else {
+                good = fault("cannot create regular file ", to.view(), "", code)
+            }
+        } }
+    }
+    if new {
+        let mode = std.sys.stat_mode(a).to_u32() & 0o777
+        // Nobody else gets in before the owner is right.
+        if p.plain_mode { mode = 0o666 } else if p.owner { mode = mode & 0o700 }
+        if p.extras { mode |= 0o200 }
+        try { fd = kit.Sys.open(to.data, 0o2000301, mode)? } catch { std.os.Errno { code } => {
+            let t = std.sys.CStat { words: [0; 18] }
+            let dangling = code == 17 && status(to, false, mut t) == 0 && kind_of(t) == LINK
+            if dangling && kit.has_env(b"POSIXLY_CORRECT\0") {
+                try { fd = kit.Sys.open(to.data, 0o2000101, mode)? } catch { std.os.Errno { code: c } => { good = fault("cannot create regular file ", to.view(), "", c) } }
+            } else if dangling {
+                kit.complain(kit.phrase("not writing through dangling symlink ", to.view(), "", b""))
+                good = false
+            } else { good = fault("cannot create regular file ", to.view(), "", if code == 21 && to.size > 0 && to.data[to.size - 1] == '/' { 20 } else { code }) }
+        } }
+    }
+    if fd >= 0 {
+        if !p.empty { good = p.pour(mut w, source, fd, from, to, a, mut told) }
+        if good { good = p.finish_file(from, to, fd, a, new) } else if new && p.share == .Always { let _ = try kit.Sys.unlink(to.data) }
+        let _ = kit.Sys.close(fd)
+    }
+    if p.detail && !p.empty {
+        w.out.push(b"copy offload: ")
+        w.out.push(told.offload)
+        w.out.push(b", reflink: ")
+        w.out.push(told.clone)
+        w.out.push(b", sparse detection: ")
+        w.out.push(told.sparse)
+        w.out.push(b"\n")
+    }
+    good
+}
+
+/// Puts the contents of `source` in `fd`, which is empty.
+fn Plan.pour(p: Plan, mut w: Work, source: i32, fd: i32, from: Road, to: Road, a: std.sys.CStat, mut told: Told) -> bool needs { kit.Io } {
+    let size = std.sys.stat_size(a).to_u64()
+    let pair = (a.words[0].to_u64(), w.device)
+    let apart = w.device != 0 && w.device != a.words[0].to_u64()
+    // Where sharing failed once, it isn't tried again, unless someone wants to know.
+    if p.share != .Never && p.sparse != .Never && (p.detail || p.share == .Always || w.device == 0 || w.unshared != pair) {
+        try {
+            let _ = kit.Sys.clone(16, fd.to_i64(), 0x40049409, source.to_i64())?
+            told.clone = "yes"
+            w.unshared = (0, 0)
+            told.offload = "unknown"
+            return true
+        } catch { std.os.Errno { code } => {
+            told.clone = kit.reason(code)
+            if code == 95 || code == 18 { w.unshared = pair }
+            apart = code == 18
+            if p.share == .Always {
+                let _ = clash("failed to clone ", to.view(), " from ", from.view(), ": ${kit.reason(code)}")
+                return false
+            }
+            told.clone = kit.reason(code)
+        } }
+    } else { told.clone = "no" }
+    let holes = kind_of(a) == FILE && a.words[8].to_u64() < size / 512
+    told.sparse = if holes { "SEEK_HOLE" } else { "no" }
+    if p.sparse == .Always { told.sparse = if holes { "SEEK_HOLE + zeros" } else { "zeros" } }
+    let pipe = Pipe { source, fd, offload: p.share != .Never && p.sparse == .Auto && (p.detail || !apart), zeros: p.sparse == .Always }
+    if !pipe.offload { told.offload = "avoided" }
+    let code = 0i32
+    if holes && p.sparse != .Never {
+        let at: i64 = 0
+        let ends = size.to_i64()
+        try {
+            while at < size.to_i64() {
+                let next: i64 = 0
+                try { next = kit.Sys.lseek(source, at, 3)? } catch { std.os.Errno { code: c } => { if c == 6 { break } else { fail std.os.Errno { code: c } } } }
+                let end = kit.Sys.lseek(source, next, 4)?
+                let _ = kit.Sys.lseek(source, next, 0)?
+                let _ = kit.Sys.lseek(fd, next, 0)?
+                let left = (end - next).to_u64()
+                pipe.move_some(mut w, left)?
+                if pipe.got < left {
+                    // It ended early, as files that the kernel makes up do.
+                    ends = next + pipe.got.to_i64()
+                    break
+                }
+                at = end
+            }
+            let _ = kit.Sys.ftruncate(fd, ends)?
+        } catch { std.os.Errno { code: c } => { code = c } }
+    } else {
+        // Two calls less than by the kernel, for a file that fits in here.
+        let small = size > 0 && size <= FEW && pipe.offload && !p.detail
+        if small { pipe.offload = false }
+        try { pipe.move_some(mut w, if small { size } else { ALL })? } catch { std.os.Errno { code: c } => { code = c } }
+    }
+    if p.share != .Never && p.sparse == .Auto { told.offload = if pipe.offload { if pipe.used { "yes" } else { "unknown" } } else { kit.reason(pipe.why) } }
+    if code == 0 { return true }
+    if pipe.reading { fault("error reading ", from.view(), "", code) } else { fault("error writing ", to.view(), "", code) }
+}
+
+/// Moves bytes between two descriptors, inside the kernel if it can.
+struct Pipe { source: i32, fd: i32, offload: bool, zeros: bool, used: bool = false, reading: bool = false, got: u64 = 0, why: i32 = 0 }
+
+/// Moves up to `count` bytes. `got` says how many there were.
+fn Pipe.move_some(mut x: Pipe, mut w: Work, count: u64) needs { kit.Io } fails { std.os.Errno } {
+    x.got = 0
+    while x.offload && x.got < count {
+        try {
+            let n = kit.Sys.copy_file_range(x.source, .None, x.fd, .None, std.num.min(count - x.got, 0x7fffffffffffc000), 0)?.to_u64()
+            // Some files say they are empty and aren't.
+            if n == 0 && x.got == 0 && !x.used { break }
+            if n == 0 { return }
+            x.used = true
+            x.got += n
+        } catch { std.os.Errno { code } => {
+            if code == 28 || code == 5 || code == 122 || code == 27 { fail std.os.Errno { code } }
+            x.offload = false
+            x.why = code
+        } }
+    }
+    if x.got >= count { return }
+    if !x.zeros && x.got == 0 && (count == ALL || count <= FEW) {
+        // Most files are small, and need no large buffer.
+        let few: [u8; 16384] = [0; 16384]
+        loop {
+            x.reading = true
+            let n = kit.read(x.source, mut few[0..std.num.min(FEW, count - x.got)])?
+            x.reading = false
+            if n == 0 { return }
+            x.got += n
+            kit.write_all(x.fd, few[..n])?
+            if x.got == count { return }
+            if n == few.len() { break }
+        }
+    }
+    if w.buffer.is_empty() { w.buffer.resize(BLOCK, 0) }
+    let hole = false
+    while x.got < count {
+        x.reading = true
+        let n = kit.read(x.source, mut w.buffer.slice_mut(0, std.num.min(BLOCK, count - x.got)))?
+        x.reading = false
+        if n == 0 { break }
+        x.got += n
+        if !x.zeros {
+            kit.write_all(x.fd, w.buffer.view_range(0, n))?
+            continue
+        }
+        let at: u64 = 0
+        while at < n {
+            // A run of blocks that all have something in them, or all have nothing.
+            let end = std.num.min(at + 4096, n)
+            hole = is_blank(w.buffer.view_range(at, end))
+            while end < n && is_blank(w.buffer.view_range(end, std.num.min(end + 4096, n))) == hole { end = std.num.min(end + 4096, n) }
+            if hole { let _ = kit.Sys.lseek(x.fd, (end - at).to_i64(), 1)? } else { kit.write_all(x.fd, w.buffer.view_range(at, end))? }
+            at = end
+        }
+    }
+    if hole {
+        let size = kit.Sys.lseek(x.fd, 0, 1)?
+        let _ = kit.Sys.ftruncate(x.fd, size)?
+    }
+}
+
+const BLOCK: u64 = 262144
+const FEW: u64 = 16384
+const ALL: u64 = 0xffffffffffffffff
+
+/// Whether every byte is zero: the first is, and each is like the one before.
+fn is_blank(d: [u8]) -> bool { d.is_empty() || (d[0] == 0 && d[1..] == d[..d.len() - 1]) }
+
+/// Copies an operand with all of its path below the first `base` bytes of `to`, making the folders on the way.
+fn Plan.copy_with_parents(p: Plan, mut w: Work, mut from: Road, mut to: Road, base: u64) -> bool needs { kit.Io } {
+    let name = path_of(from.view())
+    while name.size > 1 && name.data[name.size - 1] == '/' { name.cut(name.size - 1) }
+    let skip: u64 = 0
+    while skip < name.size && name.data[skip] == '/' { skip += 1 }
+    to.join(name.data[skip..name.size])
+    let shift = to.size - (name.size - skip)
+    let made: Vec<(u64, std.sys.CStat, bool)> = []
+    let at = skip
+    let good = true
+    let any = false
+    loop {
+        let end = std.bytes.find_byte(name.data, at, name.size, '/')
+        at = end
+        while at < name.size && name.data[at] == '/' { at += 1 }
+        if at >= name.size { break }
+        let part = path_of(name.data[..end])
+        let there = path_of(to.data[..shift + end - skip])
+        let a = std.sys.CStat { words: [0; 18] }
+        let b = std.sys.CStat { words: [0; 18] }
+        let missing = status(there, true, mut b) != 0
+        if !missing && !is_folder(b) {
+            kit.complain(kit.phrase("", there.view(), " exists but is not a directory", b""))
+            return false
+        }
+        let code = status(part, true, mut a)
+        if code == 0 && !is_folder(a) { code = 20 }
+        if code != 0 { return fault("failed to get attributes of ", part.view(), "", code) }
+        let mode = std.sys.stat_mode(a).to_u32() & 0o7777
+        w.fresh = missing
+        if missing {
+            try { let _ = kit.Sys.mkdir(there.data, if p.plain_mode { 0o777 } else if p.owner { mode & 0o700 } else { mode & 0o777 })? } catch { std.os.Errno { code: c } => return fault("cannot make directory ", there.view(), "", c) }
+            if p.told {
+                w.out.push(part.view())
+                w.out.push(b" -> ")
+                w.out.push(there.view())
+                w.out.push(b"\n")
+            }
+            if status(there, true, mut b) == 0 && std.sys.stat_mode(b).to_u32() & 0o700 != 0o700 { let _ = try kit.Sys.chmod(there.data, (std.sys.stat_mode(b).to_u32() & 0o7777) | 0o700) }
+        }
+        any = any || missing
+        made.push((end, a, missing))
+    }
+    good = p.copy_one(mut w, mut from, mut to, w.fresh)
+    let plain = p.clone()
+    plain.extras = false
+    for k in 0..made.len() {
+        let (end, a, lately) = made[k]
+        let there = path_of(to.data[..shift + end - skip])
+        if !any { break }
+        good = plain.finish(path_of(name.data[..end]), there, a, FOLDER, lately) && good
+        let mode = std.sys.stat_mode(a).to_u32()
+        if lately && !p.mode && !p.plain_mode && (p.owner || mode & 0o700 != 0o700) { let _ = try kit.Sys.chmod(there.data, mode & 0o777 & (0o777 ^ p.mask)) }
+    }
+    good
+}
+
+test "blank blocks" {
+    assert is_blank(b"x"[..0])
+    assert is_blank(b"\0\0\0")
+    assert !is_blank(b"\0\0x")
+    assert !is_blank(b"x\0\0")
+}

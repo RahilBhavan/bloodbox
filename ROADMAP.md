@@ -22,6 +22,7 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 | `mkdir` | correct, not measured yet | | nothing left but process start |
 | `curl` | subset, correct for the options at the top of its source; not measured yet | | the progress meter; `bench.py` needs a server to measure against |
 | `date` | correct, all options but `--debug`; not measured yet | | `--debug` |
+| `cp` | correct, not measured yet | | copy several folders at once |
 
 ## What every tool can reuse
 

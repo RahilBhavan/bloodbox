@@ -1,0 +1,341 @@
+/// `cp [OPTION]... [-T] SOURCE DEST`, `cp [OPTION]... SOURCE... DIRECTORY`, `cp [OPTION]... -t DIRECTORY SOURCE...`: copies files and
+/// folders.
+///
+/// Supports every option of the original except `--help` and `--version`: `-a -b -d -f -H -i -l -L -n -p -P -r -R -s -S -t -T -u -v -x -Z`,
+/// `--attributes-only`, `--backup`, `--context`, `--copy-contents`, `--debug`, `--keep-directory-symlink`, `--no-preserve`, `--parents`,
+/// `--preserve`, `--reflink`, `--remove-destination`, `--sparse`, `--strip-trailing-slashes`, `--update` and the long names of the
+/// letters. Security labels are left to the system.
+namespace cp
+
+const BACKUP: u8 = 1
+const EMPTY: u8 = 2
+const LABEL: u8 = 3
+const CONTENTS: u8 = 4
+const DEBUG: u8 = 5
+const KEEP: u8 = 6
+const FORGET: u8 = 7
+const PARENTS: u8 = 8
+const PRESERVE: u8 = 9
+const CLONE: u8 = 10
+const REMOVE: u8 = 11
+const SPARSE: u8 = 12
+const STRIP: u8 = 13
+const UPDATE: u8 = 14
+
+fn next_item(mut walk: kit.Walk, text: [u8]) -> kit.Item needs { kit.Io } {
+    walk.next(text, b"abdfHilLnprst:uvxPRS:TZ", [
+        kit.Long { name: "archive", takes: .Nothing, code: 'a' },
+        kit.Long { name: "attributes-only", takes: .Nothing, code: EMPTY },
+        kit.Long { name: "backup", takes: .Maybe, code: BACKUP },
+        kit.Long { name: "copy-contents", takes: .Nothing, code: CONTENTS },
+        kit.Long { name: "debug", takes: .Nothing, code: DEBUG },
+        kit.Long { name: "dereference", takes: .Nothing, code: 'L' },
+        kit.Long { name: "force", takes: .Nothing, code: 'f' },
+        kit.Long { name: "interactive", takes: .Nothing, code: 'i' },
+        kit.Long { name: "keep-directory-symlink", takes: .Nothing, code: KEEP },
+        kit.Long { name: "link", takes: .Nothing, code: 'l' },
+        kit.Long { name: "no-clobber", takes: .Nothing, code: 'n' },
+        kit.Long { name: "no-dereference", takes: .Nothing, code: 'P' },
+        kit.Long { name: "no-preserve", takes: .Value, code: FORGET },
+        kit.Long { name: "no-target-directory", takes: .Nothing, code: 'T' },
+        kit.Long { name: "one-file-system", takes: .Nothing, code: 'x' },
+        kit.Long { name: "parents", takes: .Nothing, code: PARENTS },
+        kit.Long { name: "path", takes: .Nothing, code: PARENTS },
+        kit.Long { name: "preserve", takes: .Maybe, code: PRESERVE },
+        kit.Long { name: "recursive", takes: .Nothing, code: 'r' },
+        kit.Long { name: "remove-destination", takes: .Nothing, code: REMOVE },
+        kit.Long { name: "sparse", takes: .Value, code: SPARSE },
+        kit.Long { name: "reflink", takes: .Maybe, code: CLONE },
+        kit.Long { name: "strip-trailing-slashes", takes: .Nothing, code: STRIP },
+        kit.Long { name: "suffix", takes: .Value, code: 'S' },
+        kit.Long { name: "symbolic-link", takes: .Nothing, code: 's' },
+        kit.Long { name: "target-directory", takes: .Value, code: 't' },
+        kit.Long { name: "update", takes: .Maybe, code: UPDATE },
+        kit.Long { name: "verbose", takes: .Nothing, code: 'v' },
+        kit.Long { name: "context", takes: .Maybe, code: LABEL },
+        kit.Long { name: "help", takes: .Nothing, code: 100 },
+        kit.Long { name: "version", takes: .Nothing, code: 101 },
+    ], 1)
+}
+
+const BACKUPS: [str; 8] = ["none", "off", "simple", "never", "existing", "nil", "numbered", "t"]
+
+/// How to name backups, by a word for `option`.
+fn backup_way(word: [u8], option: str) -> Backup needs { kit.Io } {
+    if kit.choose(word, BACKUPS) is .Some(k) { return if k < 2 { .Nothing } else if k < 4 { .Simple } else if k < 6 { .Existing } else { .Numbered } }
+    // Two words for one thing are not ambiguous.
+    let kinds: u64 = 0
+    let found: u64 = 0
+    for k in 0..4u64 { if std.bytes.starts_with(BACKUPS[2 * k], word) || std.bytes.starts_with(BACKUPS[2 * k + 1], word) {
+        kinds += 1
+        found = k
+    } }
+    if kinds == 1 { return if found == 0 { .Nothing } else if found == 1 { .Simple } else if found == 2 { .Existing } else { .Numbered } }
+    kit.complain(kit.phrase_value(if kinds > 1 { "ambiguous argument " } else { "invalid argument " }, word, " for ", kit.quote_value(option)))
+    let _ = try kit.write_all(2, b"Valid arguments are:\n  - 'none', 'off'\n  - 'simple', 'never'\n  - 'existing', 'nil'\n  - 'numbered', 't'\n")
+    kit.advise(1)
+    .Nothing
+}
+
+const PARTS: [str; 7] = ["mode", "timestamps", "ownership", "links", "context", "xattr", "all"]
+
+/// Turns the attributes in a list with commas on or off.
+fn Plan.choose_parts(mut p: Plan, list: [u8], on: bool) needs { kit.Io } {
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(list, at, list.len(), ',')
+        if kit.choose(list[at..end], PARTS) is .Some(k) {
+            if k == 0 || k == 6 {
+                p.mode = on
+                p.plain_mode = !on
+            }
+            if k == 1 || k == 6 { p.times = on }
+            if k == 2 || k == 6 { p.owner = on }
+            if k == 3 || k == 6 { p.links = on }
+            if k == 4 {
+                p.needs_label = on
+            }
+            if k == 5 || k == 6 { p.extras = on }
+            if k == 5 { p.extras_matter = on }
+            if k == 6 { p.extras_told = on }
+        } else { kit.bad_choice(list[at..end], if on { "--preserve" } else { "--no-preserve" }, PARTS, 1) }
+        if end == list.len() { return }
+        at = end + 1
+    }
+}
+
+fn run(args: kit.Args) -> i32 needs { kit.Io } {
+    let text = args.text()
+    let p = Plan {}
+    let into: Option<kit.Span> = .None
+    let as_file = false
+    let strip = false
+    let parents = false
+    let backups = false
+    let named = false
+    let archive = false
+    let way: Option<kit.Span> = .None
+    let follow: Option<Follow> = .None
+    // The last `--update`, as a place in its words, and the last of `-i` and `-n`.
+    let update: u64 = 0
+    let asked = Ask.Go
+    let count: u64 = 0
+    let first = kit.Span { from: 0, to: 0 }
+    let last = first
+    let walk = kit.Walk.start(text)
+    loop {
+        match next_item(mut walk, text) {
+            .End => break,
+            .Operand { at } => {
+                if count == 0 { first = at }
+                last = at
+                count += 1
+            }
+            .Opt { code, value } => match code {
+                'a' => {
+                    follow = .Some(.Never)
+                    p.links = true
+                    p.owner = true
+                    p.mode = true
+                    p.times = true
+                    p.extras = true
+                    archive = true
+                    p.recursive = true
+                }
+                'b' => { backups = true }
+                BACKUP => {
+                    backups = true
+                    if value.is_some() { way = value }
+                }
+                'd' => {
+                    p.links = true
+                    follow = .Some(.Never)
+                }
+                'f' => { p.force = true }
+                'H' => { follow = .Some(.Operands) }
+                'i' => { asked = .Ask }
+                'l' => { p.link = true }
+                'L' => { follow = .Some(.Always) }
+                'n' => { asked = .Skip }
+                'P' => { follow = .Some(.Never) }
+                'p' => {
+                    p.owner = true
+                    p.times = true
+                    p.mode = true
+                }
+                'r' | 'R' => { p.recursive = true }
+                's' => { p.symbolic = true }
+                'S' => {
+                    backups = true
+                    named = true
+                    if value is .Some(v) {
+                        p.suffix.clear()
+                        p.suffix.push_bytes(v.of(text))
+                    }
+                }
+                't' => {
+                    if into.is_some() {
+                        kit.complain(b"multiple target directories specified")
+                        return 1
+                    }
+                    into = value
+                }
+                'T' => { as_file = true }
+                'u' => { update = 3 }
+                UPDATE => {
+                    let words = ["all", "none", "none-fail", "older"]
+                    if value is .Some(v) {
+                        if kit.choose(v.of(text), words) is .Some(k) {
+                            update = k
+                        } else { kit.bad_choice(v.of(text), "--update", words, 1) }
+                    } else { update = 3 }
+                }
+                'v' => { p.told = true }
+                'x' => { p.one_system = true }
+                DEBUG => {
+                    p.told = true
+                    p.detail = true
+                }
+                EMPTY => { p.empty = true }
+                CONTENTS => { p.contents = true }
+                KEEP => { p.keep_links = true }
+                PARENTS => { parents = true }
+                REMOVE => { p.remove = true }
+                STRIP => { strip = true }
+                PRESERVE => {
+                    if value is .Some(v) { p.choose_parts(v.of(text), true) } else {
+                        p.owner = true
+                        p.times = true
+                        p.mode = true
+                    }
+                }
+                FORGET => { if value is .Some(v) { p.choose_parts(v.of(text), false) } }
+                CLONE => {
+                    let words = ["auto", "always", "never"]
+                    p.share = .Always
+                    if value is .Some(v) {
+                        if kit.choose(v.of(text), words) is .Some(k) { p.share = if k == 0 { .Auto } else if k == 1 { .Always } else { .Never } } else { kit.bad_choice(v.of(text), "--reflink", words, 1) }
+                    }
+                }
+                SPARSE => {
+                    let words = ["never", "auto", "always"]
+                    if value is .Some(v) {
+                        if kit.choose(v.of(text), words) is .Some(k) { p.sparse = if k == 0 { .Never } else if k == 1 { .Auto } else { .Always } } else { kit.bad_choice(v.of(text), "--sparse", words, 1) }
+                    }
+                }
+                LABEL => { if value.is_some() { kit.complain(b"warning: ignoring --context; it requires an SELinux-enabled kernel") } }
+                _ => (),
+            },
+        }
+    }
+    p.older = update == 3
+    p.ask = if asked == .Skip || update == 1 { .Skip } else if update == 2 { .Refuse } else { asked }
+    p.as_file = as_file
+    if archive { p.extras_told = false }
+    if p.link && p.symbolic { kit.usage(b"cannot make both hard and symbolic links", 1) }
+    if backups && (p.ask == .Skip || p.ask == .Refuse) { kit.usage(b"--backup is mutually exclusive with -n or --update=none-fail", 1) }
+    if p.share == .Always && p.sparse != .Auto { kit.usage(b"--reflink can be used only with --sparse=auto", 1) }
+    if backups {
+        p.backup = .Existing
+        if way is .Some(s) && s.to > s.from { p.backup = backup_way(s.of(text), "backup type") } else if std.os.env_bytes("VERSION_CONTROL") is .Some(word) && word.len() > 0 { p.backup = backup_way(word, "$$VERSION_CONTROL") }
+        if !named { if std.os.env_bytes("SIMPLE_BACKUP_SUFFIX") is .Some(word) { p.suffix.push_bytes(word) } }
+        if p.suffix.is_empty() || std.bytes.find_byte(p.suffix, 0, p.suffix.len(), '/') < p.suffix.len() {
+            p.suffix.clear()
+            p.suffix.push_byte('~')
+        }
+    }
+    p.follow = follow ?? (if p.recursive && !p.link { .Never } else { .Always })
+    if p.needs_label {
+        kit.complain(b"cannot preserve security context without an SELinux-enabled kernel")
+        return 1
+    }
+    if p.plain_mode || p.owner || p.extras || parents {
+        p.mask = kit.Sys.umask(0)
+        let _ = kit.Sys.umask(p.mask)
+    }
+
+    // Where everything goes.
+    if count == 0 || (count == 1 && into.is_none()) {
+        if count == 0 { kit.usage(b"missing file operand", 1) } else { kit.usage(kit.phrase("missing destination file operand after ", first.of(text), "", b""), 1) }
+    }
+    let target: Option<kit.Span> = into
+    let st = std.sys.CStat { words: [0; 18] }
+    if as_file {
+        if into.is_some() {
+            kit.complain(b"cannot combine --target-directory (-t) and --no-target-directory (-T)")
+            return 1
+        }
+        if count > 2 {
+            let k: u64 = 0
+            let again = kit.Walk.start(text)
+            loop {
+                match next_item(mut again, text) {
+                    .End => break,
+                    .Operand { at } => {
+                        if k == 2 { kit.usage(kit.phrase("extra operand ", at.of(text), "", b""), 1) }
+                        k += 1
+                    }
+                    _ => (),
+                }
+            }
+        }
+    } else if into is .Some(t) {
+        let code = status(path_of(t.of(text)), true, mut st)
+        if code == 0 && !is_folder(st) { code = 20 }
+        if code != 0 { return refuse("target directory ", t.of(text), code) }
+    } else {
+        let code = status(path_of(last.of(text)), true, mut st)
+        if code == 0 && !is_folder(st) { code = 20 }
+        if code == 0 { target = .Some(last) } else if count > 2 { return refuse("target ", last.of(text), code) }
+    }
+    if parents && target.is_none() { kit.usage(b"with --parents, the destination must be a directory", 1) }
+
+    let w = Work { out: kit.Out.new(), unshared: (0, 0) }
+    let from = Road {}
+    let to = Road {}
+    let good = true
+    let sources = if into.is_some() { count } else { count - 1 }
+    p.many = sources > 1
+    let again = kit.Walk.start(text)
+    let k: u64 = 0
+    loop {
+        match next_item(mut again, text) {
+            .End => break,
+            .Operand { at } => {
+                if k == sources { break }
+                k += 1
+                let name = at.of(text)
+                if strip && target.is_some() { while name.len() > 1 && name[name.len() - 1] == '/' { name = name[..name.len() - 1] } }
+                from.set(name)
+                if target is .Some(t) {
+                    to.set(t.of(text))
+                    let old = to.size
+                    w.base = old
+                    if parents {
+                        good = p.copy_with_parents(mut w, mut from, mut to, old) && good
+                        continue
+                    }
+                    // Not the folder above the target.
+                    let end = last_part(name)
+                    to.join(if end == b".."[..] { b"."[..] } else { end })
+                } else { to.set(last.of(text)) }
+                good = p.copy_one(mut w, mut from, mut to, false) && good
+            }
+            _ => (),
+        }
+    }
+    w.out.flush()
+    if good { 0 } else { 1 }
+}
+
+fn refuse(before: str, path: [u8], code: i32) -> i32 needs { kit.Io } {
+    let _ = fault(before, path, "", code)
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys } {
+        kit.finish(run(kit.Args.load()).to_u8())
+        0
+    }
+}

@@ -1,0 +1,890 @@
+/// Copying one thing: what it may replace, how it is made, and which attributes it keeps.
+namespace cp
+
+@derive(Eq, Copy)
+enum Follow { Always, Never, Operands }
+
+@derive(Eq, Copy)
+enum Ask { Go, Skip, Refuse, Ask }
+
+@derive(Eq, Copy)
+enum Backup { Nothing, Simple, Existing, Numbered }
+
+@derive(Eq, Copy)
+enum When { Never, Auto, Always }
+
+/// What the options ask for.
+struct Plan {
+    recursive: bool = false
+    follow: Follow = .Always
+    link: bool = false
+    symbolic: bool = false
+    force: bool = false
+    remove: bool = false
+    ask: Ask = .Go
+    older: bool = false
+    backup: Backup = .Nothing
+    suffix: std.bytes.Bytes = std.bytes.Bytes.new()
+    mode: bool = false
+    owner: bool = false
+    times: bool = false
+    links: bool = false
+    /// Extended attributes, and whether failing to keep them counts.
+    extras: bool = false
+    extras_matter: bool = false
+    extras_told: bool = false
+    needs_label: bool = false
+    /// Files get the usual mode, whatever the source has.
+    plain_mode: bool = false
+    mask: u32 = 0
+    one_system: bool = false
+    share: When = .Auto
+    sparse: When = .Auto
+    /// Only attributes, no contents.
+    empty: bool = false
+    contents: bool = false
+    keep_links: bool = false
+    told: bool = false
+    detail: bool = false
+    /// There are several sources.
+    many: bool = false
+    /// The target is not a folder to put things in.
+    as_file: bool = false
+}
+
+@derive(Eq, Copy, Hash)
+struct Id { dev: u64, ino: u64 }
+
+fn id_of(st: std.sys.CStat) -> Id { Id { dev: st.words[0].to_u64(), ino: st.words[1].to_u64() } }
+
+fn kind_of(st: std.sys.CStat) -> u32 { std.sys.stat_mode(st).to_u32() & 0xF000 }
+
+fn is_folder(st: std.sys.CStat) -> bool { kind_of(st) == FOLDER }
+
+const FOLDER: u32 = 0x4000
+const LINK: u32 = 0xA000
+const FILE: u32 = 0x8000
+const HERE: i32 = -100
+
+/// Where something was copied to. `made` marks a folder that this program made.
+struct Place { at: kit.Span, made: bool }
+
+/// What is remembered from one copy to the next.
+struct Work {
+    out: kit.Out
+    names: std.bytes.Bytes = std.bytes.Bytes.new()
+    copied: Map<Id, Place> = Map.new()
+    /// The operands so far, and what was made of them.
+    sources: Vec<(Id, kit.Span)> = []
+    results: Vec<(Id, kit.Span)> = []
+    /// The folders being copied, from the outside in.
+    chain: Vec<Id> = []
+    top_from: std.bytes.Bytes = std.bytes.Bytes.new()
+    top_to: std.bytes.Bytes = std.bytes.Bytes.new()
+    itself: bool = false
+    /// How much of the paths of copies is the target folder.
+    base: u64 = 0
+    /// `--parents` had to make a folder.
+    fresh: bool = false
+    answers: std.bytes.Bytes = std.bytes.Bytes.new()
+    answered: u64 = 0
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where the folder that is being filled is, or 0 if that isn't known.
+    device: u64 = 0
+    /// Two devices that can't share contents.
+    unshared: (u64, u64)
+}
+
+fn Work.note(mut w: Work, path: [u8]) -> kit.Span {
+    let from = w.names.len()
+    w.names.push_bytes(path)
+    kit.Span { from, to: w.names.len() }
+}
+
+/// A path with a NUL after it. Linux refuses longer ones anyway.
+struct Road { data: [u8; 4097] = [0; 4097], size: u64 = 0 }
+
+fn Road.view(r: Road) -> [u8] from { r } { r.data[..r.size] }
+
+fn Road.cut(mut r: Road, size: u64) {
+    r.size = size
+    r.data[size] = 0
+}
+
+fn Road.push(mut r: Road, text: [u8]) {
+    let n = std.num.min(text.len(), 4096 - r.size)
+    let _ = std.slice.copy_bytes(mut r.data[r.size..r.size + n], text[..n])
+    r.cut(r.size + n)
+}
+
+fn Road.set(mut r: Road, text: [u8]) {
+    r.size = 0
+    r.push(text)
+}
+
+/// Goes on to `name`, with one slash in between.
+fn Road.join(mut r: Road, name: [u8]) {
+    let n = r.size
+    while n > 1 && r.data[n - 1] == '/' { n -= 1 }
+    if n > 0 {
+        r.cut(n)
+        if r.data[n - 1] != '/' { r.push(b"/") }
+    }
+    r.push(name)
+}
+
+fn path_of(path: [u8]) -> Road {
+    let r = Road {}
+    r.set(path)
+    r
+}
+
+/// The last name in `path`, without slashes.
+fn last_part(path: [u8]) -> [u8] from { path } {
+    let end = path.len()
+    while end > 0 && path[end - 1] == '/' { end -= 1 }
+    let from = end
+    while from > 0 && path[from - 1] != '/' { from -= 1 }
+    path[from..end]
+}
+
+/// The folder that `path` is in.
+fn above(path: [u8]) -> [u8] from { path } {
+    let end = path.len()
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    while end > 0 && path[end - 1] != '/' { end -= 1 }
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    path[..end]
+}
+
+fn is_dots(name: [u8]) -> bool { name == b"."[..] || name == b".."[..] }
+
+/// 0, or why there is no status.
+fn status(path: Road, follow: bool, mut st: std.sys.CStat) -> i32 needs { kit.Io } {
+    try {
+        if follow { let _ = kit.Sys.stat(path.data, mut st)? } else { let _ = kit.Sys.lstat(path.data, mut st)? }
+        0
+    } catch { std.os.Errno { code } => code }
+}
+
+/// Complains about `path`. Always false.
+fn fault(before: str, path: [u8], after: str, code: i32) -> bool needs { kit.Io } {
+    let m = std.bytes.Bytes.new()
+    m.push_str(before)
+    m.push_bytes(kit.quote(path, true))
+    m.push_str(after)
+    m.push_str(": ")
+    m.push_str(kit.reason(code))
+    kit.complain(m)
+    false
+}
+
+/// Complains with two names in the message. Always false.
+fn clash(a: str, one: [u8], b: str, two: [u8], c: str) -> bool needs { kit.Io } {
+    let m = std.bytes.Bytes.new()
+    m.push_str(a)
+    m.push_bytes(kit.quote(one, true))
+    m.push_str(b)
+    m.push_bytes(kit.quote(two, true))
+    m.push_str(c)
+    kit.complain(m)
+    false
+}
+
+/// The folder that `path` is in. A link to one counts as itself, unless it is the target, whose name has `base` bytes.
+fn home_of(path: [u8], base: u64) -> Option<Id> needs { kit.Io } {
+    let up = above(path)
+    let st = std.sys.CStat { words: [0; 18] }
+    if status(path_of(if up.is_empty() { b"."[..] } else { up }), up.len() <= base, mut st) != 0 { return .None }
+    .Some(id_of(st))
+}
+
+/// Whether both paths are the same name in the same folder.
+fn same_name(a: [u8], a_base: u64, b: [u8], b_base: u64) -> bool needs { kit.Io } {
+    let last = last_part(b)
+    if last_part(a) != (if b.is_empty() { b"."[..] } else { last }) { return false }
+    let .Some(x) = home_of(a, a_base) else { return false }
+    let .Some(y) = home_of(b, b_base) else { return false }
+    x == y
+}
+
+@derive(Eq, Copy)
+enum Verdict { Go, Same, Nothing, Aside }
+
+/// Whether `from` may replace `to`, if they may be one file. `a` and `b` are what was found there, and `t` is `to`
+/// itself even if it is a link. `Nothing` says that it is done already,
+/// and `Aside` that a backup of the file itself is wanted.
+fn Plan.compare(p: Plan, from: Road, a: std.sys.CStat, to: Road, b: std.sys.CStat, t: std.sys.CStat, base: u64) -> Verdict needs { kit.Io } {
+    let same = id_of(a) == id_of(b)
+    let never = p.follow == .Never
+    let aside = p.backup != .Nothing && p.force && base == 0 && from.view() == to.view()
+    if !same && !never && !aside { return .Go }
+    let s = std.sys.CStat { words: [0; 18] }
+    if never { s = a } else if status(from, false, mut s) != 0 { return .Go }
+    let (from_link, to_link) = (kind_of(s) == LINK, kind_of(t) == LINK)
+    if aside && (kind_of(s) == FILE || from_link) && id_of(s) == id_of(t) {
+        let far = std.sys.CStat { words: [0; 18] }
+        if status(from, true, mut far) == 0 && kind_of(far) == FILE { return .Aside }
+    }
+    if !same && !never { return .Go }
+    if never && from_link && to_link {
+        if id_of(s) != id_of(t) { return .Go }
+        if p.link { return .Nothing }
+        if same_name(from.view(), 0, to.view(), base) { return .Same }
+        return if p.backup != .Nothing { .Go } else { .Nothing }
+    }
+    if never && !same {
+        // One of them may lead to the other.
+        if from_link == to_link { return .Go }
+        let far = std.sys.CStat { words: [0; 18] }
+        if status(if from_link { from } else { to }, true, mut far) != 0 { return .Go }
+        if id_of(far) != id_of(if from_link { t } else { s }) { return .Go }
+        if p.backup != .Nothing { return .Go }
+        if from_link { return if p.link { .Nothing } else { .Same } }
+        return if p.link || p.symbolic || p.remove { .Go } else { .Same }
+    }
+    if !same { return .Go }
+    if to_link { return .Same }
+    if from_link { return if p.link { .Nothing } else { .Same } }
+    if p.link { return .Nothing }
+    if (p.backup != .Nothing || (p.remove && b.words[2] > 1)) && !same_name(from.view(), 0, to.view(), base) { return .Go }
+    .Same
+}
+
+/// Asks before `to` is replaced. True for yes.
+fn Plan.asked(p: Plan, mut w: Work, to: Road, b: std.sys.CStat) -> bool needs { kit.Io } {
+    w.out.flush()
+    let line = kit.program()
+    line.push_str(": ")
+    // The system's own user is taken to be allowed everything.
+    if kind_of(b) != LINK && kit.Sys.geteuid() != 0 && (try kit.Sys.access(to.data, 2)).is_err() {
+        line.push_str(if p.force || p.remove { "replace " } else { "unwritable " })
+        line.push_bytes(kit.quote(to.view(), true))
+        let mode = std.sys.stat_mode(b).to_u32()
+        line.push_str(if p.force || p.remove { ", overriding mode " } else { " (mode " })
+        for k in 0..4u32 { line.push_byte('0' + ((mode >> (9 - 3 * k)) & 7).to_u8()) }
+        line.push_str(if p.force || p.remove { " (" } else { ", " })
+        line.push_bytes(letters(mode))
+        line.push_str(if p.force || p.remove { ")? " } else { "); try anyway? " })
+    } else {
+        line.push_str("overwrite ")
+        line.push_bytes(kit.quote(to.view(), true))
+        line.push_str("? ")
+    }
+    let _ = try kit.write_all(2, line)
+    // The first letter of the next line of standard input decides.
+    let first: u8 = 0
+    let began = false
+    loop {
+        if w.answered == w.answers.len() {
+            w.answers.resize(4096, 0)
+            let got: u64 = 0
+            try { got = kit.read(0, mut w.answers.slice_mut(0, 4096))? } catch { std.os.Errno { .. } => {} }
+            w.answers.truncate(got)
+            w.answered = 0
+            if got == 0 { break }
+        }
+        let c = w.answers.byte(w.answered)
+        w.answered += 1
+        if c == '\n' { break }
+        if !began { first = c }
+        began = true
+    }
+    first == 'y' || first == 'Y'
+}
+
+/// The nine letters of a mode, as `ls` shows them.
+fn letters(mode: u32) -> [u8; 9] {
+    let l = b"rwxrwxrwx"
+    let t: [u8; 9] = [0; 9]
+    for k in 0..9u64 { t[k] = if (mode >> (8 - k).to_u32()) & 1 != 0 { l[k] } else { '-' } }
+    if mode & 0o4000 != 0 { t[2] = if t[2] == 'x' { 's' } else { 'S' } }
+    if mode & 0o2000 != 0 { t[5] = if t[5] == 'x' { 's' } else { 'S' } }
+    if mode & 0o1000 != 0 { t[8] = if t[8] == 'x' { 't' } else { 'T' } }
+    t
+}
+
+/// The number that a backup name has, if `name` is one of `base`.
+fn backup_number(name: [u8], base: [u8]) -> Option<u64> {
+    let n = base.len()
+    if name.len() < n + 4 || !std.bytes.starts_with(name, base) || name[n] != '.' || name[n + 1] != '~' || name[name.len() - 1] != '~' { return .None }
+    let digits = name[n + 2..name.len() - 1]
+    if digits[0] == '0' { return .None }
+    kit.parse_count(digits)
+}
+
+/// The name for a backup of `path`.
+fn Plan.backup_name(p: Plan, path: Road) -> Road needs { kit.Io } {
+    let r = path_of(path.view())
+    while r.size > 1 && r.data[r.size - 1] == '/' { r.cut(r.size - 1) }
+    if p.backup != .Simple {
+        let up = above(r.view())
+        let highest: u64 = 0
+        let names = Names {}
+        let _ = names.read(path_of(if up.is_empty() { b"."[..] } else { up }))
+        for (_, s) in names.list { if backup_number(s.of(names.text), last_part(r.view())) is .Some(n) { highest = std.num.max(highest, n) } }
+        if highest > 0 || p.backup == .Numbered {
+            let end = std.bytes.Bytes.new()
+            end.push_str(".~")
+            end.push_u64(highest + 1)
+            end.push_byte('~')
+            r.push(end)
+            return r
+        }
+    }
+    r.push(p.suffix)
+    r
+}
+
+/// The names in a folder with their inode numbers.
+struct Names { text: std.bytes.Bytes = std.bytes.Bytes.new(), list: Vec<(u64, kit.Span)> = [] }
+
+/// Reads all names. 0 or why not, with 1000 added if the folder could be opened.
+fn Names.read(mut n: Names, path: Road) -> i32 needs { kit.Io } {
+    let fd: i32 = 0
+    try { fd = kit.Sys.open(path.data, 0o2200000, 0)? } catch { std.os.Errno { code } => return code }
+    let block: [u8; 8192] = [0; 8192]
+    let bad = 0i32
+    loop {
+        let got: u64 = 0
+        try { got = kit.Sys.getdents64(fd, mut block)?.to_u64() } catch { std.os.Errno { code } => { bad = 1000 + code } }
+        if got == 0 { break }
+        let at: u64 = 0
+        while at < got {
+            let b = block[at..got]
+            let size = b[16].to_u64() | (b[17].to_u64() << 8)
+            let name = b[19..std.bytes.find_byte(b, 19, size, 0)]
+            let inode: u64 = 0
+            for k in 0..8u64 { inode |= b[k].to_u64() << (8 * k) }
+            at += size
+            if is_dots(name) { continue }
+            let from = n.text.len()
+            n.text.push_bytes(name)
+            n.list.push((inode, kit.Span { from, to: n.text.len() }))
+        }
+    }
+    let _ = kit.Sys.close(fd)
+    bad
+}
+
+/// Removes `path`. True if it is gone.
+fn Plan.unlink(p: Plan, mut w: Work, path: Road) -> bool needs { kit.Io } {
+    try { let _ = kit.Sys.unlink(path.data)? } catch { std.os.Errno { code } => return code == 2 || fault("cannot remove ", path.view(), "", code) }
+    if p.told {
+        w.out.push(b"removed ")
+        w.out.push(kit.quote(path.view(), true))
+        w.out.push(b"\n")
+    }
+    true
+}
+
+fn Plan.tell(p: Plan, mut w: Work, from: [u8], to: [u8], kept: Road) needs { kit.Io } {
+    if !p.told { return }
+    w.out.push(kit.quote(from, true))
+    w.out.push(b" -> ")
+    w.out.push(kit.quote(to, true))
+    if kept.size > 0 {
+        w.out.push(b" (backup: ")
+        w.out.push(kit.quote(kept.view(), true))
+        w.out.push(b")")
+    }
+    w.out.push(b"\n")
+}
+
+fn Plan.skipped(p: Plan, mut w: Work, to: Road) needs { kit.Io } {
+    if !p.detail { return }
+    w.out.push(b"skipped ")
+    w.out.push(kit.quote(to.view(), true))
+    w.out.push(b"\n")
+}
+
+/// Copies one operand to `to`.
+fn Plan.copy_one(p: Plan, mut w: Work, mut from: Road, mut to: Road, fresh: bool) -> bool needs { kit.Io } {
+    w.itself = false
+    p.copy_any(mut w, mut from, mut to, fresh, true, 0)
+}
+
+/// Copies what `from` names to `to`. With `fresh`, nothing is there yet. `top` marks an operand, and `device` is where the folder above is.
+fn Plan.copy_any(p: Plan, mut w: Work, mut from: Road, mut to: Road, fresh: bool, top: bool, device: u64) -> bool needs { kit.Io } {
+    let follow = p.follow == .Always || (p.follow == .Operands && top)
+    let a = std.sys.CStat { words: [0; 18] }
+    let code = status(from, follow, mut a)
+    if code != 0 { return fault("cannot stat ", from.view(), "", code) }
+    let kind = kind_of(a)
+    let folder = kind == FOLDER
+    let id = id_of(a)
+    if folder && !p.recursive {
+        kit.complain(kit.phrase("-r not specified; omitting directory ", from.view(), "", b""))
+        return false
+    }
+    if top && p.many {
+        if !folder && p.backup == .Nothing {
+            for (k, s) in w.sources { if k == id && same_name(s.of(w.names), 0, from.view(), 0) {
+                kit.complain(kit.phrase("warning: source file ", from.view(), " specified more than once", b""))
+                return true
+            } }
+        }
+        let s = w.note(from.view())
+        w.sources.push((id, s))
+    }
+    let regular = kind == FILE || (!folder && kind != LINK && (!p.recursive || p.contents))
+
+    // What is there now.
+    let b = std.sys.CStat { words: [0; 18] }
+    let itself = std.sys.CStat { words: [0; 18] }
+    let kept = Road {}
+    let new = fresh
+    let round = false
+    if !new {
+        // Most things aren't links, so one call is enough.
+        let c = status(to, false, mut itself)
+        if c == 0 && kind_of(itself) == LINK && regular && !p.remove && !p.symbolic && !p.link && p.backup == .Nothing { c = status(to, true, mut b) } else { b = itself }
+        if c == 2 && to.size == 0 && !folder && !(regular && !p.remove && !p.symbolic && !p.link && p.backup == .Nothing) { c = status(path_of(b"."), true, mut b) }
+        if c == 2 && to.size == 0 && !(p.contents && p.keep_links) && (folder || p.as_file) { c = status(path_of(b"."), true, mut b) }
+        // A link that goes round is replaced without questions.
+        round = c == 40 && p.force
+        if round { c = 0 }
+        if c == 2 { new = true } else if c != 0 { return fault("cannot stat ", to.view(), "", c) }
+    }
+    if !new && !round {
+        let on_folder = is_folder(b)
+        if to.size == 0 && folder && id == id_of(b) && last_part(from.view()) == b"."[..] { return clash("", from.view(), " and ", to.view(), " are the same file") }
+        let first = p.ask == .Skip || p.ask == .Refuse
+        match if first { Verdict.Go } else { p.compare(from, a, to, b, itself, w.base) } {
+            .Same => return clash("", from.view(), " and ", to.view(), " are the same file"),
+            .Nothing => return folder || p.older || p.ask != .Ask || p.asked(mut w, to, b),
+            .Aside => {
+                let other = p.backup_name(to)
+                to.set(other.view())
+                let q = p.clone()
+                q.backup = .Nothing
+                return q.copy_any(mut w, mut from, mut to, false, top, device)
+            }
+            .Go => (),
+        }
+        if !folder {
+            if p.older && (a.words[11], a.words[12]) <= (b.words[11], b.words[12]) {
+                p.skipped(mut w, to)
+                if p.links && !p.link {
+                    // It still becomes one file with an earlier copy.
+                    if w.copied.lookup(id) is .Some(x) { return p.hard(mut w, path_of(x.at.of(w.names)), to, false, true, true) }
+                    let s = w.note(to.view())
+                    w.copied.insert(id, Place { at: s, made: false })
+                }
+                return true
+            }
+            match p.ask {
+                .Skip => {
+                    p.skipped(mut w, to)
+                    return true
+                }
+                .Refuse => {
+                    kit.complain(kit.phrase("not replacing ", to.view(), "", b""))
+                    return false
+                }
+                .Ask => { if !p.asked(mut w, to, b) {
+                    p.skipped(mut w, to)
+                    return false
+                } }
+                .Go => (),
+            }
+            if on_folder && p.backup == .Nothing { return clash("cannot overwrite directory ", to.view(), " with non-directory ", from.view(), "") }
+            if top && p.many && p.backup != .Numbered {
+                for (k, s) in w.results { if k == id_of(b) && same_name(s.of(w.names), w.base, to.view(), w.base) { return clash("will not overwrite just-created ", to.view(), " with ", from.view(), "") } }
+            }
+        } else if !on_folder {
+            if p.keep_links && p.backup == .Nothing && !(top && p.as_file) && kind_of(b) == LINK && status(to, true, mut b) == 0 && is_folder(b) { on_folder = true } else if p.backup == .Nothing { return clash("cannot overwrite non-directory ", to.view(), " with directory ", from.view(), "") }
+        }
+        if p.backup != .Nothing && !on_folder && !is_dots(last_part(from.view())) {
+            kept = p.backup_name(to)
+            let t = std.sys.CStat { words: [0; 18] }
+            if p.backup != .Numbered && status(kept, true, mut t) == 0 && id_of(t) == id {
+                return clash("backing up ", to.view(), " might destroy source;  ", from.view(), " not copied")
+            }
+            try { let _ = kit.Sys.rename(to.data, kept.data)? } catch { std.os.Errno { code: c } => { if c != 2 { return fault("cannot backup ", to.view(), "", c) } else { kept.cut(0) } } }
+            new = true
+        } else if !on_folder && (p.remove || (!p.empty && ((p.links && b.words[2] > 1) || (p.follow == .Never && kind != FILE)))) {
+            if !p.unlink(mut w, to) { return false }
+            new = true
+        } else if folder && !on_folder { new = true }
+    }
+    if top && p.many && p.backup == .Nothing && !folder {
+        // Nothing is written through a link that was only just made.
+        let t = std.sys.CStat { words: [0; 18] }
+        if status(to, false, mut t) == 0 && kind_of(t) == LINK {
+            for (k, s) in w.results { if k == id_of(t) && same_name(s.of(w.names), w.base, to.view(), w.base) { return clash("will not copy ", from.view(), " through just-created symlink ", to.view(), "") } }
+        }
+    }
+    if !folder { p.tell(mut w, from.view(), to.view(), kept) }
+
+    let good = p.place(mut w, mut from, mut to, a, kind, regular, follow, new, top, device)
+    if !good && kept.size > 0 && !folder {
+        try {
+            let _ = kit.Sys.rename(kept.data, to.data)?
+            if p.told {
+                w.out.push(kit.quote(kept.view(), true))
+                w.out.push(b" -> ")
+                w.out.push(kit.quote(to.view(), true))
+                w.out.push(b" (unbackup)\n")
+            }
+        } catch { std.os.Errno { code: c } => { let _ = fault("cannot un-backup ", to.view(), "", c) } }
+    }
+    if good && top && p.many {
+        let t = std.sys.CStat { words: [0; 18] }
+        if status(to, false, mut t) == 0 {
+            let s = w.note(to.view())
+            w.results.push((id_of(t), s))
+        }
+    }
+    good
+}
+
+/// Makes the copy, now that nothing is in the way.
+fn Plan.place(p: Plan, mut w: Work, mut from: Road, mut to: Road, a: std.sys.CStat, kind: u32, regular: bool, follow: bool, new: bool, top: bool, device: u64) -> bool needs { kit.Io } {
+    let id = id_of(a)
+    if kind == FOLDER { return p.copy_folder(mut w, mut from, mut to, a, follow, new, top, device) }
+    if p.links && !p.link && (a.words[2] > 1 || p.follow == .Always || (p.follow == .Operands && top)) {
+        if w.copied.lookup(id) is .Some(x) {
+            let old = path_of(x.at.of(w.names))
+            return p.hard(mut w, old, to, false, true, true)
+        }
+        let s = w.note(to.view())
+        w.copied.insert(id, Place { at: s, made: false })
+        // If this fails, the next one is not to be a link to it.
+        if p.copy_other(mut w, from, to, a, kind, regular, follow, new) { return true }
+        let _ = w.copied.remove(id)
+        return false
+    }
+    p.copy_other(mut w, from, to, a, kind, regular, follow, new)
+}
+
+/// Makes the copy of something that isn't a folder.
+fn Plan.copy_other(p: Plan, mut w: Work, from: Road, to: Road, a: std.sys.CStat, kind: u32, regular: bool, follow: bool, new: bool) -> bool needs { kit.Io } {
+    if p.symbolic {
+        if from.data[0] != '/' {
+            // A relative link would lead somewhere else from another folder.
+            let up = above(to.view())
+            let s = std.sys.CStat { words: [0; 18] }
+            let t = std.sys.CStat { words: [0; 18] }
+            if !up.is_empty() && status(path_of(b"."), true, mut s) == 0 && status(path_of(up), true, mut t) == 0 && id_of(s) != id_of(t) {
+                let m = kit.quote(to.view(), false)
+                m.push_str(": can make relative symbolic links only in current directory")
+                kit.complain(m)
+                return false
+            }
+        }
+        let code = p.soft(from.data, to, new)
+        if code != 0 { return linkless("cannot create symbolic link ", to.view(), from.view(), code) }
+        return p.finish(from, to, a, LINK, new)
+    }
+    if p.link { return p.hard(mut w, from, to, follow, false, p.force || p.ask == .Ask) }
+    if regular { return p.copy_file(mut w, from, to, a, follow, new) }
+    if kind == LINK {
+        let r = Road {}
+        try { r.cut(kit.Sys.readlink(from.data, mut r.data[0..4096])?.to_u64()) } catch { std.os.Errno { code } => return fault("cannot read symbolic link ", from.view(), "", code) }
+        let code = p.soft(r.data, to, new)
+        if code != 0 { return fault("cannot create symbolic link ", to.view(), "", code) }
+    } else {
+        let mode = std.sys.stat_mode(a).to_u32()
+        try { let _ = kit.Sys.mknod(to.data, if p.owner { mode & 0xF1C0 } else { mode & 0xF1FF }, a.words[5].to_u64())? } catch { std.os.Errno { code } => return fault(if kind == 0x1000 { "cannot create fifo " } else { "cannot create special file " }, to.view(), "", code) }
+    }
+    p.finish(from, to, a, kind, new)
+}
+
+fn linkless(before: str, to: [u8], from: [u8], code: i32) -> bool needs { kit.Io } { clash(before, to, " to ", from, ": ${kit.reason(code)}") }
+
+/// A name for something that takes the place of `to` in one step.
+fn beside(to: Road, k: u64) -> Road needs { kit.Io } {
+    let r = path_of(above(to.view()))
+    let name = std.bytes.Bytes.new()
+    name.push_str("CuBlood")
+    name.push_i64(kit.Sys.getpid().to_i64())
+    name.push_byte('x')
+    name.push_u64(k)
+    r.join(name)
+    r
+}
+
+/// Makes the link `to` that leads to `text`. 0 or why not.
+fn Plan.soft(p: Plan, text: [u8], to: Road, new: bool) -> i32 needs { kit.Io } {
+    try {
+        let _ = kit.Sys.symlink(text, to.data)?
+        return 0
+    } catch { std.os.Errno { code } => { if code != 17 || !p.force { return code } } }
+    try {
+        let r = beside(to, 0)
+        let _ = kit.Sys.symlink(text, r.data)?
+        defer { let _ = try kit.Sys.unlink(r.data) }
+        let _ = kit.Sys.rename(r.data, to.data)?
+        0
+    } catch { std.os.Errno { code } => code }
+}
+
+/// Makes `to` another name of `from`.
+fn Plan.hard(p: Plan, mut w: Work, from: Road, to: Road, follow: bool, told: bool, replace: bool) -> bool needs { kit.Io } {
+    let how: i32 = if follow { 1024 } else { 0 }
+    let why = 0i32
+    try {
+        let _ = kit.Sys.linkat(HERE, from.data, HERE, to.data, how)?
+        return true
+    } catch { std.os.Errno { code } => { why = code } }
+    if why == 17 && replace {
+        try {
+            let r = beside(to, 0)
+            let _ = kit.Sys.linkat(HERE, from.data, HERE, r.data, how)?
+            defer { let _ = try kit.Sys.unlink(r.data) }
+            let _ = kit.Sys.rename(r.data, to.data)?
+            if told && p.told {
+                w.out.push(b"removed ")
+                w.out.push(kit.quote(to.view(), true))
+                w.out.push(b"\n")
+            }
+            return true
+        } catch { std.os.Errno { code } => { why = code } }
+    }
+    linkless("cannot create hard link ", to.view(), from.view(), why)
+}
+
+fn Plan.copy_folder(p: Plan, mut w: Work, mut from: Road, mut to: Road, a: std.sys.CStat, follow: bool, new: bool, top: bool, device: u64) -> bool needs { kit.Io } {
+    let id = id_of(a)
+    if top {
+        w.top_from.clear()
+        w.top_from.push_bytes(from.view())
+        w.top_to.clear()
+        w.top_to.push_bytes(to.view())
+    }
+    for k in w.chain { if k == id {
+        kit.complain(kit.phrase("cannot copy cyclic symbolic link ", from.view(), "", b""))
+        return false
+    } }
+    if w.copied.lookup(id) is .Some(x) {
+        if x.made && same_name(from.view(), 0, x.at.of(w.names), w.base) {
+            if !w.itself { let _ = clash("cannot copy a directory, ", w.top_from, ", into itself, ", w.top_to, "") }
+            w.itself = true
+            return false
+        }
+        if same_name(to.view(), w.base, x.at.of(w.names), w.base) {
+            kit.complain(kit.phrase("warning: source directory ", w.top_from, " specified more than once", b""))
+            return true
+        }
+        if !follow { return clash("will not create hard link ", to.view(), " to directory ", x.at.of(w.names), "") }
+    } else if top {
+        let s = w.note(to.view())
+        w.copied.insert(id, Place { at: s, made: false })
+    }
+    let mode = std.sys.stat_mode(a).to_u32() & 0o7777
+    let final: Option<u32> = .None
+    let around = w.device
+    w.device = 0
+    if new {
+        try { let _ = kit.Sys.mkdir(to.data, if p.owner { mode & 0o700 } else if p.mode { mode & 0o755 } else if p.plain_mode && new { 0o777 } else { mode })? } catch { std.os.Errno { code } => {
+            if top { let _ = w.copied.remove(id) }
+            return fault("cannot create directory ", to.view(), "", if to.size == 0 { 17 } else { code })
+        } }
+        let t = std.sys.CStat { words: [0; 18] }
+        let code = status(to, false, mut t)
+        if code != 0 { return fault("cannot stat ", to.view(), "", code) }
+        let s = w.note(to.view())
+        w.copied.insert(id_of(t), Place { at: s, made: true })
+        w.device = id_of(t).dev
+        let real = std.sys.stat_mode(t).to_u32() & 0o7777
+        if p.owner && !p.mode && !p.plain_mode { final = .Some((real & 0o7000) | (mode & 0o1777 & (0o1777 ^ p.mask))) }
+        if real & 0o700 != 0o700 {
+            if final.is_none() { final = .Some(real) }
+            let _ = try kit.Sys.chmod(to.data, real | 0o700)
+        }
+        p.tell(mut w, from.view(), to.view(), Road {})
+    }
+    let good = true
+    if !p.one_system || device == 0 || device == id.dev {
+        let names = Names {}
+        let bad = names.read(from)
+        if bad != 0 { good = fault(if bad < 1000 { "cannot access " } else { "error reading directory " }, from.view(), "", bad % 1000) }
+        // By place on the disk, as far as inode numbers tell.
+        let list = names.list
+        std.slice.sort_by(mut list, |x, y| {
+            let (i, s) = x
+            let (j, t) = y
+            if i != j { i.cmp(j) } else { s.from.cmp(t.from) }
+        })
+        let (m, n) = (from.size, to.size)
+        let (c, d) = (from.data[m - 1], if n > 0 { to.data[n - 1] } else { 0 })
+        w.chain.push(id)
+        for (_, s) in list {
+            from.join(s.of(names.text))
+            to.join(s.of(names.text))
+            good = p.copy_any(mut w, mut from, mut to, new, false, id.dev) && good
+            // Slashes at the end may have gone.
+            from.size = m
+            from.data[m - 1] = c
+            from.data[m] = 0
+            to.size = n
+            if n > 0 { to.data[n - 1] = d }
+            to.data[n] = 0
+            // Once it met its own copy, nothing more is copied.
+            if w.itself { break }
+        }
+        let _ = try w.chain.pop()
+    }
+    w.device = around
+    let done = p.finish(from, to, a, FOLDER, new)
+    if !p.mode && !(p.plain_mode && new) { if final is .Some(m) { try { let _ = kit.Sys.chmod(to.data, m)? } catch { std.os.Errno { code } => { return fault("preserving permissions for ", to.view(), "", code) } } } }
+    good && done
+}
+
+/// Gives `to` the attributes that are to be kept.
+fn Plan.finish(p: Plan, from: Road, to: Road, a: std.sys.CStat, kind: u32, new: bool) -> bool needs { kit.Io } {
+    let good = true
+    let here = path_of(if to.size == 0 { b"."[..] } else { to.view() })
+    if p.times { try { let _ = kit.Sys.utimensat(HERE, here.data, times_of(a), if kind == FILE { 0 } else { 256 })? } catch { std.os.Errno { code } => return fault("preserving times for ", to.view(), "", code) } }
+    let mode = std.sys.stat_mode(a).to_u32() & 0o7777
+    if p.owner {
+        let (user, group) = (std.sys.stat_uid(a), std.sys.stat_gid(a))
+        if !own(to, user, group, kind != FILE) { mode &= 0o1777 }
+    }
+    if kind == LINK { return good }
+    let lists = true
+    if p.extras && !p.copy_extras(from, to, kind, mut lists) { return false }
+    if p.mode {
+        try { let _ = kit.Sys.chmod(to.data, mode)? } catch { std.os.Errno { code } => { good = fault("preserving permissions for ", to.view(), "", code) } }
+        good = (!lists || p.copy_list(from, to)) && good
+    } else if p.plain_mode && new { try { let _ = kit.Sys.chmod(to.data, if kind == FOLDER { (0o777 & (0o777 ^ p.mask)) | (mode & 0o1000) } else { 0o666 & (0o777 ^ p.mask) })? } catch { std.os.Errno { code } => { if to.size > 0 { good = fault("setting permissions for ", to.view(), "", code) } } } } else if (p.owner || p.extras) && new && kind != FOLDER { let _ = try kit.Sys.chmod(to.data, mode & 0o777 & (0o777 ^ p.mask)) }
+    good
+}
+
+fn times_of(a: std.sys.CStat) -> [i64; 4] { [a.words[9], a.words[10], a.words[11], a.words[12]] }
+
+/// Hands `path` to its owner. False if that isn't allowed; the group is tried alone then.
+fn own(path: Road, user: u32, group: u32, itself: bool) -> bool needs { kit.Io } {
+    if (if itself { try kit.Sys.lchown(path.data, user, group) } else { try kit.Sys.chown(path.data, user, group) }).is_ok() { return true }
+    let _ = try kit.Sys.lchown(path.data, 4294967295, group)
+    false
+}
+
+/// Copies the access lists, which count as part of the mode.
+fn Plan.copy_list(p: Plan, from: Road, to: Road) -> bool needs { kit.Io } {
+    let list: [u8; 1024] = [0; 1024]
+    let size: u64 = 0
+    // A list that is too long may name them.
+    try { size = kit.Sys.listxattr(from.data, mut list)?.to_u64() } catch { std.os.Errno { code } => { if code != 34 { return true } } }
+    if size == 0 { return true }
+    p.copy_lists(from, to)
+}
+
+@inline(never)
+fn Plan.copy_lists(p: Plan, from: Road, to: Road) -> bool needs { kit.Io } {
+    for name in [b"system.posix_acl_access\0"[..], b"system.posix_acl_default\0"[..]] {
+        let value: [u8; 4096] = [0; 4096]
+        let size: u64 = 0
+        try { size = kit.Sys.getxattr(from.data, name, mut value)?.to_u64() } catch { std.os.Errno { .. } => { continue } }
+        try { let _ = kit.Sys.setxattr(to.data, name, value[..size], 0)? } catch { std.os.Errno { code } => return fault("preserving permissions for ", to.view(), "", code) }
+    }
+    true
+}
+
+/// `finish` for a file that is still open as `fd`.
+fn Plan.finish_file(p: Plan, from: Road, to: Road, fd: i32, a: std.sys.CStat, new: bool) -> bool needs { kit.Io } {
+    if p.times { try { let _ = kit.Sys.futimens(fd, times_of(a))? } catch { std.os.Errno { code } => return fault("preserving times for ", to.view(), "", code) } }
+    let mode = std.sys.stat_mode(a).to_u32() & 0o7777
+    if p.owner && (try kit.Sys.fchown(fd, std.sys.stat_uid(a), std.sys.stat_gid(a))).is_err() {
+        let _ = try kit.Sys.fchown(fd, 4294967295, std.sys.stat_gid(a))
+        mode &= 0o1777
+    }
+    let lists = true
+    if p.extras && !p.copy_extras(from, to, FILE, mut lists) { return false }
+    if p.mode {
+        try { let _ = kit.Sys.fchmod(fd, mode)? } catch { std.os.Errno { code } => return fault("preserving permissions for ", to.view(), "", code) }
+        return !lists || p.copy_list(from, to)
+    }
+    if new && (p.plain_mode || p.owner || p.extras) { let _ = try kit.Sys.fchmod(fd, (if p.plain_mode { 0o666 } else { mode & 0o777 }) & (0o777 ^ p.mask)) }
+    true
+}
+
+/// Copies the extended attributes that aren't part of something else. `lists` stays true if there may be access lists among them.
+fn Plan.copy_extras(p: Plan, from: Road, to: Road, kind: u32, mut lists: bool) -> bool needs { kit.Io } {
+    if kind == FOLDER {
+        // Those of a link to a folder are the ones of the link, and it has none.
+        let st = std.sys.CStat { words: [0; 18] }
+        if status(from, false, mut st) == 0 && kind_of(st) == LINK { return true }
+    }
+    let list: [u8; 1024] = [0; 1024]
+    let size: u64 = 0
+    try { size = kit.Sys.listxattr(from.data, mut list)?.to_u64() } catch { std.os.Errno { code } => {
+        if code == 34 { return p.copy_many_extras(from, to) }
+        return true
+    } }
+    if size == 0 {
+        lists = false
+        return true
+    }
+    p.copy_these(from, to, list[..size])
+}
+
+@inline(never)
+fn Plan.copy_many_extras(p: Plan, from: Road, to: Road) -> bool needs { kit.Io } {
+    let list = std.bytes.Bytes.new()
+    list.resize(65536, 0)
+    let size: u64 = 0
+    try { size = kit.Sys.listxattr(from.data, mut list.slice_mut(0, 65536))?.to_u64() } catch { std.os.Errno { .. } => return true }
+    p.copy_these(from, to, list.view_range(0, size))
+}
+
+fn Plan.copy_these(p: Plan, from: Road, to: Road, list: [u8]) -> bool needs { kit.Io } {
+    let at: u64 = 0
+    while at < list.len() {
+        let end = std.bytes.find_byte(list, at, list.len(), 0)
+        let name = list[at..end + 1]
+        at = end + 1
+        if std.bytes.starts_with(name, b"system.posix_acl_") || std.bytes.starts_with(name, b"user.Beagle.") || std.bytes.starts_with(name, b"trusted.SGI_") || std.bytes.starts_with(name, b"xfsroot.") || std.bytes.starts_with(name, b"afs.") || std.bytes.starts_with(name, b"security.evm") || std.bytes.starts_with(name, b"security.selinux") { continue }
+        let value = std.bytes.Bytes.new()
+        value.resize(65536, 0)
+        try {
+            let size = kit.Sys.getxattr(from.data, name, mut value.slice_mut(0, 65536))?.to_u64()
+            let _ = kit.Sys.setxattr(to.data, name, value.view_range(0, size), 0)?
+        } catch { std.os.Errno { code } => { if p.extras_matter || p.extras_told || p.empty {
+            let m = std.bytes.Bytes.new()
+            m.push_str("setting attribute ")
+            m.push_bytes(kit.quote(name[..name.len() - 1], true))
+            m.push_str(" for ")
+            m.push_bytes(kit.quote(name[..name.len() - 1], true))
+            m.push_str(": ")
+            m.push_str(kit.reason(code))
+            kit.complain(m)
+            if p.extras_matter { return false }
+        } } }
+    }
+    true
+}
+
+test "names in paths" {
+    assert last_part(b"a/b//") == b"b"[..]
+    assert last_part(b"/") == b"x"[..0]
+    assert above(b"a/b//") == b"a"[..]
+    assert above(b"a") == b"x"[..0]
+    assert above(b"/a") == b"/"[..]
+    assert above(b"a//b") == b"a"[..]
+}
+
+test "roads" {
+    let r = path_of(b"a/")
+    r.join(b"b")
+    assert r.view() == b"a/b"[..]
+    r.set(b"/")
+    r.join(b"b")
+    assert r.view() == b"/b"[..]
+    r.set(b"")
+    r.join(b"b")
+    assert r.view() == b"b"[..]
+}
+
+test "numbers of backups" {
+    assert backup_number(b"f.~12~", b"f") == Option<u64>.Some(12)
+    assert backup_number(b"f.~0~", b"f").is_none()
+    assert backup_number(b"f.~~", b"f").is_none()
+    assert backup_number(b"g.~1~", b"f").is_none()
+}
+
+test "letters of a mode" {
+    assert letters(0o754)[..] == b"rwxr-xr--"[..]
+    assert letters(0o7000)[..] == b"--S--S--T"[..]
+}

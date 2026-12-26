@@ -32,8 +32,24 @@ pub shareable extern service Sys {
     fn umask(mask: u32) -> u32 = "umask";
     fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
     fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink";
+    fn linkat(folder: i32, @ptr from: [u8], other: i32, @ptr to: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat";
+    fn symlink(@ptr to: [u8], @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlink";
+    fn mknod(@ptr path: [u8], mode: u32, device: u64) -> i32 fails { std.os.Errno } = "mknod";
+    fn lchown(@ptr path: [u8], user: u32, group: u32) -> i32 fails { std.os.Errno } = "lchown";
+    /// Sets the times of reading and changing, each in seconds and nanoseconds. Flag 256 leaves links alone.
+    fn utimensat(folder: i32, @ptr path: [u8], @ptr times: [i64], flags: i32) -> i32 fails { std.os.Errno } = "utimensat";
+    fn futimens(fd: i32, @ptr times: [i64]) -> i32 fails { std.os.Errno } = "futimens";
+    fn pwrite(fd: i32, data: [u8], at: i64) -> i64 fails { std.os.Errno } = "pwrite";
+    fn ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate";
+    fn chown(@ptr path: [u8], user: u32, group: u32) -> i32 fails { std.os.Errno } = "chown";
+    fn listxattr(@ptr path: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "listxattr";
+    fn getxattr(@ptr path: [u8], @ptr name: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "getxattr";
+    fn setxattr(@ptr path: [u8], @ptr name: [u8], value: [u8], flags: i32) -> i32 fails { std.os.Errno } = "setxattr";
+    /// `ioctl` with a number instead of a place: FICLONE makes `fd` share its contents with `from`.
+    fn clone(number: i64, fd: i64, request: i64, from: i64) -> i64 fails { std.os.Errno } = "syscall";
     fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
     fn fchown(fd: i32, user: u32, group: u32) -> i32 fails { std.os.Errno } = "fchown";
+    fn geteuid() -> u32 = "geteuid";
     fn getpid() -> i32 = "getpid";
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
     /// Fills `into`, of 4096 bytes, with the path that `path` leads to once all links are followed.
@@ -338,6 +354,12 @@ pub fn reason(code: i32) -> str {
         36 => "File name too long",
         39 => "Directory not empty",
         40 => "Too many levels of symbolic links",
+        19 => "No such device",
+        25 => "Inappropriate ioctl for device",
+        38 => "Function not implemented",
+        61 => "No data available",
+        95 => "Operation not supported",
+        122 => "Disk quota exceeded",
         75 => "Value too large for defined data type",
         _ => "Unknown error $code",
     }

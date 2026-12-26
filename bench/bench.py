@@ -1,5 +1,5 @@
 """Benchmark a tool against the original: bench.py NAME. Inputs are synthetic, from a fixed seed."""
-import datetime, json, os, platform, random, runpy, statistics, subprocess, sys
+import datetime, glob, json, os, platform, random, runpy, shutil, statistics, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = f'{ROOT}/.bench'
@@ -8,7 +8,7 @@ WORK = f'{ROOT}/.bench'
 SINK = f'/dev/shm/bloodbox-{os.getpid()}'
 GOALS = {'speed': 10.0, 'startup': 2.0, 'memory': 2.0}   # times better than the original
 ROUNDS = {'big': 15, 'small': 200}
-SIZES = {'echo': 'a few words', 'mkdir': 'a few folders', 'git': '10,000 commits or 10,000 files', 'rg': '64 MB or 10,000 files', 'ls': '20,000 names or 10,000 files'}
+SIZES = {'echo': 'a few words', 'mkdir': 'a few folders', 'git': '10,000 commits or 10,000 files', 'rg': '64 MB or 10,000 files', 'cp': '64 MB or 10,000 files', 'ls': '20,000 names or 10,000 files'}
 QUIET = max(1, os.cpu_count() / 8)   # other work slows the threaded tools far more than the originals
 
 def inputs():
@@ -27,7 +27,7 @@ def inputs():
                             'input': {'command': ' '.join(rng.choices(words, k=30))}}]}}) + '\n' for _ in range(5000 if megabytes else 1))
             with open(logs, 'w') as out:
                 out.write(block * max(1, megabytes * 1_000_000 // len(block)))
-        made[size] = {'text': text, 'logs': logs, 'made': f'{WORK}/made'}   # the last one is for tools that make things
+        made[size] = {'text': text, 'logs': logs, 'made': f'{WORK}/made', 'memory': f'{SINK}.made.{size}'}   # the last two are for tools that make things
     return made
 
 
@@ -54,6 +54,20 @@ def many_names(made):
             for i in range(count):
                 name = ''.join(rng.choices('abcdefghijklmnopqrstuvwxyz0123456789-_.', k=rng.randint(3, 20)))
                 open(f'{place}.new/{name}{i}', 'w').close()
+            os.rename(place + '.new', place)
+
+
+def many_files(made):
+    """Folders of a hundred files each, of up to 5,000 bytes."""
+    for size, count in (('big', 100), ('small', 1)):
+        made[size]['copies'] = place = f'{WORK}/{size}.copies'
+        if not os.path.exists(place):
+            rng = random.Random(20261223)
+            for folder in range(count):
+                os.makedirs(f'{place}.new/{folder}')
+                for i in range(100 if size == 'big' else 3):
+                    with open(f'{place}.new/{folder}/{i}', 'wb') as out:
+                        out.write(rng.randbytes(rng.randrange(5000)))
             os.rename(place + '.new', place)
 
 
@@ -95,6 +109,8 @@ def main():
     if name in ('git', 'rg', 'ls'):
         repositories(files)
         many_names(files)
+    if name == 'cp':
+        many_files(files)
     subprocess.run(['cc', '-O2', '-static', '-o', f'{WORK}/measure', f'{ROOT}/bench/measure.c'], check=True)
     empty = measure(ROUNDS['small'], [[f'{WORK}/measure', 'nothing']])[0]
     cases = []
@@ -126,5 +142,5 @@ def main():
 try:
     main()
 finally:
-    if os.path.exists(SINK):
-        os.remove(SINK)
+    for left in [*glob.glob(SINK), *glob.glob(SINK + '.*')]:
+        shutil.rmtree(left) if os.path.isdir(left) else os.remove(left)
