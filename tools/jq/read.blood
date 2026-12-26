@@ -1,0 +1,682 @@
+/// Reading JSON, a piece at a time.
+namespace jq
+
+const DEPTH: u64 = 10000
+/// The sign that separates values with `--seq`.
+const MARK: u8 = 30
+
+@derive(Copy)
+struct Open { from: u64, object: bool }
+
+/// What came of an attempt to read a value.
+enum Step { Value { v: Val }, More, Bad { why: str }, End }
+
+/// A step of a path while streaming: a number, or a key from `from` to `to`. `set` says whether there is one yet.
+@derive(Copy)
+struct Place { key: bool, set: bool, from: u64, to: u64 }
+
+/// Reads values from `Heap.input`, going on where it stopped when more was added there.
+struct Reader {
+    /// The next byte, and how far the text or word there was looked through already.
+    at: u64 = 0
+    seen: u64 = 0
+    opens: Vec<Open> = []
+    items: Vec<Val> = []
+    /// A complete value that waits for what comes after it.
+    next: Val = NOTHING
+    waits: bool = false
+    /// Lines and columns before the start of the input block.
+    lines: u64 = 0
+    columns: u64 = 0
+    /// What is wrong is that there is nothing more.
+    at_end: bool = false
+    /// With `--stream`, the parts of values are given out instead, and `path` leads to the one at hand. Its keys lie in `keys`.
+    streams: bool = false
+    path: Vec<Place> = []
+    keys: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// A bracket was read that ends something, which is still to be said.
+    closing: bool = false
+    /// After a comma.
+    more: bool = false
+    /// Between marks that separate values (`--seq`).
+    seq: bool = false
+    synced: bool = false
+}
+
+@inline
+fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+@inline
+fn ends_word(c: u8) -> bool { c == ' ' || c == ',' || c == '\n' || c == ']' || c == '}' || c == ':' || c == '"' || c == '[' || c == '{' || c == '\t' || c == '\r' }
+
+/// Line and column behind the first `to` bytes, as error messages give them.
+fn Reader.place(r: Reader, d: [u8], to: u64) -> (u64, u64) {
+    let line = r.lines + 1
+    let column = r.columns
+    for c in d[..to] {
+        column += 1
+        if c == '\n' {
+            line += 1
+            column = 0
+        }
+    }
+    (line, column)
+}
+
+/// Forgets the input before `at`.
+fn Reader.forget(mut r: Reader, mut h: Heap) {
+    let (line, column) = r.place(h.input, r.at)
+    r.lines = line - 1
+    r.columns = column
+    let left = h.input.len() - r.at
+    h.input.copy_within(0, r.at, left)
+    h.input.truncate(left)
+    r.seen = if r.seen > r.at { r.seen - r.at } else { 0 }
+    r.at = 0
+}
+
+/// Forgets a value that was begun. The rest of the input is left alone.
+fn Reader.reset(mut r: Reader) {
+    r.opens.clear()
+    r.items.clear()
+    r.waits = false
+    r.seen = 0
+    r.path.clear()
+    r.keys.clear()
+    r.closing = false
+    r.more = false
+    r.at_end = false
+}
+
+/// Skips a byte order mark at the start of all input. False if it is broken.
+fn Reader.skip_mark(mut r: Reader, mut h: Heap) -> bool {
+    let d = h.input.view_of()
+    let mark = b"\xef\xbb\xbf"
+    if d.is_empty() || d[0] != mark[0] { return true }
+    let whole = std.bytes.starts_with(d, mark)
+    if whole {
+        r.at = 3
+        r.forget(mut h)
+        r.columns = 0
+    }
+    whole
+}
+
+fn Reader.path_list(r: Reader, mut h: Heap) -> Val {
+    let keys: Vec<Val> = []
+    for p in r.path { keys.push(if p.key { if p.set { h.text_of(r.keys.view_range(p.from, p.to)) } else { NOTHING } } else { count(p.from) }) }
+    let from = h.open()
+    for k in keys { h.cells.push(k) }
+    h.list_since(from)
+}
+
+/// `[path, value]`, or `[path]` at the end of a list or object.
+fn Reader.event(r: Reader, mut h: Heap, v: Val, whole: bool) -> Val {
+    let p = r.path_list(mut h)
+    let home = h.open()
+    h.cells.push(p)
+    if whole { h.cells.push(v) }
+    h.list_since(home)
+}
+
+/// Leaves a list or object that had something in it. What is around it has a value now that was shown already.
+fn Reader.leave(mut r: Reader) {
+    let n = r.opens.len()
+    if r.path[n - 1].key && r.path[n - 1].set { r.keys.truncate(r.path[n - 1].from) }
+    let _ = try r.opens.pop()
+    r.path.truncate(n - 1)
+    r.waits = n > 1
+    r.next = Val { kind: LOST, size: 0, at: 0 }
+    r.more = false
+}
+
+/// A bracket, comma or colon while streaming. What is wrong with it, if something is. `shown` is what there is to show.
+fn Reader.sign(mut r: Reader, mut h: Heap, c: u8, mut shown: Option<Val>) -> Option<str> {
+    let n = r.opens.len()
+    let inside = n > 0
+    let object = inside && r.opens[n - 1].object
+    // In an object, `from` says whether there is a key: 1, or 2 once its value is there.
+    let keyed = object && r.opens[n - 1].from >= 1
+    match c {
+        '[' | '{' => {
+            if r.waits { return .Some("Expected a separator between values") }
+            if object && !keyed { return .Some(if r.more { if c == '[' { "Expected string key after ',' in object, not '['" } else { "Expected string key after ',' in object, not '{'" } } else if c == '[' { "Expected string key after '{', not '['" } else { "Expected string key after '{', not '{'" }) }
+            r.opens.push(Open { from: 0, object: c == '{' })
+            r.path.push(Place { key: c == '{', set: false, from: 0, to: 0 })
+            r.more = false
+        }
+        ':' => {
+            if !r.waits { return .Some(if inside && !object { "':' not as part of an object" } else if !inside { "':' not as part of an object" } else { "Expected string key before ':'" }) }
+            if !object { return .Some("':' not as part of an object") }
+            if keyed || r.next.kind != TEXT { return .Some("Object keys must be strings") }
+            // A key takes the place of the one before.
+            if r.path[n - 1].set { r.keys.truncate(r.path[n - 1].from) }
+            let from = r.keys.len()
+            r.keys.push_bytes(h.bytes(r.next))
+            r.path[n - 1] = Place { key: true, set: true, from, to: r.keys.len() }
+            r.opens[n - 1].from = 1
+            r.waits = false
+            r.more = false
+        }
+        ',' => {
+            if !r.waits { return .Some("Expected value before ','") }
+            if object && !keyed { return .Some("Objects must consist of key:value pairs") }
+            if r.next.kind != LOST { shown = .Some(r.event(mut h, r.next, true)) }
+            if object {
+                r.opens[n - 1].from = 0
+                r.keys.truncate(r.path[n - 1].from)
+                r.path[n - 1].set = false
+            } else { r.path[n - 1].from += 1 }
+            r.waits = false
+            r.more = true
+        }
+        _ => {
+            if !inside { return .Some(if c == ']' { "Unmatched ']' at the top-level" } else { "Unmatched '}' at the top-level" }) }
+            if c == ']' && object { return .Some("Unmatched ']' in the middle of an object") }
+            let first = if object { !r.path[n - 1].set } else { r.path[n - 1].from == 0 }
+            if c == '}' && !object { return .Some(if r.more { "Expected another key:value pair" } else { "Unmatched '}' in the middle of an array" }) }
+            if object && r.waits && !keyed { return .Some("Objects must consist of key:value pairs") }
+            if !r.waits {
+                if object && keyed { return .Some("Missing value in key:value pair") }
+                if !first || r.more { return .Some(if object { "Expected another key:value pair" } else { "Expected another array element" }) }
+                // An empty one is a value like any other.
+                let _ = try r.opens.pop()
+                r.path.truncate(n - 1)
+                let v = if object { h.empty_object() } else { h.empty_list() }
+                if n == 1 { shown = .Some(r.event(mut h, v, true)) } else {
+                    r.next = v
+                    r.waits = true
+                }
+                r.more = false
+                return .None
+            }
+            if r.next.kind != LOST {
+                shown = .Some(r.event(mut h, r.next, true))
+                r.closing = true
+            } else {
+                shown = .Some(r.event(mut h, NOTHING, false))
+                r.leave()
+            }
+        }
+    }
+    .None
+}
+
+fn bad(move why: str) -> Step { Step.Bad { why } }
+
+/// Takes in a complete value. At the top it is the answer.
+@inline
+fn Reader.take(mut r: Reader, mut h: Heap, v: Val) -> Option<Step> {
+    if r.streams && r.opens.is_empty() { return .Some(Step.Value { v: r.event(mut h, v, true) }) }
+    if r.opens.is_empty() { return .Some(Step.Value { v }) }
+    if r.waits { return .Some(bad("Expected separator between values")) }
+    r.next = v
+    r.waits = true
+    .None
+}
+
+/// Reads on until a value is complete. With `ended`, nothing more will come.
+fn Reader.step(mut r: Reader, mut h: Heap, ended: bool) -> Step {
+    loop {
+        if r.closing {
+            // The original looks at the next byte before it says so.
+            if r.at == h.input.len() && !ended { return .More }
+            r.closing = false
+            let v = r.event(mut h, NOTHING, false)
+            r.leave()
+            return Step.Value { v }
+        }
+        let size = h.input.len()
+        if r.seq && !r.synced {
+            // Nothing counts before the first mark.
+            r.at = std.bytes.find_byte(h.input, r.at, size, MARK)
+            if r.at < size {
+                r.at += 1
+                r.synced = true
+            } else if ended {
+                r.synced = true
+                r.at_end = true
+                return bad("Unfinished abandoned text")
+            } else { return .More }
+        }
+        while r.at < size && is_space(h.input.byte(r.at)) { r.at += 1 }
+        if r.at == size {
+            if !ended { return .More }
+            r.at_end = true
+            if r.waits || !r.opens.is_empty() { return bad("Unfinished JSON term") }
+            return .End
+        }
+        let c = h.input.byte(r.at)
+        if r.seq && c == MARK {
+            r.at += 1
+            if r.waits || !r.opens.is_empty() { return bad("Truncated value") }
+            continue
+        }
+        if c == '"' {
+            match r.string(mut h) {
+                .Value { v } => { if r.take(mut h, v) is .Some(s) { return s } }
+                .More => { if ended {
+                    r.at = size
+                    r.at_end = true
+                    return bad("Unfinished string")
+                } else { return .More } }
+                .Bad { why } => return bad(why),
+                .End => (),
+            }
+            continue
+        }
+        if !ends_word(c) {
+            let end = std.num.max(r.seen, r.at)
+            while end < size && !ends_word(h.input.byte(end)) && !(r.seq && h.input.byte(end) == MARK) { end += 1 }
+            r.seen = end
+            if end == size && !ended { return .More }
+            let from = r.at
+            r.at = end
+            r.seen = 0
+            if r.seq && !r.streams && r.opens.is_empty() {
+                // A number may go on where something was cut off.
+                let marked = end < size && h.input.byte(end) == MARK
+                let first = h.input.byte(from)
+                let digits = is_digit(first) || first == '-' || first == '.' || first == '+' || h.word(from, end) is .Value { v } && is_number(v)
+                if marked || (end == size && digits && h.word(from, end) is .Value { .. }) {
+                    if marked { r.at += 1 } else { r.at_end = true }
+                    return bad(if digits { "Potentially truncated top-level numeric value" } else { "Truncated value" })
+                }
+            }
+            match h.word(from, end) {
+                .Value { v } => {
+                    if end < size && r.opens.is_empty() {
+                        // At the top, something wrong right after a word comes before the word.
+                        let e = h.input.byte(end)
+                        r.at += 1
+                        if e == ',' { return bad("Expected value before ','") }
+                        if e == ':' { return bad("Expected string key before ':'") }
+                        if e == ']' { return bad(if r.streams { "Unmatched ']' at the top-level" } else { "Unmatched ']'" }) }
+                        if e == '}' { return bad(if r.streams { "Unmatched '}' at the top-level" } else { "Unmatched '}'" }) }
+                        r.at -= 1
+                    }
+                    if r.take(mut h, v) is .Some(s) {
+                    // The byte that ended it counts as read when something is wrong.
+                    if s is .Bad { .. } { if end < size { r.at += 1 } else { r.at_end = true } }
+                    return s
+                }
+                }
+                .Bad { why } => {
+                    if end < size { r.at += 1 } else { r.at_end = true }
+                    return bad(why)
+                }
+                _ => (),
+            }
+            continue
+        }
+        r.at += 1
+        if r.streams {
+            let shown: Option<Val> = .None
+            if r.sign(mut h, c, mut shown) is .Some(why) { return bad(why) }
+            if shown is .Some(v) { return Step.Value { v } }
+            continue
+        }
+        match c {
+            '[' | '{' => {
+                if r.opens.len() >= DEPTH { return bad("Exceeds depth limit for parsing") }
+                if r.waits { return bad("Expected separator between values") }
+                r.opens.push(Open { from: r.items.len(), object: c == '{' })
+            }
+            ',' => {
+                if !r.waits { return bad("Expected value before ','") }
+                let o = r.opens[r.opens.len() - 1]
+                if o.object && (r.items.len() - o.from) % 2 == 0 { return bad("Objects must consist of key:value pairs") }
+                r.items.push(r.next)
+                r.waits = false
+            }
+            ':' => {
+                if !r.waits { return bad("Expected string key before ':'") }
+                let o = r.opens[r.opens.len() - 1]
+                if !o.object || (r.items.len() - o.from) % 2 == 1 { return bad("':' not as part of an object") }
+                if r.next.kind != TEXT { return bad("Object keys must be strings") }
+                r.items.push(r.next)
+                r.waits = false
+            }
+            _ => {
+                if r.opens.is_empty() { return bad(if c == ']' { "Unmatched ']'" } else { "Unmatched '}'" }) }
+                let o = r.opens[r.opens.len() - 1]
+                let had = r.items.len() - o.from
+                if c == ']' {
+                    if o.object { return bad("Unmatched ']'") }
+                    if r.waits { r.items.push(r.next) } else if had > 0 { return bad("Expected another array element") }
+                } else {
+                    if r.waits {
+                        if !o.object || had % 2 == 0 { return bad("Objects must consist of key:value pairs") }
+                        r.items.push(r.next)
+                    } else {
+                        if !o.object || had % 2 == 1 { return bad("Unmatched '}'") }
+                        if had > 0 { return bad("Expected another key-value pair") }
+                    }
+                }
+                r.waits = false
+                let v = if c == ']' {
+                    let from = h.open()
+                    for k in o.from..r.items.len() { h.cells.push(r.items[k]) }
+                    h.list_since(from)
+                } else { h.object_of(r.items.view_of()[o.from..]) }
+                r.items.truncate(o.from)
+                let _ = try r.opens.pop()
+                if r.take(mut h, v) is .Some(s) { return s }
+            }
+        }
+    }
+    .End
+}
+
+/// An object of keys and values in turn. Of equal keys, the last value counts, in the place of the first.
+fn Heap.object_of(mut h: Heap, items: [Val]) -> Val {
+    let n = items.len()
+    let plain = n <= 2 * FEW
+    if plain {
+        let k: u64 = 2
+        while k < n && plain {
+            let i: u64 = 0
+            while i < k {
+                if items[i].size == items[k].size && h.bytes(items[i]) == h.bytes(items[k]) {
+                    plain = false
+                    break
+                }
+                i += 2
+            }
+            k += 2
+        }
+    }
+    if plain {
+        let from = h.open_object()
+        for v in items { h.cells.push(v) }
+        return h.object_since(from)
+    }
+    let v = h.empty_object()
+    let k: u64 = 0
+    while k < n {
+        v = h.set(v, items[k], items[k + 1])
+        k += 2
+    }
+    v
+}
+
+/// A word that isn't in quotes: a number, or one of the names.
+fn Heap.word(mut h: Heap, from: u64, to: u64) -> Step {
+    let d = h.input.view_range(from, to)
+    // Numbers in the usual way of writing are kept as they are.
+    if plain_number(d) { return Step.Value { v: Val { kind: PLAIN, size: (to - from).to_u32(), at: from | IN_INPUT } } }
+    let c = d[0]
+    if c == 't' { return if d == b"true"[..] { Step.Value { v: YES } } else { bad("Invalid literal") } }
+    if c == 'f' { return if d == b"false"[..] { Step.Value { v: NO } } else { bad("Invalid literal") } }
+    if c == 39 { return bad("Invalid string literal; expected \", but got '") }
+    if c == 'n' && d.len() > 1 && d[1] == 'u' { return if d == b"null"[..] { Step.Value { v: NOTHING } } else { bad("Invalid literal") } }
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(d[..std.bytes.find_byte(d, 0, d.len(), 0)])
+    if h.number_of(own) is .Some(v) { Step.Value { v } } else { bad("Invalid numeric literal") }
+}
+
+/// Whether `d` is a number that is printed just as it is written.
+fn plain_number(d: [u8]) -> bool {
+    let n = d.len()
+    let k: u64 = if d[0] == '-' { 1 } else { 0 }
+    let first = k
+    while k < n && d[k] >= '0' && d[k] <= '9' { k += 1 }
+    if k == first || (d[first] == '0' && k > first + 1) { return false }
+    if k == n { return true }
+    if d[k] != '.' { return false }
+    let point = k + 1
+    k = point
+    while k < n && d[k] >= '0' && d[k] <= '9' { k += 1 }
+    // Small numbers are printed with an exponent.
+    k == n && k > point && (d[first] != '0' || k - point <= 6 || !blank(d[point..point + 6]))
+}
+
+fn blank(d: [u8]) -> bool {
+    for c in d { if c != '0' { return false } }
+    true
+}
+
+fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Reads a number in any way of writing. None if it isn't one.
+fn Heap.number_of(mut h: Heap, d: [u8]) -> Option<Val> {
+    let k: u64 = 0
+    let below = false
+    if d.len() > 0 && (d[0] == '-' || d[0] == '+') {
+        below = d[0] == '-'
+        k = 1
+    }
+    let name = std.bytes.Bytes.new()
+    for c in d[k..std.num.min(d.len(), k + 9)] { name.push_byte(lower(c)) }
+    if std.bytes.starts_with(name, b"nan") && blank(name.view_range(3, name.len())) && k + name.len() == d.len() { return .Some(number(std.f64.NAN)) }
+    if name.view_of() == b"inf"[..] || name.view_of() == b"infinity"[..] { return .Some(number(if below { std.f64.NEG_INFINITY } else { std.f64.INFINITY })) }
+    let digits = std.bytes.Bytes.new()
+    let any = false
+    let scale: i64 = 0
+    let point = false
+    while k < d.len() {
+        let c = d[k]
+        if c == '.' && !point { point = true } else if c >= '0' && c <= '9' {
+            any = true
+            if c != '0' || !digits.is_empty() { digits.push_byte(c) }
+            if point { scale -= 1 }
+        } else { break }
+        k += 1
+    }
+    if !any { return .None }
+    if k < d.len() {
+        if d[k] != 'e' && d[k] != 'E' { return .None }
+        k += 1
+        let down = k < d.len() && d[k] == '-'
+        if k < d.len() && (d[k] == '-' || d[k] == '+') { k += 1 }
+        if k == d.len() { return .None }
+        let e: i64 = 0
+        while k < d.len() {
+            if d[k] < '0' || d[k] > '9' { return .None }
+            if e < 10000000000 { e = e * 10 + (d[k] - '0').to_i64() }
+            k += 1
+        }
+        scale += if down { 0 - e } else { e }
+    }
+    if digits.is_empty() { digits.push_byte('0') }
+    let n = digits.len().to_i64()
+    let first = scale + n - 1
+    if first > 999999999 && digits.byte(0) != '0' { return .Some(number(if below { std.f64.NEG_INFINITY } else { std.f64.INFINITY })) }
+    if scale < -1147483646 {
+        // Smaller numbers don't exist.
+        digits.clear()
+        digits.push_byte('0')
+        n = 1
+        scale = -1147483646
+        first = scale
+    }
+    let from = h.text.len()
+    if below { h.text.push_byte('-') }
+    if scale <= 0 && first >= -6 {
+        if n + scale > 0 {
+            let whole = (n + scale).to_u64()
+            h.text.push_bytes(digits.view_range(0, whole))
+            if scale < 0 {
+                h.text.push_byte('.')
+                h.text.push_bytes(digits.view_range(whole, digits.len()))
+            }
+        } else {
+            h.text.push_str("0.")
+            for _ in 0..(0 - scale - n).to_u64() { h.text.push_byte('0') }
+            h.text.push_bytes(digits)
+        }
+    } else {
+        h.text.push_byte(digits.byte(0))
+        if n > 1 {
+            h.text.push_byte('.')
+            h.text.push_bytes(digits.view_range(1, digits.len()))
+        }
+        h.text.push_byte('E')
+        if first >= 0 { h.text.push_byte('+') }
+        h.text.push_i64(first)
+    }
+    let v = h.text_since(from)
+    v.kind = PLAIN
+    .Some(v)
+}
+
+/// Reads a string whose opening quote is at `at`.
+fn Reader.string(mut r: Reader, mut h: Heap) -> Step {
+    let size = h.input.len()
+    let from = r.at + 1
+    let k = std.num.max(r.seen, from)
+    let odd = false
+    if r.seq {
+        // A mark ends whatever it is in.
+        let mark = std.bytes.find_byte(h.input, from, size, MARK)
+        let e = from
+        while e < size && h.input.byte(e) != '"' { e += if h.input.byte(e) == '\\' { 2 } else { 1 } }
+        if mark < size && mark < e {
+            r.at = mark + 1
+            r.seen = 0
+            return bad(if r.streams { "Invalid numeric literal" } else { "Truncated value" })
+        }
+    }
+    loop {
+        k = std.bytes.find_byte2(h.input, k, size, '"', '\\')
+        if k >= size {
+            r.seen = size
+            return .More
+        }
+        if h.input.byte(k) == '"' { break }
+        if k + 1 >= size {
+            r.seen = k
+            return .More
+        }
+        k += 2
+    }
+    r.at = k + 1
+    r.seen = 0
+    for c in h.input.view_range(from, k) { odd = odd || c < 32 || c == '\\' || c >= 128 }
+    if !odd { return Step.Value { v: Val { kind: TEXT, size: (k - from).to_u32(), at: from | IN_INPUT } } }
+    h.odd_string(from, k)
+}
+
+/// The length of the character at the start of `d`, or 0 with how many bytes to skip if it is broken.
+fn character(d: [u8]) -> (u64, u64) {
+    let c = d[0]
+    if c < 128 { return (1, 1) }
+    let (n, low, high) = if c >= 0xC2 && c < 0xE0 { (2u64, 0x80u8, 0xBFu8) } else if c >= 0xE0 && c < 0xF0 { (3u64, if c == 0xE0 { 0xA0u8 } else { 0x80u8 }, if c == 0xED { 0x9Fu8 } else { 0xBFu8 }) } else if c >= 0xF0 && c < 0xF5 { (4u64, if c == 0xF0 { 0x90u8 } else { 0x80u8 }, if c == 0xF4 { 0x8Fu8 } else { 0xBFu8 }) } else { return (0, 1) }
+    // At the end of the text, what is left of a character is one mistake.
+    if d.len() < n { return (0, d.len()) }
+    let k: u64 = 1
+    // Bytes that go on are skipped as one, even if they make no sense together.
+    while k < n && k < d.len() && d[k] >= 0x80 && d[k] <= 0xBF { k += 1 }
+    if k < n || d[1] < low || d[1] > high { return (0, k) }
+    (n, n)
+}
+
+fn push_code(mut out: std.bytes.Bytes, c: u32) {
+    if c < 128 { out.push_byte(c.to_u8()) } else if c < 0x800 {
+        out.push_byte((0xC0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xE0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// Four hexadecimal digits. None if they aren't.
+fn four(d: [u8]) -> Option<u32> {
+    let x: u32 = 0
+    for c in d[..4] {
+        let l = lower(c)
+        let v = if c >= '0' && c <= '9' { c - '0' } else if l >= 'a' && l <= 'f' { l - 'a' + 10 } else { return .None }
+        x = x * 16 + v.to_u32()
+    }
+    .Some(x)
+}
+
+/// Replaces broken characters in the text from `start` on. Whether there were any.
+fn Heap.mend(mut h: Heap, start: u64) -> bool {
+    let k = start
+    while k < h.text.len() {
+        if h.text.byte(k) < 128 {
+            k += 1
+            continue
+        }
+        let (n, _) = character(h.text.view_range(k, h.text.len()))
+        if n == 0 { break }
+        k += n
+    }
+    if k == h.text.len() { return false }
+    let old = std.bytes.Bytes.new()
+    old.push_bytes(h.text.view_range(k, h.text.len()))
+    h.text.truncate(k)
+    k = 0
+    while k < old.len() {
+        let (n, skip) = character(old.view_range(k, old.len()))
+        if n == 0 { h.text.push_str("\u{fffd}") } else { h.text.push_bytes(old.view_range(k, k + n)) }
+        k += skip
+    }
+    true
+}
+
+/// A string with something in it that can't stay as it is.
+fn Heap.odd_string(mut h: Heap, from: u64, to: u64) -> Step {
+    let start = h.text.len()
+    let d = h.input.view_range(from, to)
+    let k: u64 = 0
+    let clean = true
+    let high = false
+    while k < d.len() {
+        let c = d[k]
+        if c >= 128 {
+            high = true
+            h.text.push_byte(c)
+            k += 1
+        } else if c < 32 { return bad("Invalid string: control characters from U+0000 through U+001F must be escaped") } else if c != '\\' {
+            h.text.push_byte(c)
+            k += 1
+        } else {
+            clean = false
+            let e = d[k + 1]
+            k += 2
+            match e {
+                '"' | '\\' | '/' => h.text.push_byte(e),
+                'b' => h.text.push_byte(8),
+                'f' => h.text.push_byte(12),
+                'n' => h.text.push_byte(10),
+                'r' => h.text.push_byte(13),
+                't' => h.text.push_byte(9),
+                'u' => {
+                    if k + 4 > d.len() { return bad("Invalid \\uXXXX escape") }
+                    let .Some(x) = four(d[k..]) else { return bad("Invalid characters in \\uXXXX escape") }
+                    k += 4
+                    if x >= 0xD800 && x < 0xDC00 {
+                        if k + 6 > d.len() || d[k] != '\\' || d[k + 1] != 'u' { return bad("Invalid \\uXXXX\\uXXXX surrogate pair escape") }
+                        let .Some(y) = four(d[k + 2..]) else { return bad("Invalid \\uXXXX\\uXXXX surrogate pair escape") }
+                        if y < 0xDC00 || y > 0xDFFF { return bad("Invalid \\uXXXX\\uXXXX surrogate pair escape") }
+                        k += 6
+                        x = 0x10000 + ((x - 0xD800) << 10) + (y - 0xDC00)
+                    } else if x >= 0xDC00 && x < 0xE000 { x = 0xFFFD }
+                    push_code(mut h.text, x)
+                }
+                _ => return bad("Invalid escape"),
+            }
+        }
+    }
+    // Escapes come first, and characters are looked at after that.
+    if high && h.mend(start) { clean = false }
+    if clean {
+        h.text.truncate(start)
+        return Step.Value { v: Val { kind: TEXT, size: (to - from).to_u32(), at: from | IN_INPUT } }
+    }
+    Step.Value { v: h.text_since(start) }
+}
+
+/// Makes room between two values, now that nothing refers to what was read before.
+fn Reader.tidy(mut r: Reader, mut h: Heap) {
+    if r.opens.is_empty() && !r.waits && r.at > 0 && (r.at == h.input.len() || r.at > 32768) { r.forget(mut h) }
+}

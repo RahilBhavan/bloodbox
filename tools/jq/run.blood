@@ -1,0 +1,567 @@
+/// Running instructions.
+namespace jq
+
+// What a fork is for.
+const K_PLAIN: u8 = 0
+const K_TRY: u8 = 1
+/// Marks that a try in progress is not concerned with errors from further on.
+const K_TRIED: u8 = 2
+
+/// A place to go on from when what came later is used up.
+@derive(Copy)
+struct Fork { kind: u8, pc: u32, frame: u32, top: u32, keeps: u32, slot: u32, mark: Mark }
+
+/// Kinds of cells that only frames and paths use.
+const RETURN: u32 = 8
+const CLOSURE: u32 = 9
+/// A step of a path: `at` is where its cells are, first the path before it, then the key.
+const STEP: u32 = 10
+/// Something that isn't at any path.
+const LOST: u32 = 11
+const RAW: u32 = 12
+
+enum Outcome { Output { v: Val }, Done, Failed { v: Val }, Halt { status: u8 } }
+
+struct Vm {
+    c: Code
+    h: Heap
+    regs: Vec<Val> = []
+    forks: Vec<Fork> = []
+    /// Up to where the blocks have to stay while something is being collected.
+    keeps: Vec<Mark> = []
+    pc: u32 = 0
+    frame: u32 = 0
+    top: u32 = 0
+    /// The state that a fold took out last, which may be changed as long as no fork was added since.
+    taken: u64 = 0
+    taken_forks: u64 = 0
+    io: Input
+    look: Look
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    named: Val = NOTHING
+    halt: bool = false
+    library: Library = Library {}
+    /// The last pattern, which is often wanted again.
+    pattern: Pattern = Pattern {}
+    pattern_known: bool = false
+    pattern_text: std.bytes.Bytes = std.bytes.Bytes.new()
+    pattern_flags: std.bytes.Bytes = std.bytes.Bytes.new()
+    halt_status: u8 = 0
+}
+
+@inline
+fn Vm.get(m: Vm, k: u32) -> Val { if k & CONSTANT != 0 { m.c.tree.constants[(k ^ CONSTANT).to_u64()] } else { m.regs[(m.frame + k).to_u64()] } }
+
+@inline
+fn Vm.set(mut m: Vm, k: u32, v: Val) { m.regs[(m.frame + k).to_u64()] = v }
+
+/// Makes room for a frame of `size` places. Returns where it starts.
+fn Vm.room(mut m: Vm, size: u32) -> u32 {
+    let at = m.top
+    if !m.forks.is_empty() { at = std.num.max(at, m.forks[m.forks.len() - 1].top) }
+    let end = (at + size).to_u64()
+    while m.regs.len() < end { m.regs.push(NOTHING) }
+    m.top = at + size
+    at
+}
+
+fn Vm.push_fork(mut m: Vm, kind: u8, pc: u32, slot: u32) {
+    let top = m.top
+    if !m.forks.is_empty() { top = std.num.max(top, m.forks[m.forks.len() - 1].top) }
+    m.forks.push(Fork { kind, pc, frame: m.frame, top, keeps: m.keeps.len().to_u32(), slot, mark: m.h.mark() })
+}
+
+/// Frees what was made since `mark`, except for what is being collected.
+fn Vm.go_back(mut m: Vm, f: Fork) {
+    let mark = f.mark
+    // This may be the end of a collection, whose result has to stay.
+    if !m.keeps.is_empty() {
+        let k = m.keeps[m.keeps.len() - 1]
+        mark = Mark { text: std.num.max(mark.text, k.text), cells: std.num.max(mark.cells, k.cells) }
+    }
+    m.keeps.truncate(f.keeps.to_u64())
+    if mark.cells < m.h.cells.len() || mark.text < m.h.text.len() { m.h.release(mark) }
+    m.frame = f.frame
+    m.top = f.top
+    m.pc = f.pc
+}
+
+/// Begins the program again with `input`.
+fn Vm.start(mut m: Vm, input: Val) {
+    m.forks.clear()
+    m.keeps.clear()
+    m.frame = 0
+    m.top = 0
+    let b = m.c.bodies[0]
+    let _ = m.room(b.plain_size)
+    m.regs[0] = Val { kind: RETURN, size: 0, at: 0 }
+    m.regs[1] = Val { kind: RETURN, size: 0, at: 0 }
+    m.regs[FRAME.to_u64()] = input
+    m.regs[FRAME.to_u64() + 1] = NOTHING
+    m.pc = b.plain
+}
+
+/// Goes back to the last fork. False if there is none.
+@inline
+fn Vm.back(mut m: Vm) -> bool {
+    loop {
+        if m.forks.is_empty() { return false }
+        let f = m.forks[m.forks.len() - 1]
+        m.forks.truncate(m.forks.len() - 1)
+        if f.kind == K_PLAIN {
+            m.go_back(f)
+            return true
+        }
+    }
+    false
+}
+
+/// Takes an error to the innermost `try` that is concerned. False if there is none.
+fn Vm.raise(mut m: Vm, v: Val) -> bool {
+    loop {
+        if m.forks.is_empty() { return false }
+        let f = m.forks[m.forks.len() - 1]
+        m.forks.truncate(m.forks.len() - 1)
+        if f.kind == K_TRIED {
+            // Everything up to and with that try is over.
+            m.forks.truncate(f.slot.to_u64())
+        } else if f.kind == K_TRY {
+            // The error itself has to stay.
+            m.keeps.truncate(f.keeps.to_u64())
+            m.frame = f.frame
+            m.top = f.top
+            m.pc = f.pc
+            m.set(f.slot, v)
+            return true
+        }
+    }
+    false
+}
+
+/// The frame that is `n` functions further out.
+@inline
+fn Vm.outer(m: Vm, n: u32) -> u32 {
+    let f = m.frame
+    for _ in 0..n { f = m.regs[(f + 1).to_u64()].at.to_u32() }
+    f
+}
+
+/// Enters body `b` with input `v`, whose path is `p`. `around` is the frame around the body, and `site` the place after the call.
+fn Vm.enter(mut m: Vm, b: u32, v: Val, p: Val, around: u32, site: u32, paths: bool, args: u32) {
+    let body = m.c.bodies[b.to_u64()]
+    let entry = if paths { body.paths } else { body.plain }
+    if entry == NOT_YET {
+        m.c.translate(mut m.h, b, paths)
+        body = m.c.bodies[b.to_u64()]
+        entry = if paths { body.paths } else { body.plain }
+    }
+    let size = if paths { body.paths_size } else { body.plain_size }
+    let caller = m.frame
+    let back = Val { kind: RETURN, size: caller, at: site.to_u64() }
+    let next = m.c.ins[site.to_u64()]
+    let own: [Val; 8] = [NOTHING; 8]
+    let last = next.op == DO_RETURN && around != caller && args <= 8 && caller != 0 && (m.forks.is_empty() || m.forks[m.forks.len() - 1].top <= caller)
+    // The arguments' instructions come right before the place to go back to.
+    if args <= 8 { for i in 0..args {
+        let q = m.c.ins[(site - args + i).to_u64()]
+        if q.a == 0 {
+            own[i.to_u64()] = Val { kind: CLOSURE, size: q.b, at: caller.to_u64() }
+            last = false
+        } else { own[i.to_u64()] = m.regs[(m.outer(q.b) + FRAME + q.c).to_u64()] }
+    } }
+    if last {
+        // The last thing that a function does can take its place, as nothing will come back to it.
+        back = m.regs[caller.to_u64()]
+        m.top = caller
+    }
+    let new = m.room(size)
+    for i in 0..args {
+        let q = m.c.ins[(site - args + i).to_u64()]
+        m.regs[(new + FRAME + i).to_u64()] = if i < 8 { own[i.to_u64()] } else if q.a == 0 { Val { kind: CLOSURE, size: q.b, at: caller.to_u64() } } else { m.regs[(m.outer(q.b) + FRAME + q.c).to_u64()] }
+    }
+    m.regs[new.to_u64()] = back
+    m.regs[(new + 1).to_u64()] = Val { kind: RETURN, size: 0, at: around.to_u64() }
+    m.regs[(new + FRAME + body.params).to_u64()] = v
+    m.regs[(new + FRAME + body.params + 1).to_u64()] = p
+    m.frame = new
+    m.pc = entry
+}
+
+/// Whether `v` may be changed in place: nobody else has it, and no fork remembers it.
+fn Vm.may_change(m: Vm, v: Val) -> bool {
+    let at = if v.kind == LIST { v.at >> 32 } else { v.at }
+    if m.forks.is_empty() || at >= m.forks[m.forks.len() - 1].mark.cells { return true }
+    m.taken == at + 1 && m.forks.len() == m.taken_forks
+}
+
+/// Makes sure that `v` is copied before a change if something else needs it as it is.
+fn Vm.guard(mut m: Vm, v: Val) { if v.kind >= LIST && v.kind <= OBJECT && !m.may_change(v) { m.h.share_far(v) } }
+
+fn Vm.fail_with(mut m: Vm, d: [u8]) -> Val { m.h.text_of(d) }
+
+/// The path `p` as a list.
+fn Vm.path_list(mut m: Vm, p: Val) -> Val {
+    let keys: Vec<Val> = []
+    let q = p
+    while q.kind == STEP {
+        keys.push(m.h.cells[q.at + 1])
+        q = m.h.cells[q.at]
+    }
+    let from = m.h.open()
+    let k = keys.len()
+    while k > 0 {
+        k -= 1
+        m.h.share(keys[k])
+        m.h.cells.push(keys[k])
+    }
+    m.h.list_since(from)
+}
+
+fn Vm.step(mut m: Vm, p: Val, key: Val) -> Val {
+    let at = m.h.cells.len()
+    m.h.cells.push(p)
+    m.h.cells.push(key)
+    Val { kind: STEP, size: 0, at }
+}
+
+fn slice_key(mut h: Heap, a: Val, b: Val) -> Val {
+    let from = h.open_object()
+    let start = h.text_of(b"start")
+    let end = h.text_of(b"end")
+    h.cells.push(start)
+    h.cells.push(a)
+    h.cells.push(end)
+    h.cells.push(b)
+    h.object_since(from)
+}
+
+/// Runs until there is a result or an end. After a result, `more` goes on for the next one.
+fn Vm.run(mut m: Vm, more: bool) -> Outcome needs { kit.Io, Libm } {
+    if more && !m.back() { return .Done }
+    loop {
+        let i = m.c.ins[m.pc.to_u64()]
+        m.pc += 1
+        let bad: Option<Val> = .None
+        match i.op {
+            DO_MOVE => m.set(i.a, m.get(i.b)),
+            DO_SHARE => { m.h.share(m.get(i.a)) }
+            DO_LOAD => {
+                let v = m.regs[(m.outer(i.b) + i.c).to_u64()]
+                m.h.share(v)
+                m.set(i.a, v)
+            }
+            DO_INDEX => match m.h.look_up(m.get(i.b), m.get(i.c)) {
+                .Good { v } => {
+                    m.h.share(v)
+                    m.set(i.a, v)
+                }
+                .Bad { v } => { bad = .Some(v) }
+            },
+            DO_SLICE => match m.h.cut(m.get(i.b), m.get(i.c), m.get(i.c + 1)) {
+                .Good { v } => m.set(i.a, v),
+                .Bad { v } => { bad = .Some(v) }
+            },
+            DO_EACH => {
+                let v = m.get(i.b)
+                if v.kind != LIST && v.kind != OBJECT { bad = .Some(m.h.complaint_after_words("Cannot iterate over ", v)) }
+                m.set(i.c, Val { kind: RAW, size: 0, at: 0 })
+            }
+            DO_NEXT => {
+                let v = m.get(i.b)
+                let k = m.get(i.c).at
+                let n = if v.kind == LIST { v.size.to_u64() } else { m.h.entries(v) }
+                if k >= n { if !m.back() { return .Done } } else {
+                    m.set(i.c, Val { kind: RAW, size: 0, at: k + 1 })
+                    if k + 1 < n { m.push_fork(K_PLAIN, m.pc - 1, 0) }
+                    let x = if v.kind == LIST { m.h.item(v, k) } else { m.h.value(v, k) }
+                    m.h.share(x)
+                    m.set(i.a, x)
+                }
+            }
+            DO_KEY_OF => {
+                let v = m.get(i.b)
+                let k = m.get(i.c).at - 1
+                m.set(i.a, if v.kind == LIST { count(k) } else { m.h.key(v, k) })
+            }
+            DO_FORK => m.push_fork(K_PLAIN, i.a, 0),
+            DO_JUMP => { m.pc = i.a }
+            DO_BACK => { if !m.back() { return .Done } }
+            DO_BINARY => {
+                let (x, y) = (m.get(i.b), m.get(i.c))
+                if x.kind == NUMBER && y.kind == NUMBER && i.d.to_u8() == S_PLUS { m.set(i.a, number(f64.from_bits(x.at) + f64.from_bits(y.at))) } else {
+                    m.guard(x)
+                    match m.h.compute(x, y, i.d.to_u8()) {
+                        .Good { v } => m.set(i.a, v),
+                        .Bad { v } => { bad = .Some(v) }
+                    }
+                }
+            }
+            DO_NEGATE => {
+                let v = m.get(i.b)
+                if v.kind == NUMBER { m.set(i.a, number(0.0 - f64.from_bits(v.at))) } else if v.kind == PLAIN {
+                    let w = m.h.negate(v)
+                    m.set(i.a, w)
+                } else { bad = .Some(m.h.complaint_after(v, " cannot be negated")) }
+            }
+            DO_UNLESS => { if !is_true(m.get(i.a)) { m.pc = i.b } }
+            DO_TRUTH => m.set(i.a, truth(is_true(m.get(i.b)))),
+            DO_CALL => {
+                let j = m.c.ins[m.pc.to_u64()]
+                let around = m.outer(i.d)
+                let p = if j.c == 1 { m.get(j.a) } else { NOTHING }
+                m.enter(i.b, m.get(i.c), p, around, m.pc + 1 + j.d, j.c == 1, j.d)
+            }
+            DO_CALL_PARAM => {
+                let j = m.c.ins[m.pc.to_u64()]
+                let f = m.regs[(m.outer(i.b) + FRAME + i.d).to_u64()]
+                let plain = j.op != DO_ARGUMENT
+                let p = if !plain && j.c == 1 { m.get(j.a) } else { NOTHING }
+                m.enter(f.size, m.get(i.c), p, f.at.to_u32(), m.pc + (if plain { 0 } else { 1 }), !plain && j.c == 1, 0)
+            }
+            DO_RETURN => {
+                let v = m.get(i.a)
+                let p = if i.b != 0 { m.get(i.b) } else { NOTHING }
+                let r = m.regs[m.frame.to_u64()]
+                let left = m.frame
+                m.frame = r.size
+                m.pc = r.at.to_u32()
+                // The call says where the result goes; its arguments lie between.
+                let k = m.pc - 1
+                while m.c.ins[k.to_u64()].op == DO_ARGUMENT { k -= 1 }
+                let call = m.c.ins[k.to_u64()]
+                m.set(call.a, v)
+                let j = m.c.ins[(k + 1).to_u64()]
+                if j.op == DO_ARGUMENT && j.c == 1 { m.set(j.b, p) }
+                m.top = left
+            }
+            DO_EMIT => return Outcome.Output { v: m.get(i.a) },
+            DO_COLLECT => {
+                let from = m.h.open()
+                let v = m.h.list_since(from)
+                m.set(i.a, v)
+                m.set(i.c, Val { kind: RAW, size: m.keeps.len().to_u32(), at: m.forks.len() })
+                m.push_fork(K_PLAIN, i.b, 0)
+                m.keeps.push(m.h.mark())
+            }
+            DO_ADD => {
+                let v = m.get(i.b)
+                if v.kind <= NUMBER {
+                    // Nothing else that was made on the way here is needed.
+                    let mark = m.forks[m.forks.len() - 1].mark
+                    let k = m.keeps[m.keeps.len() - 1]
+                    m.h.release(Mark { text: std.num.max(mark.text, k.text), cells: std.num.max(mark.cells, k.cells) })
+                }
+                let l = m.h.push(m.get(i.a), v)
+                m.set(i.a, l)
+                m.settle(l, m.get(i.c).size)
+                if !m.back() { return .Done }
+            }
+            DO_COLLECTED => (),
+            DO_OWN => {
+                let v = m.get(i.a)
+                let k = m.get(i.b).at
+                if v.kind >= LIST {
+                    let at = if v.kind == LIST { v.at >> 32 } else { v.at }
+                    let ours = m.forks.len() == k + 1 && (k == 0 || at >= m.forks[k - 1].mark.cells || (m.taken == at + 1 && m.taken_forks == k))
+                    if !ours { m.h.share_far(v) }
+                }
+            }
+            DO_KEEP => {
+                m.set(i.a, Val { kind: RAW, size: m.keeps.len().to_u32(), at: m.forks.len() })
+                m.push_fork(K_PLAIN, i.b, 0)
+                m.keeps.push(m.h.mark())
+            }
+            DO_TAKE => {
+                let v = m.get(i.b)
+                m.set(i.a, v)
+                m.set(i.b, NOTHING)
+                if v.kind >= LIST {
+                    m.taken = (if v.kind == LIST { v.at >> 32 } else { v.at }) + 1
+                    m.taken_forks = m.forks.len()
+                }
+            }
+            DO_PUT => {
+                let v = m.get(i.b)
+                if i.c == 1 { m.h.share(v) }
+                m.set(i.a, v)
+                m.settle(v, m.get(i.d).size)
+                if i.c == 0 { if !m.back() { return .Done } }
+            }
+            DO_TRY => m.push_fork(K_TRY, i.b, i.a),
+            DO_TRIED => {
+                // Finds the try again: it is the last one in this frame for that place.
+                let k = m.forks.len()
+                let found = false
+                while k > 0 && !found {
+                    k -= 1
+                    let f = m.forks[k]
+                    found = f.kind == K_TRY && f.slot == i.a && f.frame == m.frame
+                }
+                if !found { () } else if k + 1 == m.forks.len() { m.forks.truncate(k) } else { m.push_fork(K_TRIED, 0, k.to_u32()) }
+            }
+            DO_LABEL => m.set(i.a, Val { kind: RAW, size: m.keeps.len().to_u32(), at: m.forks.len() }),
+            DO_BREAK => {
+                let v = m.regs[(m.outer(i.b) + i.c).to_u64()]
+                m.forks.truncate(v.at)
+                if !m.back() { return .Done }
+            }
+            DO_CUT => {
+                let v = m.get(i.a)
+                m.forks.truncate(v.at)
+                m.keeps.truncate(v.size.to_u64())
+            }
+            DO_COUNT => {
+                let v = m.get(i.a)
+                let x = f64.from_bits(v.at)
+                if i.c == 1 {
+                    if x >= 1.0 {
+                        m.set(i.a, number(x - 1.0))
+                        if !m.back() { return .Done }
+                    }
+                } else {
+                    m.set(i.a, number(x - 1.0))
+                    if x - 1.0 <= 0.0 {
+                        let v = m.get(i.b)
+                        m.forks.truncate(v.at)
+                        m.keeps.truncate(v.size.to_u64())
+                    }
+                }
+            }
+            DO_NATIVE => {
+                let answer = m.native(i)
+                if m.halt { return Outcome.Halt { status: m.halt_status } }
+                match answer {
+                    .Good { v } => m.set(i.a, v),
+                    .Bad { v } => { bad = .Some(v) }
+                }
+            }
+            DO_OBJECT => {
+                let own: Vec<Val> = []
+                for k in 0..i.d { own.push(m.get(i.b + k)) }
+                for k in 0..own.len() { if k % 2 == 1 { m.h.share(own[k]) } }
+                let v = m.h.object_of(own)
+                m.set(i.a, v)
+            }
+            DO_KEY => {
+                let v = m.get(i.a)
+                if v.kind != TEXT { bad = .Some(m.h.complaint_both("Cannot use ", v, " as object key")) }
+            }
+            DO_STRING => {
+                let name = if i.c == NONE { NOTHING } else { m.get(i.c) }
+                let parts = Vec.new<Val>()
+                for k in 0..i.d { parts.push(m.get(i.b + k)) }
+                match m.h.text_of_parts(parts, name) {
+                    .Good { v } => m.set(i.a, v),
+                    .Bad { v } => { bad = .Some(v) }
+                }
+            }
+            DO_RANGE => {
+                let (x, y, z) = (m.get(i.b), m.get(i.b + 1), m.get(i.b + 2))
+                if x.kind != NUMBER && x.kind != PLAIN || y.kind != NUMBER && y.kind != PLAIN || z.kind != NUMBER && z.kind != PLAIN { bad = .Some(m.h.text_of(b"Range bounds must be numeric")) } else {
+                    let (a, b, s) = (m.h.float(x), m.h.float(y), m.h.float(z))
+                    if (s > 0.0 && a < b) || (s < 0.0 && a > b) {
+                        // The next one is ready in the first place.
+                        m.set(i.b, number(a + s))
+                        m.push_fork(K_PLAIN, m.pc - 1, 0)
+                        m.set(i.a, number(a))
+                    } else if !m.back() { return .Done }
+                }
+            }
+            DO_PATH => {
+                let p = m.step(m.get(i.b), m.get(i.c))
+                m.set(i.a, p)
+            }
+            DO_PATH_SLICE => {
+                let key = slice_key(mut m.h, m.get(i.c), m.get(i.c + 1))
+                let p = m.step(m.get(i.b), key)
+                m.set(i.a, p)
+            }
+            DO_NO_PATH => {
+                let p = m.path_of_value(m.get(i.b), m.get(i.c), m.get(i.d))
+                m.set(i.a, p)
+            }
+            DO_CHECK_PATH => {
+                if m.get(i.b).kind == LOST {
+                    let key = if i.c == 1 { m.get(i.d) } else if i.c == 3 { slice_key(mut m.h, m.get(i.d), m.get(i.d + 1)) } else { NOTHING }
+                    bad = .Some(m.h.path_complaint(m.get(i.a), key, i.c))
+                }
+            }
+            DO_PATH_LIST => {
+                let v = m.path_list(m.get(i.b))
+                m.set(i.a, v)
+            }
+            DO_SET_PATH => {
+                let keys = m.keys_of(m.get(i.c))
+                let v = m.get(i.b)
+                m.guard(v)
+                match m.h.set_path(v, keys, m.get(i.d)) {
+                    .Good { v: w } => {
+                        // What was changed in place is still what a fold took.
+                        m.set(i.a, w)
+                        if w.kind >= LIST && m.taken != 0 && m.taken_forks == m.forks.len() { m.taken = (if w.kind == LIST { w.at >> 32 } else { w.at }) + 1 }
+                    }
+                    .Bad { v: e } => { bad = .Some(e) }
+                }
+            }
+            DO_GET_PATH | DO_TAKE_PATH => {
+                let keys = m.keys_of(m.get(i.c))
+                match m.h.get_path(m.get(i.b), keys) {
+                    .Good { v } => {
+                        m.h.share(v)
+                        m.set(i.a, v)
+                    }
+                    .Bad { v } => { bad = .Some(v) }
+                }
+            }
+            DO_PATH_JOIN => {
+                let l = m.get(i.c)
+                if l.kind != LIST { bad = .Some(m.h.text_of(b"Path must be specified as an array")) } else {
+                    let keys: Vec<Val> = []
+                    for k in 0..l.size.to_u64() { keys.push(m.h.item(l, k)) }
+                    match m.h.get_path(m.get(i.d), keys) {
+                        .Good { v } => {
+                            m.h.share(v)
+                            let p = m.get(i.b)
+                            for k in keys { p = m.step(p, k) }
+                            m.set(i.a, p)
+                            m.set(i.a + 1, v)
+                        }
+                        .Bad { v } => { bad = .Some(v) }
+                    }
+                }
+            }
+            DO_FAIL => { bad = .Some(m.get(i.b)) }
+            DO_STATE => {
+                let v = m.environment()
+                m.set(i.a, v)
+            }
+            _ => (),
+        }
+        if bad is .Some(v) { if !m.raise(v) { return Outcome.Failed { v } } }
+    }
+    .Done
+}
+
+/// The keys of a path, first to last.
+fn Vm.keys_of(m: Vm, p: Val) -> Vec<Val> {
+    let keys: Vec<Val> = []
+    let q = p
+    while q.kind == STEP {
+        keys.push(m.h.cells[q.at + 1])
+        q = m.h.cells[q.at]
+    }
+    let n = keys.len()
+    for k in 0..n / 2 {
+        let x = keys[k]
+        keys[k] = keys[n - 1 - k]
+        keys[n - 1 - k] = x
+    }
+    keys
+}
+
+/// Keeps what was put away: nothing that it needs may be freed on the way back. `from` is the first collection that is concerned.
+fn Vm.settle(mut m: Vm, v: Val, from: u32) {
+    if v.kind <= NUMBER { return }
+    let mark = m.h.mark()
+    for k in from.to_u64()..m.keeps.len() { m.keeps[k] = mark }
+}

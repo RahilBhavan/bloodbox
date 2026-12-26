@@ -1,0 +1,1237 @@
+/// Regular expressions as the original understands them: Perl's syntax with names, on characters.
+///
+/// A pattern becomes a small program, and matching tries its ways one after the other, going back when one fails.
+namespace jq
+
+// Instructions of a pattern.
+/// The character `a`.
+const R_CHAR: u8 = 0
+/// One of the ranges a up to b. c: 1 for none of them.
+const R_SET: u8 = 1
+/// Any character, and any but a line end.
+const R_ALL: u8 = 2
+const R_ANY: u8 = 3
+/// Goes on at a, and at b if that fails.
+const R_SPLIT: u8 = 4
+const R_JUMP: u8 = 5
+/// Notes the place in slot a.
+const R_SAVE: u8 = 6
+/// A place of kind a.
+const R_PLACE: u8 = 7
+/// What group a matched (b: ignoring case).
+const R_BACK: u8 = 8
+/// Something that has to be there or not: a: 0 ahead, 1 not ahead, 2 behind, 3 not behind, 4 taken whole. b: where to go on.
+const R_LOOK: u8 = 9
+const R_END: u8 = 10
+/// Fails if nothing was matched since slot a was noted.
+const R_MOVED: u8 = 11
+const R_CALL: u8 = 12
+const R_RETURN: u8 = 13
+/// The match begins here.
+const R_KEEP: u8 = 14
+const R_FAIL: u8 = 15
+
+const P_START: u32 = 0
+const P_END: u32 = 1
+const P_LAST: u32 = 2
+const P_LINE: u32 = 3
+const P_LINE_END: u32 = 4
+const P_WORD: u32 = 5
+const P_INSIDE: u32 = 6
+
+@derive(Copy)
+struct Rule { op: u8, a: u32, b: u32, c: u32 }
+
+struct Pattern {
+    rules: Vec<Rule> = []
+    ranges: Vec<kit.Range> = []
+    /// The names of the groups; empty for those without one.
+    names: Vec<std.bytes.Bytes> = []
+    slots: u32 = 0
+    longest: bool = false
+    never_empty: bool = false
+    /// Bytes that a match has to begin with, or none if that isn't known.
+    first: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+struct BadPattern { why: std.bytes.Bytes }
+
+@derive(Copy)
+struct Ways { fold: bool, dot: bool, lines: bool, free: bool }
+
+struct Reading {
+    text: std.bytes.Bytes
+    at: u64 = 0
+    p: Pattern = Pattern {}
+    /// Where groups begin in the rules, for calls, and calls that wait for a name.
+    begins: Vec<u32> = []
+    calls: Vec<(u32, std.bytes.Bytes)> = []
+    depth: u64 = 0
+    /// How many characters what was read last can match, and whether it is in a look-behind: 1, or 2 if that is negative.
+    low: u32 = 0
+    high: u32 = 0
+    behind: u8 = 0
+    folds: Vec<(u64, u64, u64, i64)> = []
+}
+
+const BEHIND: str = "invalid pattern in look-behind"
+
+fn Reading.bad(r: Reading, why: str) fails { BadPattern } {
+    let m = std.bytes.Bytes.new()
+    m.push_str(why)
+    fail BadPattern { why: m }
+}
+
+fn Reading.bad_name(r: Reading, a: str, name: [u8], b: str) fails { BadPattern } { fail BadPattern { why: joined([std.bytes.of_str(a), name, std.bytes.of_str(b)]) } }
+
+fn Reading.put(mut r: Reading, op: u8, a: u32, b: u32, c: u32) -> u32 {
+    r.p.rules.push(Rule { op, a, b, c })
+    (r.p.rules.len() - 1).to_u32()
+}
+
+fn Reading.here(r: Reading) -> u32 { r.p.rules.len().to_u32() }
+
+fn Reading.left(r: Reading) -> bool { r.at < r.text.len() }
+
+fn Reading.next(mut r: Reading) -> u32 {
+    let (c, n) = decode(r.text.view_range(r.at, r.text.len()))
+    r.at += n
+    c
+}
+
+fn Reading.sees(r: Reading, t: str) -> bool { std.bytes.starts_with(r.text.view_range(r.at, r.text.len()), std.bytes.of_str(t)) }
+
+/// Moves the rules from `from` on up by one, to put `rule` before them.
+fn Reading.insert(mut r: Reading, from: u32, rule: Rule) {
+    r.p.rules.push(rule)
+    let k = r.p.rules.len() - 1
+    while k > from.to_u64() {
+        r.p.rules[k] = moved(r.p.rules[k - 1], from, 1)
+        k -= 1
+    }
+    r.p.rules[from.to_u64()] = rule
+}
+
+/// A rule after everything from `from` on went `by` places further.
+fn moved(x: Rule, from: u32, by: u32) -> Rule {
+    let y = x
+    if x.op == R_SPLIT || x.op == R_JUMP { if x.a >= from { y.a += by } }
+    if x.op == R_SPLIT || x.op == R_LOOK { if x.b >= from { y.b += by } }
+    y
+}
+
+/// Alternatives up to the end or a closing parenthesis.
+fn Reading.ways(mut r: Reading, given: Ways) fails { BadPattern } {
+    r.depth += 1
+    if r.depth > 200 { r.bad("too deep nest level")? }
+    let w = given
+    let from = r.here()
+    r.row(mut w)?
+    let (low, high) = (r.low, r.high)
+    let ends: Vec<u32> = []
+    let start = from
+    while r.left() && r.text.byte(r.at) == '|' {
+        r.at += 1
+        r.insert(start, Rule { op: R_SPLIT, a: start + 1, b: 0, c: 0 })
+        ends.push(r.put(R_JUMP, 0, 0, 0))
+        let to = r.here()
+        r.p.rules[start.to_u64()].b = to
+        start = to
+        r.row(mut w)?
+        // Behind, all have to be of one length, or empty.
+        if r.behind > 0 && (r.low != low || r.high != high) && r.high != 0 && high != 0 { r.bad(BEHIND)? }
+        low = std.num.min(low, r.low)
+        high = std.num.max(high, r.high)
+    }
+    r.low = low
+    r.high = high
+    let to = r.here()
+    for k in ends { r.p.rules[k.to_u64()].a = to }
+    r.depth -= 1
+}
+
+/// One alternative. Options that are set in it hold up to its end.
+fn Reading.row(mut r: Reading, mut w: Ways) fails { BadPattern } {
+    let (low, high) = (0u32, 0u32)
+    while r.left() {
+        let c = r.text.byte(r.at)
+        if c == '|' || c == ')' { break }
+        if w.free {
+            if is_blank_code(c) {
+                r.at += 1
+                continue
+            }
+            if c == '#' {
+                while r.left() && r.text.byte(r.at) != '\n' { r.at += 1 }
+                continue
+            }
+        }
+        if r.sees("(?#") {
+            while r.left() && r.text.byte(r.at) != ')' { r.at += 1 }
+            if !r.left() { r.bad("end pattern in group")? }
+            r.at += 1
+            continue
+        }
+        let from = r.here()
+        let groups = r.p.names.len()
+        r.low = 1
+        r.high = 1
+        let kind = r.atom(mut w)?
+        if kind != 0 {
+            r.low = 0
+            r.high = 0
+        }
+        r.repeats(from, kind, w, r.p.names.len() > groups)?
+        // Behind, only the first thing can be of several lengths.
+        if r.behind > 0 && r.low != r.high && high != 0 { r.bad(BEHIND)? }
+        low += std.num.min(r.low, 100000)
+        high = if high == NONE || r.high == NONE { NONE } else { high + r.high }
+    }
+    r.low = low
+    r.high = high
+}
+
+/// How often something is repeated.
+@derive(Copy)
+struct Often { low: u32, high: u32, lazy: bool, whole: bool }
+
+/// Which of the six simple signs this is: `?`, `*`, `+` and their lazy ones, or 6.
+fn Often.sort(o: Often) -> u64 {
+    if o.whole { return 6 }
+    let k: u64 = if o.low == 0 && o.high == 1 { 0 } else if o.low == 0 && o.high == NONE { 1 } else if o.low == 1 && o.high == NONE { 2 } else { return 6 }
+    if o.lazy { k + 3 } else { k }
+}
+
+/// What a simple sign becomes when another follows it: a sign, 6 for both, 7 for `(?:x+)??` and 8 for `(?:x+?)?`.
+const TOGETHER: [[u8; 6]; 6] = [[0, 1, 1, 3, 4, 6], [1, 1, 1, 7, 7, 1], [1, 1, 2, 6, 7, 2], [3, 4, 4, 3, 4, 4], [4, 4, 4, 4, 4, 4], [6, 8, 5, 4, 4, 5]]
+
+fn often_of(k: u8) -> Often { Often { low: if k % 3 == 2 { 1 } else { 0 }, high: if k % 3 == 0 { 1 } else { NONE }, lazy: k >= 3, whole: false } }
+
+/// What can follow an atom. `kind`: 0 can be repeated, 1 can't, 2 there is nothing to repeat. `groups` says that it holds a group.
+fn Reading.repeats(mut r: Reading, from: u32, kind: u8, w: Ways, groups: bool) fails { BadPattern } {
+    let all: Vec<Often> = []
+    loop {
+        while w.free && r.left() && is_blank_code(r.text.byte(r.at)) { r.at += 1 }
+        let .Some(o) = r.often()? else { break }
+        if kind == 1 { r.bad("target of repeat operator is invalid")? }
+        if kind == 2 { r.bad("target of repeat operator is not specified")? }
+        if r.behind > 0 && (o.whole || (groups && o.low != o.high)) { r.bad(BEHIND)? }
+        let n = all.len()
+        if n > 0 && all[n - 1].sort() < 6 && o.sort() < 6 {
+            let t = TOGETHER[all[n - 1].sort()][o.sort()]
+            if t < 6 {
+                all[n - 1] = often_of(t)
+                continue
+            }
+            if t > 6 {
+                all[n - 1] = often_of(if t == 7 { 2 } else { 5 })
+                all.push(often_of(if t == 7 { 3 } else { 0 }))
+                continue
+            }
+        }
+        all.push(o)
+    }
+    for o in all {
+        r.low = std.num.min(r.low, 1000) * std.num.min(o.low, 100000)
+        r.high = if r.high == 0 || o.high == 0 { 0 } else if r.high == NONE || o.high == NONE { NONE } else { std.num.min(r.high, 1000) * o.high }
+        r.repeat(from, o.low, o.high, o.lazy)?
+        if o.whole {
+            r.insert(from, Rule { op: R_LOOK, a: 4, b: 0, c: 0 })
+            r.put(R_END, 0, 0, 0)
+            r.p.rules[from.to_u64()].b = r.here()
+        }
+    }
+}
+
+/// Reads one repeat sign, if there is one.
+fn Reading.often(mut r: Reading) -> Option<Often> fails { BadPattern } {
+    if !r.left() { return .None }
+    let (low, high) = (0u32, NONE)
+    let c = r.text.byte(r.at)
+    if c == '*' { r.at += 1 } else if c == '+' {
+        low = 1
+        r.at += 1
+    } else if c == '?' {
+        high = 1
+        r.at += 1
+    } else if c == '{' {
+        let old = r.at
+        r.at += 1
+        let a = r.count()?
+        if a == NONE {
+            r.at = old
+            return .None
+        }
+        low = a
+        high = a
+        if r.left() && r.text.byte(r.at) == ',' {
+            r.at += 1
+            high = r.count()?
+        }
+        if !r.left() || r.text.byte(r.at) != '}' {
+            r.at = old
+            return .None
+        }
+        r.at += 1
+        if high != NONE && high < low { r.bad("upper is smaller than lower in repeat range")? }
+    } else { return .None }
+    let lazy = r.left() && r.text.byte(r.at) == '?'
+    let whole = r.left() && r.text.byte(r.at) == '+'
+    if lazy || whole { r.at += 1 }
+    .Some(Often { low, high, lazy, whole })
+}
+
+fn Reading.count(mut r: Reading) -> u32 fails { BadPattern } {
+    let x: u32 = NONE
+    while r.left() && is_digit(r.text.byte(r.at)) {
+        x = (if x == NONE { 0 } else { x }) * 10 + (r.text.byte(r.at) - '0').to_u32()
+        if x > 100000 { r.bad("too big number for repeat range")? }
+        r.at += 1
+    }
+    x
+}
+
+/// Repeats the rules from `from` on.
+fn Reading.repeat(mut r: Reading, from: u32, low: u32, high: u32, lazy: bool) fails { BadPattern } {
+    let size = r.here() - from
+    let body: Vec<Rule> = []
+    for k in from.to_u64()..r.p.rules.len() { body.push(r.p.rules[k]) }
+    r.p.rules.truncate(from.to_u64())
+    let total = if high == NONE { low + 1 } else { high }
+    if total.to_u64() * size.to_u64() > 2000000 { r.bad("too big number for repeat range")? }
+    for _ in 0..low { r.again(body, from) }
+    if high == NONE {
+        // Around and around, as long as something is matched.
+        let slot = r.p.slots
+        r.p.slots += 1
+        let top = r.put(R_SPLIT, 0, 0, 0)
+        r.put(R_SAVE, slot | CONSTANT, 0, 0)
+        r.again(body, from)
+        r.put(R_MOVED, slot | CONSTANT, 0, 0)
+        r.put(R_JUMP, top, 0, 0)
+        let end = r.here()
+        r.p.rules[top.to_u64()] = if lazy { Rule { op: R_SPLIT, a: end, b: top + 1, c: 0 } } else { Rule { op: R_SPLIT, a: top + 1, b: end, c: 0 } }
+        return
+    }
+    let splits: Vec<u32> = []
+    for _ in low..high {
+        splits.push(r.put(R_SPLIT, 0, 0, 0))
+        r.again(body, from)
+    }
+    let end = r.here()
+    for k in splits { r.p.rules[k.to_u64()] = if lazy { Rule { op: R_SPLIT, a: end, b: k + 1, c: 0 } } else { Rule { op: R_SPLIT, a: k + 1, b: end, c: 0 } } }
+}
+
+/// Adds rules that were made for place `from`.
+fn Reading.again(mut r: Reading, body: [Rule], from: u32) {
+    let by = r.here() - from
+    for x in body { r.p.rules.push(moved(x, from, by)) }
+}
+
+/// Reads one thing. Returns whether it can be repeated, as `repeats` wants it.
+fn Reading.atom(mut r: Reading, mut w: Ways) -> u8 fails { BadPattern } {
+    let c = r.next()
+    match c {
+        40 => return r.group(mut w)?,
+        91 => {
+            r.class(w)?
+            return 0
+        }
+        46 => {
+            r.put(if w.dot { R_ALL } else { R_ANY }, 0, 0, 0)
+            return 0
+        }
+        94 => {
+            r.put(R_PLACE, if w.lines { P_LINE } else { P_START }, 0, 0)
+            return 1
+        }
+        36 => {
+            if r.behind > 0 { r.bad(BEHIND)? }
+            r.put(R_PLACE, if w.lines { P_LINE_END } else { P_LAST }, 0, 0)
+            return 1
+        }
+        42 | 43 | 63 => r.bad("target of repeat operator is not specified")?,
+        92 => return r.escape(w)?,
+        _ => (),
+    }
+    r.letter(c, w)
+    0
+}
+
+/// The character `c`, in any case if that is asked for.
+fn Reading.letter(mut r: Reading, c: u32, w: Ways) {
+    if !w.fold {
+        r.put(R_CHAR, c, 0, 0)
+        return
+    }
+    // Two letters `s` are the same as the sharp one.
+    let set: Vec<kit.Range> = []
+    set.push(kit.Range { lo: c.to_u64(), hi: c.to_u64() })
+    r.widen(mut set)
+    let sharp = c == 0xDF || c == 0x1E9E
+    if (c | 32) == 's' && r.left() && (r.text.byte(r.at) | 32) == 's' {
+        r.at += 1
+        sharp = true
+    }
+    if !sharp {
+        if set.len() == 1 { r.put(R_CHAR, c, 0, 0) } else { r.set(set, false) }
+        return
+    }
+    let split = r.put(R_SPLIT, 0, 0, 0)
+    r.p.rules[split.to_u64()].a = split + 1
+    for _ in 0..2u32 {
+        let s: Vec<kit.Range> = []
+        for x in [83u64, 115, 383] { s.push(kit.Range { lo: x, hi: x }) }
+        r.set(s, false)
+    }
+    let jump = r.put(R_JUMP, 0, 0, 0)
+    r.p.rules[split.to_u64()].b = r.here()
+    let s: Vec<kit.Range> = []
+    for x in [0xDFu64, 0x1E9E] { s.push(kit.Range { lo: x, hi: x }) }
+    r.set(s, false)
+    r.p.rules[jump.to_u64()].a = r.here()
+}
+
+fn Reading.set(mut r: Reading, set: [kit.Range], not: bool) {
+    let from = r.p.ranges.len().to_u32()
+    for x in set { r.p.ranges.push(x) }
+    let _ = r.put(R_SET, from, r.p.ranges.len().to_u32(), if not { 1 } else { 0 })
+}
+
+/// Adds the other cases of what is in `set`.
+fn Reading.widen(mut r: Reading, mut set: Vec<kit.Range>) {
+    if r.folds.is_empty() { r.folds = kit.case_folds() }
+    let from: u64 = 0
+    for _ in 0..3 {
+        let upto = set.len()
+        for k in from..upto {
+            let x = set[k]
+            for (first, last, step, off) in r.folds {
+                if last < x.lo || first > x.hi { continue }
+                let lo = std.num.max(first, x.lo)
+                let hi = std.num.min(last, x.hi)
+                if step == 2 {
+                    let c = lo + (lo - first) % 2
+                    while c <= hi {
+                        let other = (c.to_i64() + off).to_u64()
+                        if !kit.holds_char(set, other) { set.push(kit.Range { lo: other, hi: other }) }
+                        c += 2
+                    }
+                } else {
+                    let y = kit.Range { lo: (lo.to_i64() + off).to_u64(), hi: (hi.to_i64() + off).to_u64() }
+                    if !(y.lo == y.hi && kit.holds_char(set, y.lo)) { set.push(y) }
+                }
+            }
+        }
+        from = upto
+    }
+}
+
+/// What comes after an opening parenthesis.
+fn Reading.group(mut r: Reading, mut w: Ways) -> u8 fails { BadPattern } {
+    if !r.sees("?") {
+        r.inside(std.bytes.Bytes.new(), w)?
+        return 0
+    }
+    r.at += 1
+    if !r.left() { r.bad("end pattern in group")? }
+    let c = r.text.byte(r.at)
+    r.at += 1
+    let next: u8 = if r.left() { r.text.byte(r.at) } else { 0 }
+    if c == ':' {
+        r.ways(w)?
+        r.close()?
+        return 0
+    }
+    if c == '=' || c == '!' || c == '>' || (c == '<' && (next == '=' || next == '!')) {
+        let kind: u32 = if c == '=' { 0 } else if c == '!' { 1 } else if c == '>' { 4 } else if next == '=' { 2 } else { 3 }
+        if c == '<' { r.at += 1 }
+        if r.behind > 0 && (kind <= 1 || (kind == 3 && r.behind == 1)) { r.bad(BEHIND)? }
+        let old = r.behind
+        if kind == 2 || kind == 3 { r.behind = std.num.max(old, if kind == 2 { 1 } else { 2 }) }
+        let look = r.put(R_LOOK, kind, 0, 0)
+        r.ways(w)?
+        r.behind = old
+        r.close()?
+        r.put(R_END, 0, 0, 0)
+        r.p.rules[look.to_u64()].b = r.here()
+        return if c == '>' { 0 } else { 1 }
+    }
+    if c == '<' || c == 39 {
+        let end: u8 = if c == '<' { '>' } else { 39 }
+        let stop = std.bytes.find_byte(r.text, r.at, r.text.len(), end)
+        let name = std.bytes.Bytes.new()
+        name.push_bytes(r.text.view_range(r.at, stop))
+        if stop == r.text.len() { r.bad_name("invalid group name <", name, ">")? }
+        if name.is_empty() { r.bad("group name is empty")? }
+        if is_digit(name.byte(0)) || std.bytes.find_byte(name, 0, name.len(), '-') < name.len() || std.bytes.find_byte(name, 0, name.len(), ' ') < name.len() { r.bad_name("invalid group name <", name, ">")? }
+        r.at = stop + 1
+        r.inside(name, w)?
+        return 0
+    }
+    // Options: for the rest of what is around them, or for a part of its own.
+    r.at -= 1
+    let on = true
+    let new = w
+    loop {
+        if !r.left() { r.bad("end pattern in group")? }
+        let o = r.text.byte(r.at)
+        r.at += 1
+        match o {
+            '-' => { on = false }
+            'i' => { new.fold = on }
+            'x' => { new.free = on }
+            's' => { new.dot = on }
+            'm' => { new.lines = on }
+            ')' => {
+                w = new
+                return 2
+            }
+            ':' => {
+                r.ways(new)?
+                r.close()?
+                return 0
+            }
+            _ => r.bad("undefined group option")?,
+        }
+    }
+    0
+}
+
+fn Reading.close(mut r: Reading) fails { BadPattern } {
+    if !r.left() { r.bad("end pattern with unmatched parenthesis")? }
+    r.at += 1
+}
+
+fn Reading.inside(mut r: Reading, move name: std.bytes.Bytes, w: Ways) fails { BadPattern } {
+    if r.behind == 2 { r.bad(BEHIND)? }
+    let k = r.p.names.len().to_u32()
+    r.p.names.push(name)
+    r.begins.push(r.here())
+    r.put(R_SAVE, 2 * k + 2, 0, 0)
+    r.ways(w)?
+    r.close()?
+    r.put(R_SAVE, 2 * k + 3, 0, 0)
+    let _ = r.put(R_RETURN, k, 0, 0)
+}
+
+/// Adds the ranges of `d`, `s`, `w` or `h`.
+fn add_class(kind: u8, mut set: Vec<kit.Range>) {
+    match kind {
+        'd' => { let _ = kit.add_property(b"\\d", mut set) }
+        's' => { let _ = kit.add_property(b"\\s", mut set) }
+        'w' => { let _ = kit.add_property(b"\\w", mut set) }
+        _ => { for (a, b) in [(48u64, 57u64), (65, 70), (97, 102)] { set.push(kit.Range { lo: a, hi: b }) } }
+    }
+}
+
+/// Everything that is not in `set`.
+fn others(mut set: Vec<kit.Range>) {
+    std.slice.sort_by(mut set, |a, b| a.lo.cmp(b.lo))
+    let out: Vec<kit.Range> = []
+    let next: u64 = 0
+    for x in set {
+        if x.lo > next { out.push(kit.Range { lo: next, hi: x.lo - 1 }) }
+        next = std.num.max(next, x.hi + 1)
+    }
+    if next <= 0x10FFFF { out.push(kit.Range { lo: next, hi: 0x10FFFF }) }
+    set = out
+}
+
+/// `\p{...}` after the `p` or `P`.
+fn Reading.property(mut r: Reading, not: bool, mut set: Vec<kit.Range>) fails { BadPattern } {
+    if !r.sees("{") { return }
+    let stop = std.bytes.find_byte(r.text, r.at, r.text.len(), '}')
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(r.text.view_range(r.at + 1, stop))
+    if stop == r.text.len() { r.bad_name("invalid character property name {", own, "}")? }
+    r.at = stop + 1
+    let turned = not
+    let name = std.bytes.Bytes.new()
+    for c in own.view_of() {
+        if c == '^' && name.is_empty() { turned = !turned } else if c != ' ' && c != '_' && c != '-' { name.push_byte(lower(c)) }
+    }
+    let part: Vec<kit.Range> = []
+    let n = name.view_of()
+    if n == b"alnum"[..] {
+        let _ = kit.add_property(b"alphabetic", mut part)
+        let _ = kit.add_property(b"\\d", mut part)
+    } else if n == b"alpha"[..] { let _ = kit.add_property(b"alphabetic", mut part) } else if n == b"digit"[..] { add_class('d', mut part) } else if n == b"space"[..] { add_class('s', mut part) } else if n == b"word"[..] { add_class('w', mut part) } else if n == b"upper"[..] { let _ = kit.add_property(b"uppercase", mut part) } else if n == b"lower"[..] { let _ = kit.add_property(b"lowercase", mut part) } else if n == b"punct"[..] { posix_punct(mut part) } else if n == b"any"[..] { part.push(kit.Range { lo: 0, hi: 0x10FFFF }) } else if n == b"ascii"[..] { part.push(kit.Range { lo: 0, hi: 127 }) } else if n == b"xdigit"[..] { add_class('h', mut part) } else if n == b"cntrl"[..] {
+        part.push(kit.Range { lo: 0, hi: 31 })
+        part.push(kit.Range { lo: 127, hi: 159 })
+    } else if n == b"blank"[..] {
+        part.push(kit.Range { lo: 9, hi: 9 })
+        let _ = kit.add_property(b"zs", mut part)
+    } else if !kit.add_property(n, mut part) { r.bad_name("invalid character property name {", own, "}")? }
+    if turned { others(mut part) }
+    for x in part { set.push(x) }
+}
+
+fn posix_punct(mut set: Vec<kit.Range>) {
+    let _ = kit.add_property(b"p", mut set)
+    for c in b"$+<=>^`|~" { set.push(kit.Range { lo: c.to_u64(), hi: c.to_u64() }) }
+}
+
+/// A character after a backslash that stands for itself or a code. `inside` a class, `\b` is a backspace.
+fn Reading.code(mut r: Reading, c: u32, inside: bool) -> u32 {
+    match c {
+        116 => 9,
+        110 => 10,
+        114 => 13,
+        102 => 12,
+        118 => 11,
+        97 => 7,
+        101 => 27,
+        98 => if inside { 8 } else { c },
+        99 => if r.left() { r.next() & 31 } else { c },
+        120 => {
+            let x: u32 = 0
+            if r.sees("{") {
+                let k = r.at + 1
+                while k < r.text.len() && hex_of(r.text.byte(k)) < 16 && x < 0x1000000 {
+                    x = x * 16 + hex_of(r.text.byte(k))
+                    k += 1
+                }
+                if k < r.text.len() && r.text.byte(k) == '}' && k > r.at + 1 {
+                    r.at = k + 1
+                    return x
+                }
+                return c
+            }
+            let n: u32 = 0
+            while n < 2 && r.left() && hex_of(r.text.byte(r.at)) < 16 {
+                x = x * 16 + hex_of(r.text.byte(r.at))
+                r.at += 1
+                n += 1
+            }
+            x
+        }
+        48 => {
+            let x: u32 = 0
+            let n: u32 = 0
+            while n < 2 && r.left() && r.text.byte(r.at) >= '0' && r.text.byte(r.at) <= '7' {
+                x = x * 8 + (r.text.byte(r.at) - '0').to_u32()
+                r.at += 1
+                n += 1
+            }
+            x
+        }
+        _ => c,
+    }
+}
+
+fn hex_of(c: u8) -> u32 {
+    let l = lower(c)
+    if is_digit(c) { (c - '0').to_u32() } else if l >= 'a' && l <= 'f' { (l - 'a').to_u32() + 10 } else { 99 }
+}
+
+fn Reading.escape(mut r: Reading, w: Ways) -> u8 fails { BadPattern } {
+    if !r.left() { r.bad("end pattern at escape")? }
+    let c = r.next()
+    let small = c | 32
+    if c == 'A' || c == 'z' || c == 'Z' || c == 'b' || c == 'B' || c == 'G' {
+        if r.behind > 0 && (c == 'z' || c == 'Z') { r.bad(BEHIND)? }
+        r.put(R_PLACE, match c {
+            65 => P_START,
+            122 => P_END,
+            90 => P_LAST,
+            98 => P_WORD,
+            66 => P_INSIDE,
+            _ => P_START,
+        }, 0, 0)
+        return 1
+    }
+    if small == 'd' || small == 's' || small == 'w' {
+        let set: Vec<kit.Range> = []
+        add_class(small.to_u8(), mut set)
+        r.set(set, c < 97)
+        return 0
+    }
+    if small == 'p' && r.sees("{") {
+        let set: Vec<kit.Range> = []
+        r.property(c == 'P', mut set)?
+        r.set(set, false)
+        return 0
+    }
+    match c {
+        78 => {
+            r.put(R_ANY, 0, 0, 0)
+            return 0
+        }
+        79 => {
+            r.put(R_ALL, 0, 0, 0)
+            return 0
+        }
+        75 => {
+            r.put(R_KEEP, 0, 0, 0)
+            return 1
+        }
+        82 => {
+            // A line end, two characters of which count as one.
+            if r.behind > 0 { r.bad(BEHIND)? }
+            let split = r.put(R_SPLIT, 0, 0, 0)
+            r.put(R_CHAR, 13, 0, 0)
+            r.put(R_CHAR, 10, 0, 0)
+            let jump = r.put(R_JUMP, 0, 0, 0)
+            let set: Vec<kit.Range> = []
+            for (a, b) in [(10u64, 13u64), (0x85, 0x85), (0x2028, 0x2029)] { set.push(kit.Range { lo: a, hi: b }) }
+            let to = r.here()
+            r.set(set, false)
+            r.p.rules[split.to_u64()] = Rule { op: R_SPLIT, a: split + 1, b: to, c: 0 }
+            r.p.rules[jump.to_u64()].a = r.here()
+            return 0
+        }
+        88 => {
+            if r.behind > 0 { r.bad(BEHIND)? }
+            r.put(R_ALL, 0, 0, 0)
+            return 0
+        }
+        81 => {
+            // Everything up to `\E` as it is.
+            while r.left() && !r.sees("\\E") {
+                let x = r.next()
+                r.letter(x, w)
+            }
+            if r.left() { r.at += 2 }
+            return 0
+        }
+        107 | 103 => if r.sees("<") || r.sees("'") {
+            let end: u8 = if r.text.byte(r.at) == '<' { '>' } else { 39 }
+            let stop = std.bytes.find_byte(r.text, r.at + 1, r.text.len(), end)
+            let name = std.bytes.Bytes.new()
+            name.push_bytes(r.text.view_range(r.at + 1, stop))
+            if stop == r.text.len() { r.bad_name("invalid group name <", name, ">")? }
+            if name.is_empty() { r.bad("group name is empty")? }
+            r.at = stop + 1
+            if c == 'g' {
+                let k = r.put(R_CALL, 0, 0, 0)
+                r.calls.push((k, name))
+                return 0
+            }
+            r.back_to(name, w)?
+            return 0
+        },
+        _ => (),
+    }
+    if c >= '1' && c <= '9' {
+        let old = r.at
+        let n = c - 48
+        while r.left() && is_digit(r.text.byte(r.at)) && n < 1000 {
+            n = n * 10 + (r.text.byte(r.at) - '0').to_u32()
+            r.at += 1
+        }
+        if n > 9 && n.to_u64() > r.p.names.len() {
+            // Digits of a code, then.
+            r.at = old
+            n = c - 48
+        }
+        if n.to_u64() > r.p.names.len() && std.bytes.find_byte(r.text, r.at, r.text.len(), '(') == r.text.len() { r.bad("invalid backref number/name")? }
+        r.put(R_BACK, n, if w.fold { 1 } else { 0 }, 0)
+        return 0
+    }
+    let x = r.code(c, false)
+    r.letter(x, w)
+    0
+}
+
+fn Reading.back_to(mut r: Reading, name: [u8], w: Ways) fails { BadPattern } {
+    // Of several groups with one name, the last that matched counts.
+    let found: Vec<u32> = []
+    for k in 0..r.p.names.len() { if r.p.names[k].view_of() == name { found.push(k.to_u32() + 1) } }
+    if found.is_empty() {
+        if kit.parse_count(name) is .Some(n) && n >= 1 && n <= r.p.names.len() { found.push(n.to_u32()) } else { r.bad_name("undefined name <", name, "> reference")? }
+    }
+    let k = found.len()
+    let ends: Vec<u32> = []
+    while k > 0 {
+        k -= 1
+        if k > 0 {
+            let split = r.put(R_SPLIT, 0, 0, 0)
+            r.put(R_BACK, found[k], if w.fold { 1 } else { 0 }, 0)
+            ends.push(r.put(R_JUMP, 0, 0, 0))
+            r.p.rules[split.to_u64()] = Rule { op: R_SPLIT, a: split + 1, b: r.here(), c: 0 }
+        } else { r.put(R_BACK, found[k], if w.fold { 1 } else { 0 }, 0) }
+    }
+    let to = r.here()
+    for e in ends { r.p.rules[e.to_u64()].a = to }
+}
+
+/// A class in brackets.
+fn Reading.class(mut r: Reading, w: Ways) fails { BadPattern } {
+    let not = r.sees("^")
+    if not { r.at += 1 }
+    let set: Vec<kit.Range> = []
+    let first = true
+    // A closing bracket right at the start is one of the characters, if another follows.
+    if r.sees("]") && std.bytes.find_byte(r.text, r.at + 1, r.text.len(), ']') == r.text.len() { r.bad("empty char-class")? }
+    let low: u32 = NONE
+    let ranging = false
+    loop {
+        if !r.left() { r.bad("premature end of char-class")? }
+        if r.sees("]") && !first { break }
+        first = false
+        if r.sees("[:") {
+            let stop = std.bytes.find_byte(r.text, r.at + 2, r.text.len(), ']')
+            if stop < r.text.len() && r.text.byte(stop - 1) == ':' && stop > r.at + 2 {
+                let turned = r.text.byte(r.at + 2) == '^'
+                let name = std.bytes.Bytes.new()
+                name.push_bytes(r.text.view_range(r.at + (if turned { 3 } else { 2 }), stop - 1))
+                r.at = stop + 1
+                let known = false
+                for x in ["alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "xdigit", "ascii", "word"] { known = known || is_name(name, x) }
+                if !known { r.bad("invalid POSIX bracket type")? }
+                let part: Vec<kit.Range> = []
+                if is_name(name, "graph") || is_name(name, "print") {
+                    for x in ["cc", "cn", "cs", "zl", "zp"] { let _ = kit.add_property(std.bytes.of_str(x), mut part) }
+                    if is_name(name, "graph") { let _ = kit.add_property(b"\\s", mut part) }
+                    others(mut part)
+                } else {
+                    let own = Reading { text: joined([b"{", name, b"}"]) }
+                    own.property(false, mut part)?
+                }
+                if turned { others(mut part) }
+                for x in part { set.push(x) }
+                low = NONE
+                ranging = false
+                continue
+            }
+        }
+        let c = r.next()
+        let literal = true
+        if c == '\\' {
+            if !r.left() { r.bad("end pattern at escape")? }
+            let e = r.next()
+            let small = e | 32
+            if small == 'd' || small == 's' || small == 'w' || (small == 'p' && r.sees("{")) {
+                if ranging { r.bad("char-class value at end of range")? }
+                let part: Vec<kit.Range> = []
+                if small == 'p' { r.property(e == 'P', mut part)? } else {
+                    add_class(small.to_u8(), mut part)
+                    if e < 97 { others(mut part) }
+                }
+                for x in part { set.push(x) }
+                low = NONE
+                continue
+            }
+            c = r.code(e, true)
+            literal = false
+        }
+        if ranging {
+            if c < low { r.bad("empty range in char class")? }
+            set.push(kit.Range { lo: low.to_u64(), hi: c.to_u64() })
+            ranging = false
+            low = NONE
+            continue
+        }
+        if literal && c == '-' && low != NONE && !r.sees("]") && r.left() {
+            ranging = true
+            continue
+        }
+        set.push(kit.Range { lo: c.to_u64(), hi: c.to_u64() })
+        low = c
+    }
+    r.at += 1
+    if w.fold { r.widen(mut set) }
+    r.set(set, not)
+}
+
+/// Makes a pattern of `text`. `flags` are the letters given with it.
+fn read_pattern(text: [u8], flags: [u8]) -> Pattern fails { BadPattern } {
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(text)
+    let r = Reading { text: own }
+    let w = Ways { fold: false, dot: false, lines: false, free: false }
+    for f in flags { match f {
+        'i' => { w.fold = true }
+        'x' => { w.free = true }
+        'm' | 'p' => { w.dot = true }
+        'l' => { r.p.longest = true }
+        'n' => { r.p.never_empty = true }
+        _ => (),
+    } }
+    // Slots: the ends of the match and of each group come first, others are numbered on their own.
+    r.ways(w)?
+    if r.left() { r.bad("unmatched close parenthesis")? }
+    r.put(R_END, 0, 0, 0)
+    let groups = (2 * r.p.names.len() + 2).to_u32()
+    for k in 0..r.p.rules.len() {
+        let x = r.p.rules[k]
+        if (x.op == R_SAVE || x.op == R_MOVED) && x.a & CONSTANT != 0 { r.p.rules[k].a = (x.a ^ CONSTANT) + groups }
+        if x.op == R_BACK && x.a.to_u64() > r.p.names.len() { r.bad("invalid backref number/name")? }
+    }
+    r.p.slots += groups
+    for k in 0..r.calls.len() {
+        let (at, name) = r.calls[k].clone()
+        let found: u32 = NONE
+        for i in 0..r.p.names.len() { if r.p.names[i].view_of() == name.view_of() { found = i.to_u32() } }
+        if found == NONE { if kit.parse_count(name) is .Some(n) && n >= 1 && n <= r.p.names.len() { found = n.to_u32() - 1 } }
+        if found == NONE { r.bad_name("undefined name <", name, "> reference")? }
+        // Groups can have moved since they began.
+        for i in 0..r.p.rules.len() { if r.p.rules[i].op == R_SAVE && r.p.rules[i].a == 2 * found + 2 {
+            r.p.rules[at.to_u64()].a = i.to_u32()
+            break
+        } }
+        r.p.rules[at.to_u64()].b = found
+    }
+    // Plain characters at the start make looking for a place faster.
+    for x in r.p.rules {
+        if x.op == R_CHAR { push_code(mut r.p.first, x.a) } else if x.op == R_SAVE { () } else { break }
+    }
+    r.p.clone()
+}
+
+/// A way that was not taken yet, or what a slot held (`pc` is NONE then, and `at` the value).
+@derive(Copy)
+struct Way { pc: u32, at: u64, call: u32, slot: u32 }
+
+const UNSET: u64 = 0xffffffffffffffff
+const PATIENCE: u64 = 10000000
+
+struct Matching {
+    slots: Vec<u64> = []
+    ways: Vec<Way> = []
+    /// Calls of groups: where to go back to, and the call around it.
+    calls: Vec<(u32, u32, u32)> = []
+    tries: u64 = 0
+    gave_up: bool = false
+    start: u64 = 0
+}
+
+fn is_word(d: [u8], at: u64) -> bool {
+    if at >= d.len() { return false }
+    let c = d[at]
+    if c < 128 { return begins_name(c) || is_digit(c) }
+    let (x, _) = letter_at(d, at)
+    kit.has_property(b"\\w", x.to_u64())
+}
+
+/// The character at `at`. In the middle of one, the byte stands for itself.
+@inline
+fn letter_at(d: [u8], at: u64) -> (u32, u64) { if d[at] < 0xC0 { (d[at].to_u32(), 1) } else { decode(d[at..]) } }
+
+/// Where the character before `at` starts.
+fn before(d: [u8], at: u64) -> u64 {
+    let k = at - 1
+    while k > 0 && d[k] & 0xC0 == 0x80 { k -= 1 }
+    k
+}
+
+fn Pattern.holds(p: Pattern, x: Rule, c: u64) -> bool {
+    let there = false
+    for k in x.a..x.b {
+        let r = p.ranges[k.to_u64()]
+        if c >= r.lo && c <= r.hi {
+            there = true
+            break
+        }
+    }
+    there != (x.c == 1)
+}
+
+/// Tries to match at `at`, from rule `pc` on. Where the match ends, or None.
+fn Matching.go(mut m: Matching, p: Pattern, d: [u8], from: u64, first: u32, goal: u64) -> Option<u64> {
+    let base = m.ways.len()
+    let (at, pc) = (from, first)
+    let call: u32 = NONE
+    let best: Option<u64> = .None
+    let kept: Vec<u64> = []
+    loop {
+        let x = p.rules[pc.to_u64()]
+        let ok = true
+        match x.op {
+            R_CHAR => {
+                if at < d.len() && x.a < 128 {
+                    ok = d[at] == x.a.to_u8()
+                    at += 1
+                } else if at < d.len() && d[at] >= 128 && x.a >= 128 {
+                    let (c, n) = letter_at(d, at)
+                    ok = c == x.a
+                    at += n
+                } else { ok = false }
+                pc += 1
+            }
+            R_SET | R_ALL | R_ANY => {
+                if at < d.len() {
+                    let (c, n) = letter_at(d, at)
+                    ok = if x.op == R_ALL { true } else if x.op == R_ANY { c != 10 } else { p.holds(x, c.to_u64()) }
+                    at += n
+                } else { ok = false }
+                pc += 1
+            }
+            R_SPLIT => {
+                m.ways.push(Way { pc: x.b, at, call, slot: 0 })
+                pc = x.a
+            }
+            R_JUMP => { pc = x.a }
+            R_SAVE => {
+                let k = x.a.to_u64()
+                m.ways.push(Way { pc: NONE, at: m.slots[k], call, slot: x.a })
+                m.slots[k] = at
+                pc += 1
+            }
+            R_KEEP => {
+                m.ways.push(Way { pc: NONE, at: m.slots[0], call, slot: 0 })
+                m.slots[0] = at
+                pc += 1
+            }
+            R_MOVED => {
+                ok = m.slots[x.a.to_u64()] != at
+                pc += 1
+            }
+            R_PLACE => {
+                let w = x.a
+                ok = if w == P_START { at == 0 } else if w == P_END { at == d.len() } else if w == P_LAST { at == d.len() || (at + 1 == d.len() && d[at] == '\n') } else if w == P_LINE { at == 0 || d[at - 1] == '\n' } else if w == P_LINE_END { at == d.len() || d[at] == '\n' } else {
+                    let a = at > 0 && is_word(d, before(d, at))
+                    (a != is_word(d, at)) == (w == P_WORD)
+                }
+                pc += 1
+            }
+            R_BACK => {
+                let (a, b) = (m.slots[2 * x.a.to_u64()], m.slots[2 * x.a.to_u64() + 1])
+                if a == UNSET || b == UNSET { ok = false } else {
+                    let n = b - a
+                    ok = at + n <= d.len() && (d[a..b] == d[at..at + n] || (x.b == 1 && same_letters(d[a..b], d[at..at + n])))
+                    at += n
+                }
+                pc += 1
+            }
+            R_LOOK => {
+                if x.a == 4 {
+                    let found = m.go(p, d, at, pc + 1, UNSET)
+                    if found is .Some(e) { at = e } else { ok = false }
+                } else if x.a <= 1 {
+                    let mark = m.ways.len()
+                    let found = m.go(p, d, at, pc + 1, UNSET)
+                    ok = found.is_some() == (x.a == 0)
+                    if x.a == 1 { m.undo(mark) }
+                } else {
+                    let there = false
+                    let s = at
+                    let mark = m.ways.len()
+                    loop {
+                        if m.go(p, d, s, pc + 1, at).is_some() {
+                            there = true
+                            break
+                        }
+                        if s == 0 || m.gave_up { break }
+                        s = before(d, s)
+                    }
+                    ok = there == (x.a == 2)
+                    if x.a == 3 { m.undo(mark) }
+                }
+                pc = x.b
+            }
+            R_CALL => {
+                m.calls.push((pc + 1, x.b, call))
+                call = (m.calls.len() - 1).to_u32()
+                pc = x.a
+            }
+            R_RETURN => {
+                pc += 1
+                if call != NONE {
+                    let (back, group, around) = m.calls[call.to_u64()]
+                    if group == x.a {
+                        pc = back
+                        call = around
+                    }
+                }
+            }
+            R_FAIL => { ok = false }
+            _ => {
+                // The end, which has to be at the goal if there is one.
+                ok = goal == UNSET || at == goal
+                if ok && first == 0 && p.never_empty && at == from { ok = false }
+                if ok && first == 0 && p.longest {
+                    if best is .Some(b) { if at > b {
+                        best = .Some(at)
+                        kept.clear()
+                        for s in m.slots { kept.push(s) }
+                    } } else {
+                        best = .Some(at)
+                        for s in m.slots { kept.push(s) }
+                    }
+                    ok = false
+                }
+                if ok {
+                    // What was noted stays, but other ways are gone.
+                    let k = base
+                    for i in base..m.ways.len() { if m.ways[i].pc == NONE {
+                        m.ways[k] = m.ways[i]
+                        k += 1
+                    } }
+                    m.ways.truncate(k)
+                    return .Some(at)
+                }
+            }
+        }
+        if ok { continue }
+        // Back to the last way that is left.
+        loop {
+            if m.ways.len() == base || m.gave_up {
+                m.undo(base)
+                if best is .Some(b) {
+                    for k in 0..kept.len() { m.slots[k] = kept[k] }
+                    return .Some(b)
+                }
+                return .None
+            }
+            let w = m.ways[m.ways.len() - 1]
+            m.ways.truncate(m.ways.len() - 1)
+            if w.pc == NONE { m.slots[w.slot.to_u64()] = w.at } else {
+                m.tries += 1
+                if m.tries > PATIENCE { m.gave_up = true }
+                pc = w.pc
+                at = w.at
+                call = w.call
+                break
+            }
+        }
+    }
+    .None
+}
+
+/// Puts the slots back to what they were when there were `n` ways.
+fn Matching.undo(mut m: Matching, n: u64) {
+    while m.ways.len() > n {
+        let w = m.ways[m.ways.len() - 1]
+        m.ways.truncate(m.ways.len() - 1)
+        if w.pc == NONE { m.slots[w.slot.to_u64()] = w.at }
+    }
+}
+
+fn same_letters(a: [u8], b: [u8]) -> bool {
+    for k in 0..a.len() { if lower(a[k]) != lower(b[k]) { return false } }
+    true
+}
+
+/// Finds the first match that begins at `from` or later. The slots say where it and its groups are.
+fn Matching.find(mut m: Matching, p: Pattern, d: [u8], from: u64) -> bool {
+    let at = from
+    m.tries = 0
+    m.gave_up = false
+    let best: Vec<u64> = []
+    while at <= d.len() {
+        if !p.first.is_empty() { if find_text(d, p.first, at) is .Some(k) { at = k } else { break } }
+        m.slots.clear()
+        for _ in 0..p.slots { m.slots.push(UNSET) }
+        m.ways.clear()
+        m.calls.clear()
+        m.slots[0] = at
+        if m.go(p, d, at, 0, UNSET) is .Some(e) {
+            m.slots[1] = e
+            if !p.longest { return true }
+            if best.is_empty() || e - at > best[1] - best[0] {
+                best.clear()
+                for x in m.slots { best.push(x) }
+            }
+        }
+        if m.gave_up { return false }
+        if at == d.len() { break }
+        at += 1
+        while at < d.len() && d[at] & 0xC0 == 0x80 { at += 1 }
+    }
+    if best.is_empty() { return false }
+    for k in 0..best.len() { m.slots[k] = best[k] }
+    true
+}
+
+/// `match` and `test`: all matches as a list, or whether there is one.
+fn Vm.find_matches(mut m: Vm, x: Val, re: Val, flags: Val, only: bool) -> Answer {
+    if x.kind != TEXT { return Answer.Bad { v: m.h.complaint_after(x, " cannot be matched, as it is not a string") } }
+    if re.kind != TEXT { return Answer.Bad { v: m.h.complaint_after(re, " is not a string") } }
+    if flags.kind != TEXT && flags.kind != NULL { return Answer.Bad { v: m.h.complaint_after(flags, " is not a string") } }
+    let given = std.bytes.Bytes.new()
+    if flags.kind == TEXT { given.push_bytes(m.h.bytes(flags)) }
+    let every = false
+    for c in given.view_of() {
+        if c == 'g' { every = true }
+        if std.bytes.find_byte(b"gimnpslx", 0, 8, c) == 8 {
+            let e = m.h.text_of(joined([given, b" is not a valid modifier string"]))
+            return Answer.Bad { v: e }
+        }
+    }
+    let source = std.bytes.Bytes.new()
+    source.push_bytes(m.h.bytes(re))
+    if !(m.pattern_known && m.pattern_text.view_of() == source.view_of() && m.pattern_flags.view_of() == given.view_of()) {
+        try { m.pattern = read_pattern(source, given)? } catch { BadPattern { why } => {
+            let e = m.h.text_of(joined([b"Regex failure: ", why]))
+            return Answer.Bad { v: e }
+        } }
+        m.pattern_known = true
+        m.pattern_text = source
+        m.pattern_flags = given
+    }
+    let d = std.bytes.Bytes.new()
+    d.push_bytes(m.h.bytes(x))
+    let q = Matching {}
+    let found: Vec<Val> = []
+    let from: u64 = 0
+    let names: [Val; 5] = [NOTHING; 5]
+    if !only {
+        names[0] = m.h.text_of(b"offset")
+        names[1] = m.h.text_of(b"length")
+        names[2] = m.h.text_of(b"string")
+        names[3] = m.h.text_of(b"captures")
+        names[4] = m.h.text_of(b"name")
+    }
+    // Offsets count characters.
+    let (seen, chars) = (0u64, 0u64)
+    while from <= d.len() {
+        if !q.find(m.pattern, d, from) {
+            if q.gave_up { return m.h.bad_text("Regex failure: retry-limit-in-match over") }
+            break
+        }
+        if only { return good(YES) }
+        let (a, b) = (q.slots[0], q.slots[1])
+        if a >= seen {
+            chars += characters(d.view_range(seen, a))
+            seen = a
+        }
+        let groups: Vec<Val> = []
+        for k in 0..m.pattern.names.len() {
+            let (s, e) = (q.slots[2 * k + 2], q.slots[2 * k + 3])
+            let name = if m.pattern.names[k].is_empty() { NOTHING } else { m.h.text_of(m.pattern.names[k]) }
+            let home = m.h.open_object()
+            if s == UNSET || e == UNSET || e <= s || b == a {
+                let lost = s == UNSET || e == UNSET
+                // Around nothing, every group is nothing at the same place.
+                let place = if b == a { chars } else if lost { 0 } else { characters(d.view_range(0, s)) }
+                let t = if lost { NOTHING } else { m.h.text_of(b"") }
+                for v in [names[0], if lost { number(-1.0) } else { count(place) }, names[2], t, names[1], count(0), names[4], name] { m.h.cells.push(v) }
+            } else {
+                let t = part_of(x, s, e)
+                let place = if s >= seen { chars + characters(d.view_range(seen, s)) } else { characters(d.view_range(0, s)) }
+                for v in [names[0], count(place), names[1], count(characters(d.view_range(s, e))), names[2], t, names[4], name] { m.h.cells.push(v) }
+            }
+            groups.push(m.h.object_since(home))
+        }
+        let captures = m.h.list_from(groups)
+        let home = m.h.open_object()
+        for v in [names[0], count(chars), names[1], count(characters(d.view_range(a, std.num.max(a, b)))), names[2], part_of(x, a, std.num.max(a, b)), names[3], captures] { m.h.cells.push(v) }
+        found.push(m.h.object_since(home))
+        if !every { break }
+        // After nothing, the search goes on one byte further, even inside a character.
+        from = if b == a { b + 1 } else { b }
+    }
+    if only { return good(NO) }
+    good(m.h.list_from(found))
+}
+
+fn matched(p: str, t: str, flags: str) -> str {
+    let text = std.bytes.of_str(t)
+    let q = Matching {}
+    let r = read_pattern(std.bytes.of_str(p), std.bytes.of_str(flags)) catch { BadPattern { .. } => return "bad" }
+    if !q.find(r, text, 0) { return "none" }
+    "${q.slots[0]}-${q.slots[1]}"
+}
+
+test "patterns" {
+    assert matched("a+b", "xaab", "") == "1-4"
+    assert matched("(a)|b\\1", "ab", "") == "0-1"
+    assert matched("(?<=a)b", "bab", "") == "2-3"
+    assert matched("(?i)É", "aé", "") == "1-3"
+    assert matched("a|aa", "aa", "l") == "0-2"
+    assert matched("(?<n>.)\\k<n>", "abb", "") == "1-3"
+    assert matched("[a", "a", "") == "bad"
+    assert matched("^b", "a", "") == "none"
+}

@@ -1,0 +1,243 @@
+/// Writing values as JSON.
+namespace jq
+
+/// How to write: `step` characters of indentation for each level, tabs with `tabs`, and one line without `tall`.
+struct Look { tall: bool = true, step: u64 = 2, tabs: bool = false, sorted: bool = false, ascii: bool = false, colours: Vec<std.bytes.Bytes> = [] }
+
+/// The digits of a double without zeros at the end, and where the point goes: 0.DIGITS times ten to that power.
+fn digits_of(x: f64, mut digits: std.bytes.Bytes) -> i64 {
+    let text = "$x"
+    let d: [u8] = text
+    let point: i64 = 0
+    let e: i64 = 0
+    let k: u64 = 0
+    let past = false
+    while k < d.len() {
+        let c = d[k]
+        if c == '.' { past = true } else if c >= '0' && c <= '9' {
+            if c != '0' || !digits.is_empty() {
+                digits.push_byte(c)
+                if !past { point += 1 }
+            } else if past { point -= 1 }
+        } else if c == 'e' || c == 'E' {
+            let down = d[k + 1] == '-'
+            for c in d[k + 1..] { if c >= '0' && c <= '9' { e = e * 10 + (c - '0').to_i64() } }
+            if down { e = 0 - e }
+            break
+        }
+        k += 1
+    }
+    let n = digits.len()
+    while n > 0 && digits.byte(n - 1) == '0' { n -= 1 }
+    digits.truncate(n)
+    point + e
+}
+
+fn push_float(mut out: std.bytes.Bytes, given: f64) {
+    let x = given
+    if std.f64.is_nan(x) {
+        out.push_str("null")
+        return
+    }
+    if std.f64.is_infinite(x) { x = if x > 0.0 { std.f64.MAX } else { 0.0 - std.f64.MAX } }
+    if x < 0.0 || (x == 0.0 && x.to_bits() != 0) { out.push_byte('-') }
+    x = x.abs()
+    if x < 1e15 && x == std.f64.floor(x) {
+        out.push_u64(x.to_u64())
+        return
+    }
+    let digits = std.bytes.Bytes.new()
+    let point = digits_of(x, mut digits)
+    let n = digits.len().to_i64()
+    if point <= -4 || point > n + 15 {
+        out.push_byte(digits.byte(0))
+        if n > 1 {
+            out.push_byte('.')
+            out.push_bytes(digits.view_range(1, digits.len()))
+        }
+        let e = point - 1
+        out.push_str(if e < 0 { "e-" } else { "e+" })
+        let far = if e < 0 { 0 - e } else { e }
+        if far < 10 { out.push_byte('0') }
+        out.push_i64(far)
+    } else if point <= 0 {
+        out.push_str("0.")
+        for _ in point..0 { out.push_byte('0') }
+        out.push_bytes(digits)
+    } else {
+        for k in 0..std.num.max(n, point) {
+            if k == point { out.push_byte('.') }
+            out.push_byte(if k < n { digits.byte(k.to_u64()) } else { '0' })
+        }
+    }
+}
+
+const HEX: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+
+fn push_escape(mut out: std.bytes.Bytes, c: u32) {
+    out.push_str("\\u")
+    for k in 0..4u32 { out.push_byte(HEX[((c >> (12 - 4 * k)) & 15).to_u64()]) }
+}
+
+/// Writes a text in quotes.
+fn push_quoted(mut out: std.bytes.Bytes, d: [u8], ascii: bool) {
+    out.push_byte('"')
+    let from: u64 = 0
+    let k: u64 = 0
+    while k < d.len() {
+        let c = d[k]
+        if c >= 32 && c != '"' && c != '\\' && c != 127 && (c < 128 || !ascii) {
+            k += 1
+            continue
+        }
+        if k > from { out.push_bytes(d[from..k]) }
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            8 => out.push_str("\\b"),
+            9 => out.push_str("\\t"),
+            10 => out.push_str("\\n"),
+            12 => out.push_str("\\f"),
+            13 => out.push_str("\\r"),
+            _ => if c < 128 { push_escape(mut out, c.to_u32()) } else {
+                let (code, n) = decode(d[k..])
+                if code < 0x10000 { push_escape(mut out, code) } else {
+                    push_escape(mut out, 0xD800 + ((code - 0x10000) >> 10))
+                    push_escape(mut out, 0xDC00 + ((code - 0x10000) & 1023))
+                }
+                k += n - 1
+            },
+        }
+        k += 1
+        from = k
+    }
+    if k > from { out.push_bytes(d[from..k]) }
+    out.push_byte('"')
+}
+
+/// The character at the start of `d`, which is well formed, and its length.
+fn decode(d: [u8]) -> (u32, u64) {
+    let c = d[0].to_u32()
+    if c < 128 { return (c, 1) }
+    if c < 0xE0 { return (((c & 31) << 6) | (d[1].to_u32() & 63), 2) }
+    if c < 0xF0 { return (((c & 15) << 12) | ((d[1].to_u32() & 63) << 6) | (d[2].to_u32() & 63), 3) }
+    (((c & 7) << 18) | ((d[1].to_u32() & 63) << 12) | ((d[2].to_u32() & 63) << 6) | (d[3].to_u32() & 63), 4)
+}
+
+priv fn Look.line(l: Look, depth: u64, mut out: std.bytes.Bytes) {
+    if !l.tall { return }
+    out.push_byte('\n')
+    if l.tabs { for _ in 0..depth { out.push_byte('\t') } } else { for _ in 0..depth * l.step { out.push_byte(' ') } }
+}
+
+const RESET: str = "\x1b[0m"
+
+priv fn Look.on(l: Look, k: u64, mut out: std.bytes.Bytes) { if !l.colours.is_empty() { out.push_bytes(l.colours[k]) } }
+
+priv fn Look.off(l: Look, mut out: std.bytes.Bytes) { if !l.colours.is_empty() { out.push_str(RESET) } }
+
+/// The entries of an object ordered by key.
+fn Heap.sorted(h: Heap, v: Val) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for k in 0..h.entries(v) { order.push(k) }
+    std.slice.sort_by(mut order, |a, b| compare_texts(h.bytes(h.key(v, a)), h.bytes(h.key(v, b))))
+    order
+}
+
+fn compare_texts(a: [u8], b: [u8]) -> std.Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for k in 0..n { if a[k] != b[k] { return a[k].cmp(b[k]) } }
+    a.len().cmp(b.len())
+}
+
+/// Writes `v`. Something nested deeper than 10000 levels is cut off, as in the original.
+fn Heap.print(h: Heap, v: Val, l: Look, depth: u64, mut out: std.bytes.Bytes) {
+    match v.kind {
+        NULL => {
+            l.on(0, mut out)
+            out.push_str("null")
+        }
+        FALSE => {
+            l.on(1, mut out)
+            out.push_str("false")
+        }
+        TRUE => {
+            l.on(2, mut out)
+            out.push_str("true")
+        }
+        NUMBER => {
+            l.on(3, mut out)
+            let x = f64.from_bits(v.at)
+            if std.f64.is_nan(x) {
+                // It is coloured as both.
+                l.on(0, mut out)
+                out.push_str("null")
+                l.off(mut out)
+            } else { push_float(mut out, x) }
+        }
+        PLAIN => {
+            l.on(3, mut out)
+            out.push_bytes(h.bytes(v))
+        }
+        TEXT => {
+            l.on(4, mut out)
+            push_quoted(mut out, h.bytes(v), l.ascii)
+        }
+        LIST => {
+            if depth > DEPTH {
+                out.push_str("<skipped: too deep>")
+                return
+            }
+            l.on(5, mut out)
+            if v.size == 0 { out.push_str("[]") } else {
+                out.push_byte('[')
+                for k in 0..v.size.to_u64() {
+                    if k > 0 {
+                        l.on(5, mut out)
+                        out.push_byte(',')
+                    }
+                    l.off(mut out)
+                    l.line(depth + 1, mut out)
+                    h.print(h.item(v, k), l, depth + 1, mut out)
+                }
+                l.line(depth, mut out)
+                l.on(5, mut out)
+                out.push_byte(']')
+            }
+        }
+        _ => {
+            if depth > DEPTH {
+                out.push_str("<skipped: too deep>")
+                return
+            }
+            l.on(6, mut out)
+            let n = h.entries(v)
+            if n == 0 { out.push_str("{}") } else {
+                let order: Vec<u64> = []
+                if l.sorted { order = h.sorted(v) }
+                out.push_byte('{')
+                for i in 0..n {
+                    let k = if l.sorted { order[i] } else { i }
+                    if i > 0 {
+                        l.on(6, mut out)
+                        out.push_byte(',')
+                    }
+                    l.off(mut out)
+                    l.line(depth + 1, mut out)
+                    l.on(7, mut out)
+                    push_quoted(mut out, h.bytes(h.key(v, k)), l.ascii)
+                    l.off(mut out)
+                    l.on(6, mut out)
+                    out.push_byte(':')
+                    l.off(mut out)
+                    if l.tall { out.push_byte(' ') }
+                    h.print(h.value(v, k), l, depth + 1, mut out)
+                }
+                l.line(depth, mut out)
+                l.on(6, mut out)
+                out.push_byte('}')
+            }
+        }
+    }
+    l.off(mut out)
+}

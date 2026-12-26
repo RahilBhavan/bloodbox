@@ -1,0 +1,763 @@
+/// What the native functions do.
+namespace jq
+
+const NV_length_0: u8 = 11
+const NV_utf8bytelength_0: u8 = 12
+const NV_keys_0: u8 = 13
+const NV_keys_unsorted_0: u8 = 14
+const NV_to_entries_0: u8 = 15
+const NV_from_entries_0: u8 = 16
+const NV_tostring_0: u8 = 17
+const NV_tonumber_0: u8 = 18
+const NV_toboolean_0: u8 = 19
+const NV_type_0: u8 = 20
+const NV_tojson_0: u8 = 21
+const NV_fromjson_0: u8 = 22
+const NV_sort_0: u8 = 23
+const NV_unique_0: u8 = 24
+const NV_reverse_0: u8 = 25
+const NV_min_0: u8 = 26
+const NV_max_0: u8 = 27
+const NV_add_0: u8 = 28
+const NV_explode_0: u8 = 29
+const NV_implode_0: u8 = 30
+const NV_ascii_downcase_0: u8 = 31
+const NV_ascii_upcase_0: u8 = 32
+const NV_trim_0: u8 = 33
+const NV_ltrim_0: u8 = 34
+const NV_rtrim_0: u8 = 35
+const NV_infinite_0: u8 = 36
+const NV_nan_0: u8 = 37
+const NV_isinfinite_0: u8 = 38
+const NV_isnan_0: u8 = 39
+const NV_isnormal_0: u8 = 40
+const NV_env_0: u8 = 41
+const NV_builtins_0: u8 = 42
+const NV_input_0: u8 = 43
+const NV_debug_0: u8 = 44
+const NV_stderr_0: u8 = 45
+const NV_halt_0: u8 = 46
+const NV_input_filename_0: u8 = 47
+const NV_input_line_number_0: u8 = 48
+const NV_now_0: u8 = 49
+const NV_has_1: u8 = 50
+const NV_contains_1: u8 = 51
+const NV_ltrimstr_1: u8 = 52
+const NV_rtrimstr_1: u8 = 53
+const NV_trimstr_1: u8 = 54
+const NV_startswith_1: u8 = 55
+const NV_endswith_1: u8 = 56
+const NV_split_1: u8 = 57
+const NV_join_1: u8 = 58
+const NV_indices_1: u8 = 59
+const NV__flatten_1: u8 = 60
+const NV_delpaths_1: u8 = 61
+const NV_format_1: u8 = 62
+const NV_bsearch_1: u8 = 63
+const NV_halt_error_1: u8 = 64
+const NV_setpath_2: u8 = 65
+const NV__match_3: u8 = 66
+const NV_gmtime_0: u8 = 67
+const NV_localtime_0: u8 = 68
+const NV_mktime_0: u8 = 69
+const NV_strftime_1: u8 = 70
+const NV_strflocaltime_1: u8 = 71
+const NV_strptime_1: u8 = 72
+const NV_abs_0: u8 = 73
+const NV_modulemeta_0: u8 = 74
+const NV_get_search_list_0: u8 = 75
+const NV_getpath_1: u8 = 76
+const NV_ldexp_2: u8 = 77
+const NV_scalb_2: u8 = 78
+const NV_scalbln_2: u8 = 79
+const NV_nextafter_2: u8 = 80
+const NV_nexttoward_2: u8 = 81
+const NV_copysign_2: u8 = 82
+const NV_drem_2: u8 = 83
+const NV_fma_3: u8 = 84
+const NV_pow_2: u8 = 85
+const NV_atan2_2: u8 = 86
+const NV_fmod_2: u8 = 87
+const NV_fmin_2: u8 = 88
+const NV_fmax_2: u8 = 89
+const NV_fdim_2: u8 = 90
+const NV_hypot_2: u8 = 91
+const NV_jn_2: u8 = 92
+const NV_yn_2: u8 = 93
+const NV_remainder_2: u8 = 94
+
+/// Where values come from: files one after the other, or standard input.
+struct Input {
+    files: Vec<std.bytes.Bytes> = []
+    next: u64 = 0
+    fd: i32 = -1
+    /// The file at hand has nothing more.
+    ended: bool = true
+    started: bool = false
+    reader: Reader = Reader {}
+    /// How many files couldn't be opened or read.
+    failures: u64 = 0
+    /// Lines that were read, as far as whole lines go.
+    lines: u64 = 0
+    passed: u64 = 0
+    /// All line ends of the file at hand.
+    ends: u64 = 0
+    raw: bool = false
+    slurp: bool = false
+    slurped: bool = false
+    none: bool = false
+    stream_errors: bool = false
+    pending: Vec<Val> = []
+    given: u64 = 0
+    broken: bool = false
+    /// Something was read, or at least asked for.
+    asked: bool = false
+    silent: bool = false
+    message: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// The path of a new value: none, unless it is just what lies at the last path that made sense.
+fn Vm.path_of_value(mut m: Vm, v: Val, given: Val, path: Val) -> Val {
+    let (input, p) = (given, path)
+    if p.kind == LOST {
+        input = m.h.cells[p.at]
+        p = m.h.cells[p.at + 1]
+    }
+    let same = if v.kind <= TRUE { v.kind == input.kind } else { v.kind == input.kind && v.size == input.size && v.at == input.at }
+    if same { return p }
+    let at = m.h.cells.len()
+    m.h.cells.push(input)
+    m.h.cells.push(p)
+    Val { kind: LOST, size: 0, at }
+}
+
+fn Vm.environment(mut m: Vm) -> Val needs { kit.Io } {
+    let all = std.bytes.Bytes.new()
+    try {
+        let fd = kit.open(b"/proc/self/environ", 0)?
+        loop {
+            let old = all.len()
+            all.resize(old + 65536, 0)
+            let got = kit.read(fd, mut all.slice_mut(old, old + 65536))?
+            all.truncate(old + got)
+            if got == 0 { break }
+        }
+        let _ = kit.Sys.close(fd)
+    } catch { std.os.Errno { .. } => {} }
+    let v = m.h.empty_object()
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.bytes.find_byte(all, at, all.len(), 0)
+        let eq = std.bytes.find_byte(all, at, end, '=')
+        if eq < end {
+            let from = m.h.text.len()
+            m.h.text.push_bytes(all.view_range(at, eq))
+            let _ = m.h.mend(from)
+            let name = m.h.text_since(from)
+            from = m.h.text.len()
+            m.h.text.push_bytes(all.view_range(eq + 1, end))
+            let _ = m.h.mend(from)
+            let x = m.h.text_since(from)
+            v = m.h.set(v, name, x)
+        }
+        at = end + 1
+    }
+    m.h.share(v)
+    v
+}
+
+/// Copies `v` from another heap.
+fn Heap.adopt(mut h: Heap, g: Heap, v: Val) -> Val {
+    if v.kind == TEXT || v.kind == PLAIN {
+        let w = h.text_of(g.bytes(v))
+        w.kind = v.kind
+        return w
+    }
+    if v.kind == LIST {
+        let items: Vec<Val> = []
+        for k in 0..v.size.to_u64() { items.push(h.adopt(g, g.item(v, k))) }
+        let from = h.open()
+        for x in items { h.cells.push(x) }
+        return h.list_since(from)
+    }
+    if v.kind == OBJECT {
+        let items: Vec<Val> = []
+        for k in 0..g.entries(v) {
+            items.push(h.adopt(g, g.key(v, k)))
+            items.push(h.adopt(g, g.value(v, k)))
+        }
+        return h.object_of(items)
+    }
+    v
+}
+
+/// Reads one value from a text. What is wrong with it is put in `why`.
+fn Heap.parse(mut h: Heap, d: [u8], mut why: std.bytes.Bytes) -> Option<Val> {
+    let g = Heap {}
+    g.input.push_bytes(d)
+    let r = Reader {}
+    if !r.skip_mark(mut g) {
+        why.push_str("Malformed BOM")
+        return .None
+    }
+    let found: Option<Val> = .None
+    loop {
+        match r.step(mut g, true) {
+            .Value { v } => {
+                if found.is_some() {
+                    why.push_str("Unexpected extra JSON values")
+                    return .None
+                }
+                found = .Some(v)
+            }
+            .Bad { why: w } => {
+                why.push_str(w)
+                let (line, column) = r.place(g.input, r.at)
+                if r.at_end { why.push_str(" at EOF") }
+                why.push_str(" at line ")
+                why.push_u64(line)
+                why.push_str(", column ")
+                why.push_u64(column)
+                return .None
+            }
+            _ => break,
+        }
+    }
+    if found is .Some(v) { return .Some(h.adopt(g, v)) }
+    why.push_str("Expected JSON value")
+    .None
+}
+
+fn Heap.list_from(mut h: Heap, items: [Val]) -> Val {
+    let from = h.open()
+    for v in items { h.cells.push(v) }
+    h.list_since(from)
+}
+
+/// `v` in the order given by `order`.
+fn Heap.arranged(mut h: Heap, v: Val, order: [u32]) -> Val {
+    let from = h.open()
+    for k in order {
+        let x = h.item(v, k.to_u64())
+        h.share(x)
+        h.cells.push(x)
+    }
+    h.list_since(from)
+}
+
+fn is_blank_code(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// Turns nested lists into one, down to `depth`. None if that isn't a number and matters.
+fn Heap.flatten(mut h: Heap, v: Val, depth: Val, mut into: Vec<Val>) -> Option<Val> {
+    for k in 0..(if v.kind == LIST { v.size.to_u64() } else { h.entries(v) }) {
+        let x = if v.kind == LIST { h.item(v, k) } else { h.value(v, k) }
+        if x.kind == LIST && !(is_number(depth) && h.float(depth) == 0.0) {
+            if !is_number(depth) { return .Some(h.complaint_two(depth, number(1.0), " cannot be subtracted")) }
+            if h.flatten(x, number(h.float(depth) - 1.0), mut into) is .Some(e) { return .Some(e) }
+        } else {
+            h.share(x)
+            into.push(x)
+        }
+    }
+    .None
+}
+
+fn Vm.need_number(mut m: Vm, v: Val) -> Answer { Answer.Bad { v: m.h.complaint_after(v, " number required") } }
+
+fn Vm.tell(mut m: Vm, d: [u8]) needs { kit.Io } { let _ = try kit.write_all(2, d) }
+
+fn Vm.native(mut m: Vm, i: Ins) -> Answer needs { kit.Io, Libm } {
+    let x = m.get(i.c)
+    match i.b.to_u8() {
+        NF_FORMAT => m.h.format(x, m.get(i.c + 1)),
+        NF_EMPTY_LIST => good(m.h.empty_list()),
+        NF_NOT => good(truth(!is_true(x))),
+        NF_NOTE_PATH => {
+            let p = m.path_list(m.get(i.d))
+            let l = if x.kind == NULL { m.h.empty_list() } else { x }
+            good(m.h.push(l, p))
+        }
+        NF_DELETE_NOTED => {
+            let gone = m.get(i.d)
+            if gone.kind == NULL { return good(x) }
+            m.h.delete_paths(x, gone)
+        }
+        NF_COUNT => {
+            let limits = is_true(m.get(i.c + 1))
+            if !is_number(x) { return Answer.Bad { v: m.h.complaint_two(x, number(1.0), " cannot be subtracted") } }
+            let n = m.h.float(x)
+            if n < 0.0 { return m.h.bad_text(if limits { "limit doesn't support negative count" } else { "skip doesn't support negative count" }) }
+            m.set(i.c, number(n))
+            good(truth(n > 0.0))
+        }
+        NF_SORT_BY | NF_GROUP_BY | NF_UNIQUE_BY | NF_MIN_BY | NF_MAX_BY => m.sort_with(x, m.get(i.c + 1), i.b.to_u8()),
+        NV_sort_0 | NV_unique_0 | NV_min_0 | NV_max_0 => m.sort_with(x, x, if i.b.to_u8() == NV_sort_0 { NF_SORT_BY } else if i.b.to_u8() == NV_unique_0 { NF_UNIQUE_BY } else if i.b.to_u8() == NV_min_0 { NF_MIN_BY } else { NF_MAX_BY }),
+        NV_length_0 => match x.kind {
+            NULL => good(number(0.0)),
+            NUMBER => good(number(m.h.float(x).abs())),
+            PLAIN => good(if m.h.bytes(x)[0] == '-' { m.h.negate(x) } else { x }),
+            TEXT => good(count(characters(m.h.bytes(x)))),
+            LIST => good(count(x.size.to_u64())),
+            OBJECT => good(count(m.h.entries(x))),
+            _ => Answer.Bad { v: m.h.complaint_after(x, " has no length") }
+        },
+        NV_abs_0 => {
+            // Whatever comes before 0 is negated, or can't be.
+            if m.h.order(x, number(0.0)) >= 0 || (x.kind == NUMBER && std.f64.is_nan(m.h.float(x))) {
+                m.h.share(x)
+                return good(x)
+            }
+            if x.kind == PLAIN { return good(m.h.negate(x)) }
+            if x.kind == NUMBER { return good(number(m.h.float(x).abs())) }
+            Answer.Bad { v: m.h.complaint_after(x, " cannot be negated") }
+        }
+        NV_utf8bytelength_0 => if x.kind == TEXT { good(count(x.size.to_u64())) } else { Answer.Bad { v: m.h.complaint_after(x, " only strings have UTF-8 byte length") } },
+        NV_keys_0 | NV_keys_unsorted_0 => {
+            if x.kind == LIST {
+                let from = m.h.open()
+                for k in 0..x.size.to_u64() { m.h.cells.push(count(k)) }
+                return good(m.h.list_since(from))
+            }
+            if x.kind != OBJECT { return Answer.Bad { v: m.h.complaint_after(x, " has no keys") } }
+            let order: Vec<u64> = []
+            if i.b.to_u8() == NV_keys_0 { order = m.h.sorted(x) } else { for k in 0..m.h.entries(x) { order.push(k) } }
+            let from = m.h.open()
+            for k in order {
+                let name = m.h.key(x, k)
+                m.h.cells.push(name)
+            }
+            good(m.h.list_since(from))
+        }
+        NV_has_1 => {
+            let k = m.get(i.c + 1)
+            if x.kind == OBJECT && k.kind == TEXT { return good(truth(m.h.find(x, k).is_some())) }
+            if x.kind == NULL { return good(NO) }
+            if x.kind == LIST && is_number(k) {
+                let n = m.h.float(k)
+                return good(truth(n >= 0.0 && n < x.size.to_f64()))
+            }
+            m.h.bad_text("Cannot check whether ${kind_name(x)} has a ${kind_name(k)} key")
+        }
+        NV_contains_1 => {
+            let y = m.get(i.c + 1)
+            if m.h.contains(x, y) is .Some(b) { return good(truth(b)) }
+            Answer.Bad { v: m.h.complaint_two(x, y, " cannot have their containment checked") }
+        }
+        NV_to_entries_0 => {
+            if x.kind != OBJECT && x.kind != LIST { return Answer.Bad { v: m.h.complaint_after(x, " has no keys") } }
+            let n = if x.kind == LIST { x.size.to_u64() } else { m.h.entries(x) }
+            let key = m.h.text_of(b"key")
+            let value = m.h.text_of(b"value")
+            let items: Vec<Val> = []
+            for k in 0..n {
+                let v = if x.kind == LIST { m.h.item(x, k) } else { m.h.value(x, k) }
+                m.h.share(v)
+                let name = if x.kind == LIST { count(k) } else { m.h.key(x, k) }
+                let from = m.h.open_object()
+                m.h.cells.push(key)
+                m.h.cells.push(name)
+                m.h.cells.push(value)
+                m.h.cells.push(v)
+                items.push(m.h.object_since(from))
+            }
+            good(m.h.list_from(items))
+        }
+        NV_from_entries_0 => m.from_entries(x),
+        NV_tostring_0 => good(m.h.plain_text(x)),
+        NV_tojson_0 => {
+            let out = std.bytes.Bytes.new()
+            m.h.print(x, FLAT, 0, mut out)
+            good(m.h.text_of(out))
+        }
+        NV_fromjson_0 => {
+            if x.kind != TEXT { return Answer.Bad { v: m.h.complaint_after(x, " only strings can be parsed") } }
+            let own = std.bytes.Bytes.new()
+            own.push_bytes(m.h.bytes(x))
+            let why = std.bytes.Bytes.new()
+            if m.h.parse(own, mut why) is .Some(v) { return good(v) }
+            let e = m.h.text_of(joined([why, b" (while parsing '", own, b"')"]))
+            Answer.Bad { v: e }
+        }
+        NV_tonumber_0 => {
+            if is_number(x) { return good(x) }
+            if x.kind == TEXT {
+                let own = std.bytes.Bytes.new()
+                own.push_bytes(m.h.bytes(x))
+                if own.len() > 0 && std.bytes.find_byte(own, 0, own.len(), 0) == own.len() { if m.h.number_of(own) is .Some(v) { return good(v) } }
+            }
+            Answer.Bad { v: m.h.complaint_after(x, " cannot be parsed as a number") }
+        }
+        NV_toboolean_0 => {
+            if x.kind == TRUE || x.kind == FALSE { return good(x) }
+            if x.kind == TEXT {
+                if m.h.bytes(x) == b"true"[..] { return good(YES) }
+                if m.h.bytes(x) == b"false"[..] { return good(NO) }
+            }
+            Answer.Bad { v: m.h.complaint_after(x, " cannot be parsed as a boolean") }
+        }
+        NV_type_0 => good(m.h.text_of(std.bytes.of_str(kind_name(x)))),
+        NV_reverse_0 => {
+            if x.kind == NULL { return good(m.h.empty_list()) }
+            if x.kind == OBJECT && m.h.entries(x) == 0 { return good(m.h.empty_list()) }
+            if x.kind == TEXT && x.size == 0 { return good(m.h.empty_list()) }
+            if x.kind != LIST {
+                // The original counts the length and then looks for the last item.
+                if x.kind == TRUE || x.kind == FALSE { return Answer.Bad { v: m.h.complaint_after(x, " has no length") } }
+                let n = if x.kind == TEXT { characters(m.h.bytes(x)).to_f64() } else if x.kind == OBJECT { m.h.entries(x).to_f64() } else { m.h.float(x).abs() }
+                if n == 0.0 { return good(m.h.empty_list()) }
+                return m.h.look_up(x, number(n - 1.0))
+            }
+            let order: Vec<u32> = []
+            for k in 0..x.size { order.push(x.size - 1 - k) }
+            good(m.h.arranged(x, order))
+        }
+        NV_add_0 => {
+            if x.kind != LIST && x.kind != OBJECT { return Answer.Bad { v: m.h.complaint_after_words("Cannot iterate over ", x) } }
+            let v = NOTHING
+            for k in 0..(if x.kind == LIST { x.size.to_u64() } else { m.h.entries(x) }) {
+                let y = if x.kind == LIST { m.h.item(x, k) } else { m.h.value(x, k) }
+                m.h.share(y)
+                match m.h.compute(v, y, S_PLUS) {
+                    .Good { v: w } => { v = w }
+                    .Bad { v: e } => return Answer.Bad { v: e }
+                }
+            }
+            good(v)
+        }
+        NV__flatten_1 => {
+            if x.kind != LIST && x.kind != OBJECT { return Answer.Bad { v: m.h.complaint_after_words("Cannot iterate over ", x) } }
+            let items: Vec<Val> = []
+            if m.h.flatten(x, m.get(i.c + 1), mut items) is .Some(e) { return Answer.Bad { v: e } }
+            good(m.h.list_from(items))
+        }
+        NV_explode_0 => {
+            if x.kind != TEXT { return m.h.bad_text("explode input must be a string") }
+            let items: Vec<Val> = []
+            let d = m.h.bytes(x)
+            let k: u64 = 0
+            while k < d.len() {
+                let (c, n) = decode(d[k..])
+                items.push(count(c.to_u64()))
+                k += n
+            }
+            good(m.h.list_from(items))
+        }
+        NV_implode_0 => {
+            if x.kind != LIST { return m.h.bad_text("implode input must be an array") }
+            let out = std.bytes.Bytes.new()
+            for k in 0..x.size.to_u64() {
+                let v = m.h.item(x, k)
+                if !is_number(v) { return Answer.Bad { v: m.h.complaint_after(v, " can't be imploded, unicode codepoint needs to be numeric") } }
+                let c = m.h.float(v)
+                if std.f64.is_nan(c) || c < 0.0 || c > 1114111.0 || (c >= 55296.0 && c < 57344.0) { push_code(mut out, 0xFFFD) } else { push_code(mut out, c.to_u32()) }
+            }
+            good(m.h.text_of(out))
+        }
+        NV_ascii_downcase_0 | NV_ascii_upcase_0 => {
+            if x.kind != TEXT { return m.h.bad_text("explode input must be a string") }
+            let out = std.bytes.Bytes.new()
+            let up = i.b.to_u8() == NV_ascii_upcase_0
+            for c in m.h.bytes(x) { out.push_byte(if up && c >= 'a' && c <= 'z' { c - 32 } else if !up && c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+            good(m.h.text_of(out))
+        }
+        NV_trim_0 | NV_ltrim_0 | NV_rtrim_0 => {
+            if x.kind != TEXT { return m.h.bad_text("trim input must be a string") }
+            let d = m.h.bytes(x)
+            let (a, b) = (0u64, d.len())
+            if i.b.to_u8() != NV_rtrim_0 { while a < b && is_blank_code(d[a]) { a += 1 } }
+            if i.b.to_u8() != NV_ltrim_0 { while b > a && is_blank_code(d[b - 1]) { b -= 1 } }
+            good(Val { kind: TEXT, size: (b - a).to_u32(), at: x.at + a })
+        }
+        NV_startswith_1 | NV_endswith_1 | NV_ltrimstr_1 | NV_rtrimstr_1 | NV_trimstr_1 => {
+            let y = m.get(i.c + 1)
+            let op = i.b.to_u8()
+            if x.kind != TEXT || y.kind != TEXT { return m.h.bad_text(if op == NV_endswith_1 || op == NV_rtrimstr_1 { "endswith() requires string inputs" } else { "startswith() requires string inputs" }) }
+            let d = m.h.bytes(x)
+            let s = m.h.bytes(y)
+            let n = s.len()
+            let first = std.bytes.starts_with(d, s)
+            let last = d.len() >= n && d[d.len() - n..] == s
+            if op == NV_startswith_1 { return good(truth(first)) }
+            if op == NV_endswith_1 { return good(truth(last)) }
+            let (a, b) = (0u64, d.len())
+            if op != NV_rtrimstr_1 && first { a = n }
+            if op != NV_ltrimstr_1 && last && b - a >= n { b -= n }
+            good(Val { kind: TEXT, size: (b - a).to_u32(), at: x.at + a })
+        }
+        NV_split_1 => {
+            let y = m.get(i.c + 1)
+            if x.kind != TEXT || y.kind != TEXT { return m.h.bad_text("split input and separator must be strings") }
+            good(m.h.split(x, y))
+        }
+        NV_join_1 => m.join(x, m.get(i.c + 1)),
+        NV_indices_1 => {
+            let y = m.get(i.c + 1)
+            if x.kind == TEXT && y.kind == TEXT {
+                let items: Vec<Val> = []
+                if y.size > 0 {
+                    let d = m.h.bytes(x)
+                    let s = m.h.bytes(y)
+                    let (at, seen, chars) = (0u64, 0u64, 0u64)
+                    while find_text(d, s, at) is .Some(k) {
+                        chars += characters(d[seen..k])
+                        seen = k
+                        items.push(count(chars))
+                        at = k + 1
+                    }
+                }
+                return good(m.h.list_from(items))
+            }
+            if x.kind == LIST && y.kind == LIST { return good(m.h.places(x, y)) }
+            if x.kind == LIST {
+                let items: Vec<Val> = []
+                for k in 0..x.size.to_u64() { if m.h.equal(m.h.item(x, k), y) { items.push(count(k)) } }
+                return good(if items.is_empty() { NOTHING } else { m.h.list_from(items) })
+            }
+            m.h.look_up(x, y)
+        }
+        NV_getpath_1 => {
+            let l = m.get(i.c + 1)
+            if l.kind != LIST { return m.h.bad_text("Path must be specified as an array") }
+            let keys: Vec<Val> = []
+            for k in 0..l.size.to_u64() { keys.push(m.h.item(l, k)) }
+            let r = m.h.get_path(x, keys)
+            if r is .Good { v } { m.h.share(v) }
+            r
+        }
+        NV_setpath_2 => {
+            let l = m.get(i.c + 1)
+            if l.kind != LIST { return m.h.bad_text("Path must be specified as an array") }
+            let keys: Vec<Val> = []
+            for k in 0..l.size.to_u64() { keys.push(m.h.item(l, k)) }
+            let v = m.get(i.c + 2)
+            m.h.share(v)
+            if i.d == 0 { m.h.share(x) } else { m.guard(x) }
+            m.h.set_path(x, keys, v)
+        }
+        NV_delpaths_1 => {
+            m.h.share(x)
+            m.h.delete_paths(x, m.get(i.c + 1))
+        }
+        NV__match_3 => m.find_matches(x, m.get(i.c + 1), m.get(i.c + 2), is_true(m.get(i.c + 3))),
+        NV_format_1 => {
+            let f = m.get(i.c + 1)
+            if f.kind != TEXT { return Answer.Bad { v: m.h.complaint_after(f, " is not a valid format") } }
+            m.h.format(x, f)
+        }
+        NV_bsearch_1 => {
+            let y = m.get(i.c + 1)
+            if x.kind != LIST { return Answer.Bad { v: m.h.complaint_after(x, " cannot be searched from") } }
+            let (a, b) = (0i64, x.size.to_i64())
+            while a < b {
+                let k = (a + b) / 2
+                let c = m.h.order(m.h.item(x, k.to_u64()), y)
+                if c == 0 { return good(count(k.to_u64())) }
+                if c < 0 { a = k + 1 } else { b = k }
+            }
+            good(number((-1 - a).to_f64()))
+        }
+        NV_infinite_0 => good(number(std.f64.INFINITY)),
+        NV_nan_0 => good(number(std.f64.NAN)),
+        NV_isinfinite_0 | NV_isnan_0 | NV_isnormal_0 => {
+            if !is_number(x) { return good(NO) }
+            let f = m.h.float(x)
+            good(truth(if i.b.to_u8() == NV_isnan_0 { std.f64.is_nan(f) } else if i.b.to_u8() == NV_isinfinite_0 { std.f64.is_infinite(f) } else { std.f64.is_finite(f) && f.abs() >= 2.2250738585072014e-308 }))
+        }
+        NV_env_0 => good(m.environment()),
+        NV_builtins_0 => {
+            let items: Vec<Val> = []
+            for n in NATIVES { if std.bytes.of_str(n.name).view_of()[0] != '_' {
+                let t = m.h.text_of(std.bytes.of_str("${n.name}/${n.arity}"))
+                items.push(t)
+            } }
+            for n in WRITTEN { if std.bytes.of_str(n.name).view_of()[0] != '_' {
+                let t = m.h.text_of(std.bytes.of_str("${n.name}/${n.arity}"))
+                items.push(t)
+            } }
+            good(m.h.list_from(items))
+        }
+        NV_input_0 => m.next_input(),
+        NV_debug_0 => {
+            let out = std.bytes.Bytes.new()
+            let t = m.h.text_of(b"DEBUG:")
+            let l = m.h.list_from([t, x])
+            let look = m.look.clone()
+            look.tall = false
+            m.h.print(l, look, 0, mut out)
+            out.push_byte('\n')
+            m.tell(out)
+            m.h.share(x)
+            good(x)
+        }
+        NV_stderr_0 => {
+            let out = std.bytes.Bytes.new()
+            if x.kind == TEXT { out.push_bytes(m.h.bytes(x)) } else { m.h.print(x, FLAT, 0, mut out) }
+            m.tell(out)
+            m.h.share(x)
+            good(x)
+        }
+        NV_halt_0 => {
+            m.halt = true
+            m.halt_status = 0
+            good(x)
+        }
+        NV_halt_error_1 => {
+            let s = m.get(i.c + 1)
+            if !is_number(s) { return Answer.Bad { v: m.h.complaint_after(x, " halt_error/1: number required") } }
+            m.halt = true
+            m.halt_status = (whole(m.h.float(s)) & 255).to_u8()
+            let out = std.bytes.Bytes.new()
+            if x.kind == TEXT { out.push_bytes(m.h.bytes(x)) } else if x.kind != NULL {
+                m.h.print(x, FLAT, 0, mut out)
+                out.push_byte('\n')
+            }
+            m.flush()
+            m.tell(out)
+            good(x)
+        }
+        NV_input_filename_0 => {
+            if m.io.next == 0 { return good(NOTHING) }
+            if m.io.files.is_empty() { return good(m.h.text_of(b"<stdin>")) }
+            good(m.h.text_of(m.io.files[m.io.next - 1]))
+        }
+        NV_input_line_number_0 => good(count(m.io.lines)),
+        NV_get_search_list_0 => {
+            let items: Vec<Val> = []
+            if m.library.given { for p in m.library.paths { items.push(m.h.text_of(p)) } } else { for p in ["~/.jq", "$$ORIGIN/../lib/jq", "$$ORIGIN/../lib"] { items.push(m.h.text_of(std.bytes.of_str(p))) } }
+            good(m.h.list_from(items))
+        }
+        NV_now_0 => {
+            let t: [i64; 2] = [0; 2]
+            let _ = kit.Sys.clock_gettime(0, mut t)
+            good(number(t[0].to_f64() + (t[1] / 1000).to_f64() / 1000000.0))
+        }
+        NV_modulemeta_0 => m.about_module(x),
+        _ => m.curve(i, x),
+    }
+}
+
+/// `sort`, `group_by` and so on: `keys` are what the items are ordered by.
+fn Vm.sort_with(mut m: Vm, x: Val, keys: Val, op: u8) -> Answer {
+    if x.kind != LIST || keys.kind != LIST {
+        if op == NF_MIN_BY || op == NF_MAX_BY { return Answer.Bad { v: m.h.complaint_two(x, keys, " cannot be iterated over") } }
+        if keys.kind == LIST { return Answer.Bad { v: m.h.complaint_two(x, keys, " cannot be sorted, as they are not both arrays") } }
+        return Answer.Bad { v: m.h.complaint_after(x, " cannot be sorted, as it is not an array") }
+    }
+    let n = keys.size.to_u64()
+    if op == NF_MIN_BY || op == NF_MAX_BY {
+        if n == 0 { return good(NOTHING) }
+        let best: u64 = 0
+        for k in 1..n {
+            let c = m.h.order(m.h.item(keys, k), m.h.item(keys, best))
+            if (op == NF_MIN_BY && c < 0) || (op == NF_MAX_BY && c >= 0) { best = k }
+        }
+        let v = m.h.item(x, best)
+        m.h.share(v)
+        return good(v)
+    }
+    let order = m.h.sorted_items(keys)
+    if op == NF_SORT_BY { return good(m.h.arranged(x, order)) }
+    let groups: Vec<Val> = []
+    let k: u64 = 0
+    while k < n {
+        let end = k + 1
+        while end < n && m.h.order(m.h.item(keys, order[k].to_u64()), m.h.item(keys, order[end].to_u64())) == 0 { end += 1 }
+        if op == NF_GROUP_BY {
+            let part: Vec<u32> = []
+            for i in k..end { part.push(order[i]) }
+            groups.push(m.h.arranged(x, part))
+        } else {
+            let v = m.h.item(x, order[k].to_u64())
+            m.h.share(v)
+            groups.push(v)
+        }
+        k = end
+    }
+    good(m.h.list_from(groups))
+}
+
+fn Vm.from_entries(mut m: Vm, x: Val) -> Answer {
+    if x.kind != LIST && x.kind != OBJECT { return Answer.Bad { v: m.h.complaint_after_words("Cannot iterate over ", x) } }
+    let v = m.h.empty_object()
+    let names = ["key", "k", "name", "Name", "Key", "K"]
+    let values = ["value", "v", "Value", "V"]
+    for k in 0..(if x.kind == LIST { x.size.to_u64() } else { m.h.entries(x) }) {
+        let e = if x.kind == LIST { m.h.item(x, k) } else { m.h.value(x, k) }
+        let key = NOTHING
+        for n in names {
+            let t = m.h.text_of(std.bytes.of_str(n))
+            match m.h.look_up(e, t) {
+                .Good { v: w } => {
+                    if w.kind != NULL {
+                        key = w
+                        // `false` is only taken if nothing better follows.
+                        if w.kind != FALSE { break }
+                    }
+                }
+                .Bad { v: w } => return Answer.Bad { v: w }
+            }
+        }
+        let value = NOTHING
+        if e.kind == OBJECT { for n in values {
+            let t = m.h.text_of(std.bytes.of_str(n))
+            if m.h.find(e, t) is .Some(i) {
+                value = m.h.value(e, i)
+                break
+            }
+        } }
+        if key.kind != TEXT {
+            if key.kind == NULL || key.kind >= LIST { return Answer.Bad { v: m.h.complaint_both("Cannot use ", key, " as object key") } }
+            key = m.h.plain_text(key)
+        }
+        m.h.share(value)
+        v = m.h.set(v, key, value)
+    }
+    good(v)
+}
+
+fn Vm.join(mut m: Vm, x: Val, by: Val) -> Answer {
+    if x.kind != LIST && x.kind != OBJECT { return Answer.Bad { v: m.h.complaint_after_words("Cannot iterate over ", x) } }
+    let n = if x.kind == LIST { x.size.to_u64() } else { m.h.entries(x) }
+    let out = NOTHING
+    for k in 0..n {
+        let e = if x.kind == LIST { m.h.item(x, k) } else { m.h.value(x, k) }
+        if k == 0 { out = m.h.text_of(b"") } else { match m.h.compute(out, by, S_PLUS) {
+            .Good { v } => { out = v }
+            .Bad { v } => return Answer.Bad { v }
+        } }
+        let y = if e.kind == NULL { m.h.text_of(b"") } else if e.kind <= PLAIN { m.h.plain_text(e) } else { e }
+        match m.h.compute(out, y, S_PLUS) {
+            .Good { v } => { out = v }
+            .Bad { v } => return Answer.Bad { v }
+        }
+    }
+    good(if n == 0 { m.h.text_of(b"") } else { out })
+}
+
+/// Functions of numbers.
+fn Vm.curve(mut m: Vm, i: Ins, x: Val) -> Answer needs { kit.Io, Libm } {
+    let op = i.b.to_u8()
+    let first = NF_FIRST_NAMED + NATIVES.len().to_u8()
+    if op >= first {
+        if !is_number(x) { return m.need_number(x) }
+        let f = m.h.float(x)
+        let c = op - first
+        if c == C_frexp || c == C_modf || c == C_lgamma_r {
+            let k = 0i32
+            let w = 0.0
+            let y = if c == C_frexp { Libm.frexp(f, mut k) } else if c == C_modf { Libm.modf(f, mut w) } else { Libm.lgamma_r(f, mut k) }
+            if std.f64.is_infinite(f) || std.f64.is_nan(f) { if c == C_frexp { k = 0 } }
+            return good(m.h.list_from([number(y), if c == C_modf { number(w) } else { number(k.to_f64()) }]))
+        }
+        return good(number(curve(c, f)))
+    }
+    if op == NV_fma_3 {
+        for k in 1..4u32 { if !is_number(m.get(i.c + k)) { return m.need_number(m.get(i.c + k)) } }
+        return good(number(Libm.fma(m.h.float(m.get(i.c + 1)), m.h.float(m.get(i.c + 2)), m.h.float(m.get(i.c + 3)))))
+    }
+    if op >= NV_gmtime_0 && op <= NV_strptime_1 { return m.dates(i, x) }
+    let (a, b) = (m.get(i.c + 1), m.get(i.c + 2))
+    if !is_number(a) { return m.need_number(a) }
+    if !is_number(b) { return m.need_number(b) }
+    good(number(curve_two(op, m.h.float(a), m.h.float(b))))
+}

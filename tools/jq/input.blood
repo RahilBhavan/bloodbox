@@ -1,0 +1,202 @@
+/// Getting the values that the program works on.
+namespace jq
+
+const CHUNK: u64 = 65536
+
+/// Reads more into the input block. False once there is nothing more in any file.
+fn Vm.read_more(mut m: Vm) -> bool needs { kit.Io } {
+    loop {
+        if m.io.ended {
+            if m.io.next > 0 && m.io.next >= m.io.files.len() { return false }
+            // With no files, standard input is the only one.
+            if m.io.files.is_empty() {
+                if m.io.next > 0 { return false }
+                m.io.next = 1
+                m.io.fd = 0
+                m.io.ended = false
+            } else {
+                let k = m.io.next
+                m.io.next += 1
+                m.io.lines = 0
+                m.io.passed = 0
+                m.io.ends = 0
+                try {
+                    m.io.fd = kit.open(m.io.files[k], 0o2000000)?
+                    m.io.ended = false
+                } catch { std.os.Errno { code } => {
+                    m.flush()
+                    m.tell(joined([b"jq: error: Could not open file ", m.io.files[k], b": ", std.bytes.of_str(kit.reason(code)), b"\n"]))
+                    m.io.failures += 1
+                    continue
+                } }
+            }
+        }
+        let old = m.h.input.len()
+        m.h.input.resize(old + CHUNK, 0)
+        let got: u64 = 0
+        try { got = kit.read(m.io.fd, mut m.h.input.slice_mut(old, old + CHUNK))? } catch { std.os.Errno { code } => {
+            m.flush()
+            m.tell(joined([b"jq: error: ", std.bytes.of_str(kit.reason(code)), b"\n"]))
+            m.io.failures += 1
+        } }
+        m.h.input.truncate(old + got)
+        if got > 0 {
+            for c in m.h.input.view_range(old, old + got) { if c == '\n' { m.io.ends += 1 } }
+            if !m.io.started {
+                m.io.started = true
+                if !m.io.raw && !m.io.reader.skip_mark(mut m.h) {
+                    m.io.broken = true
+                    m.io.silent = m.io.reader.seq
+                }
+            }
+            return true
+        }
+        if m.io.fd > 0 { let _ = kit.Sys.close(m.io.fd) }
+        m.io.ended = true
+    }
+    false
+}
+
+fn Vm.flush(mut m: Vm) needs { kit.Io } {
+    if !m.out.is_empty() {
+        try { kit.write_all(1, m.out)? } catch { std.os.Errno { code } => {
+            m.tell(joined([b"jq: error: writing output failed: ", std.bytes.of_str(kit.reason(code)), b"\n"]))
+            kit.finish(2)
+        } }
+        m.out.clear()
+    }
+}
+
+/// The next value, or None when there is none. A failure is `io.broken` with a message.
+fn Vm.fetch(mut m: Vm) -> Option<Val> needs { kit.Io } {
+    if m.io.slurp && !m.io.slurped {
+        m.io.slurped = true
+        if m.io.raw {
+            while m.read_more() {}
+            m.io.lines = m.io.ends
+            let from = m.h.text.len()
+            m.h.text.push_bytes(m.h.input)
+            let _ = m.h.mend(from)
+            return .Some(m.h.text_since(from))
+        }
+        let items: Vec<Val> = []
+        while m.fetch_one() is .Some(v) { items.push(v) }
+        if m.io.broken { return .None }
+        return .Some(m.h.list_from(items))
+    }
+    if m.io.slurp { return .None }
+    m.fetch_one()
+}
+
+fn Vm.fetch_one(mut m: Vm) -> Option<Val> needs { kit.Io } {
+    if m.io.broken { return .None }
+    if m.io.raw { return m.fetch_line() }
+    loop {
+        let before = m.io.reader.at
+        match m.io.reader.step(mut m.h, m.io.none) {
+            .Value { v } => {
+                m.count_lines(before)
+                // The line that it ends on counts as read.
+                let at = m.io.reader.at
+                let size = m.h.input.len()
+                m.io.lines = m.io.passed + (if std.bytes.find_byte(m.h.input, at, size, '\n') < size { 1 } else { 0 })
+                return .Some(v)
+            }
+            .More => {
+                m.count_lines(before)
+                if !m.read_more() { m.io.none = true }
+                if m.io.broken && m.io.message.is_empty() {
+                    if !m.io.silent { m.io.message.push_str("Malformed BOM") }
+                    return .None
+                }
+            }
+            .End => return .None,
+            .Bad { why } => {
+                if m.io.reader.seq {
+                    // Only this value is lost.
+                    let (line, column) = m.io.reader.place(m.h.input, m.io.reader.at)
+                    let own = joined([b"jq: ignoring parse error: ", std.bytes.of_str(why), if m.io.reader.at_end { b" at EOF"[..] } else { b"x"[..0] }, std.bytes.of_str(" at line $line, column $column")])
+                    let at = m.io.reader.at
+                    let cut = at > 0 && m.h.input.byte(at - 1) == MARK
+                    own.push_str(if cut || m.io.reader.at_end { "\n" } else { " (need RS to resync)\n" })
+                    m.flush()
+                    m.tell(own)
+                    m.count_lines(before)
+                    m.io.reader.reset()
+                    continue
+                }
+                m.io.broken = true
+                m.io.message.push_str(why)
+                let (line, column) = m.io.reader.place(m.h.input, m.io.reader.at)
+                if m.io.reader.at_end { m.io.message.push_str(" at EOF") }
+                m.io.message.push_str(" at line ")
+                m.io.message.push_u64(line)
+                m.io.message.push_str(", column ")
+                m.io.message.push_u64(column)
+                if m.io.stream_errors {
+                    // It is a result like others, and reading goes on after it.
+                    let t = m.h.text_of(m.io.message)
+                    m.io.message.clear()
+                    let p = m.io.reader.path_list(mut m.h)
+                    let ended = m.io.reader.at_end
+                    m.count_lines(before)
+                    m.io.reader.reset()
+                    m.io.broken = false
+                    // The rest of the line is lost.
+                    let at = m.io.reader.at
+                    let size = m.h.input.len()
+                    if ended { m.io.reader.at = size } else if at == 0 || m.h.input.byte(at - 1) != '\n' {
+                        m.io.reader.at = std.num.min(std.bytes.find_byte(m.h.input, at, size, '\n') + 1, size)
+                        m.count_lines(at)
+                    }
+                    return .Some(m.h.list_from([t, p]))
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// Counts the lines that were passed since `before`. A line counts as soon as something in it was needed.
+fn Vm.count_lines(mut m: Vm, before: u64) {
+    let d = m.h.input.view_range(before, m.io.reader.at)
+    let n: u64 = 0
+    for c in d { if c == '\n' { n += 1 } }
+    m.io.passed += n
+    m.io.lines = m.io.passed
+}
+
+fn Vm.fetch_line(mut m: Vm) -> Option<Val> needs { kit.Io } {
+    loop {
+        let r = m.io.reader.at
+        let size = m.h.input.len()
+        let end = std.bytes.find_byte(m.h.input, r, size, '\n')
+        if end < size || (m.io.none && r < size) {
+            m.io.reader.at = std.num.min(end + 1, size)
+            if end < size {
+                m.io.passed += 1
+                m.io.lines = m.io.passed
+            }
+            let from = m.h.text.len()
+            m.h.text.push_bytes(m.h.input.view_range(r, end))
+            let _ = m.h.mend(from)
+            return .Some(m.h.text_since(from))
+        }
+        if m.io.none { return .None }
+        if !m.read_more() { m.io.none = true }
+    }
+    .None
+}
+
+/// `input` in a program.
+fn Vm.next_input(mut m: Vm) -> Answer needs { kit.Io } {
+    m.io.asked = true
+    if m.fetch() is .Some(v) { return good(v) }
+    if m.io.broken && !m.io.message.is_empty() {
+        let e = m.h.text_of(m.io.message)
+        m.io.message.clear()
+        return Answer.Bad { v: e }
+    }
+    m.h.bad_text("break")
+}

@@ -4,7 +4,7 @@
 FROM docker.io/library/archlinux:base-20261220.0.641360@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
 RUN echo 'Server=https://archive.archlinux.org/repos/2026/12/20/$repo/os/$arch' > /etc/pacman.d/mirrorlist \
  && again() { for i in 1 2 3 4; do "$@" && return; sleep 10; done; return 1; } \
- && again pacman -Syu --noconfirm --needed python bubblewrap git \
+ && again pacman -Syu --noconfirm --needed python bubblewrap git jq oniguruma \
  && again pacman -U --noconfirm https://archive.archlinux.org/packages/r/ripgrep/ripgrep-15.2.0-1-x86_64.pkg.tar.zst \
    https://archive.archlinux.org/packages/c/curl/curl-8.23.0-1-x86_64.pkg.tar.zst \
  && rm -rf /var/cache/pacman/pkg

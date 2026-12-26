@@ -1,0 +1,869 @@
+/// Turning programs into instructions.
+///
+/// Every expression leaves its result in a place of its own in the frame of the function around it. A place is written once on the way
+/// forward, so going back to a fork needs nothing restored. Functions are translated when they are first called, once for values and
+/// once more if they are used where a path is wanted; there, each result comes with the path that led to it.
+namespace jq
+
+// Instructions. `a` is mostly where the result goes. Operands with the top bit set are constants.
+const DO_MOVE: u8 = 0
+/// Marks what is in place a as used more than once.
+const DO_SHARE: u8 = 1
+/// a: result, b: how many functions further out, c: the place there.
+const DO_LOAD: u8 = 2
+/// a := b[c]
+const DO_INDEX: u8 = 3
+/// a := b[c : c + 1]
+const DO_SLICE: u8 = 4
+/// Makes ready to go through b, with place c for counting. DO_NEXT follows.
+const DO_EACH: u8 = 5
+/// Goes on at a when everything after this has been tried.
+const DO_FORK: u8 = 6
+const DO_JUMP: u8 = 7
+const DO_BACK: u8 = 8
+/// a := b op c, with op in the next instruction's a.
+const DO_BINARY: u8 = 9
+const DO_NEGATE: u8 = 10
+/// Goes to b if a is false or null.
+const DO_UNLESS: u8 = 11
+/// a := whether b is true.
+const DO_TRUTH: u8 = 12
+/// Calls function b with input c. a: result. The arguments follow, one instruction each.
+const DO_CALL: u8 = 13
+/// The same for an argument of the function itself: b: levels out, d: which.
+const DO_CALL_PARAM: u8 = 14
+/// Argument of a call: a: 0 a new closure of body b, 1 an argument passed on (b levels out, c which).
+const DO_ARGUMENT: u8 = 15
+const DO_RETURN: u8 = 16
+/// The program's result.
+const DO_EMIT: u8 = 17
+/// Begins to collect a list in a, with place c for how it began. Goes on at b when everything was tried.
+const DO_COLLECT: u8 = 18
+/// Adds b to the list in a and goes back. c: the same place as in DO_COLLECT.
+const DO_ADD: u8 = 19
+/// Ends what DO_COLLECT or DO_KEEP began.
+const DO_COLLECTED: u8 = 20
+/// Begins a state in place a that lasts while going back. Goes on at b.
+const DO_KEEP: u8 = 21
+/// a := the state in b, which becomes null.
+const DO_TAKE: u8 = 22
+/// The state in a := b. d: the place of DO_KEEP. c: 0 goes back after that, 1 goes on.
+const DO_PUT: u8 = 23
+/// Errors from here on go to b, with the error in a.
+const DO_TRY: u8 = 24
+/// What follows isn't part of the try in place a any more.
+const DO_TRIED: u8 = 25
+/// Remembers in a how many forks there are.
+const DO_LABEL: u8 = 26
+/// Forgets all forks since the label that is b levels out in place c, and goes back.
+const DO_BREAK: u8 = 27
+/// The same, but goes on: only the first result was wanted. a: the label.
+const DO_CUT: u8 = 28
+/// a := native function b of the values from place c on.
+const DO_NATIVE: u8 = 29
+/// a := an object of the d values from place b on, keys and values in turn.
+const DO_OBJECT: u8 = 30
+/// a := the text of the parts from place b on, d of them, with format c.
+const DO_STRING: u8 = 31
+/// a := each number from place b up to b + 1 in steps of b + 2, with place c for counting.
+const DO_RANGE: u8 = 32
+/// a := path b with key c.
+const DO_PATH: u8 = 33
+/// a := path b with the slice from c to c + 1.
+const DO_PATH_SLICE: u8 = 34
+/// a := each item of b in turn, counted in c.
+const DO_NEXT: u8 = 35
+/// Fails if a isn't a value with a path b. c: 0 at the end, 1 before looking up key d, 2 before going through all.
+const DO_CHECK_PATH: u8 = 36
+/// a := path b as a list.
+const DO_PATH_LIST: u8 = 37
+/// a := setpath of b, with path c and value d.
+const DO_SET_PATH: u8 = 38
+/// a := what is at path c in b.
+const DO_GET_PATH: u8 = 39
+/// The same, and takes it out of b, which is about to be changed there.
+const DO_TAKE_PATH: u8 = 40
+/// a := the path b with all of the keys in list c, and goes on with DO_GET_PATH of input d in a + 1.
+const DO_PATH_JOIN: u8 = 41
+/// Fails with b as the message.
+const DO_FAIL: u8 = 42
+/// Fails with "Break" unless ... place a counts down; goes to b when it reaches zero.
+const DO_COUNT: u8 = 43
+/// a := what is known about where the program is: b which.
+const DO_STATE: u8 = 44
+/// a := the next input, or an error.
+const DO_INPUT: u8 = 45
+/// Fails if place a isn't fit as a key: c: 0.
+const DO_KEY: u8 = 46
+/// a := the value of b if it is one that lies at path c, checked as DO_CHECK_PATH does. The path of a new value is unknown.
+const DO_NO_PATH: u8 = 47
+
+/// a := the key of the item of b that DO_NEXT gave last, counted in c.
+const DO_KEY_OF: u8 = 48
+
+/// Before a is changed: marks it as shared if a fork may need it as it is. b: the place of the DO_KEEP around it.
+const DO_OWN: u8 = 49
+
+const CONSTANT: u32 = 0x80000000
+
+@derive(Copy)
+struct Ins { op: u8, a: u32, b: u32, c: u32, d: u32 }
+
+// Names that can be used, each with the one before it.
+const S_FUNCTION: u8 = 0
+/// An argument that is called: `data` says which.
+const S_PARAMETER: u8 = 1
+const S_VARIABLE: u8 = 2
+const S_JUMP: u8 = 3
+
+@derive(Copy)
+struct Scope { kind: u8, from: u32, to: u32, arity: u32, data: u32, level: u32, up: u32 }
+
+/// Something with a frame of its own: the program, a function or an argument.
+@derive(Copy)
+struct Body { node: u32, scope: u32, level: u32, params: u32, plain: u32, paths: u32, plain_size: u32, paths_size: u32, function: bool }
+
+const NOT_YET: u32 = 0xffffffff
+/// Two cells at the start of each frame say where to go back to and what is around it.
+const FRAME: u32 = 2
+
+struct Code {
+    tree: Tree = Tree {}
+    ins: Vec<Ins> = []
+    scopes: Vec<Scope> = []
+    bodies: Vec<Body> = []
+    errors: Vec<Broken> = []
+    /// While one body is translated: its level, and the next free place.
+    level: u32 = 0
+    next: u32 = 0
+    /// The names of built-in functions that were read already: scope of each.
+    known: Vec<u32> = []
+    /// Functions from files or the program itself that are used, to be translated before it starts.
+    queue: Vec<u32> = []
+}
+
+/// A result: its place, and that of its path when one is wanted.
+@derive(Copy)
+struct Out { v: u32, p: u32 }
+
+fn Code.emit(mut c: Code, op: u8, a: u32, b: u32, x: u32, d: u32) -> u32 {
+    c.ins.push(Ins { op, a, b, c: x, d })
+    (c.ins.len() - 1).to_u32()
+}
+
+fn Code.here(c: Code) -> u32 { c.ins.len().to_u32() }
+
+fn Code.slot(mut c: Code) -> u32 {
+    c.next += 1
+    c.next - 1
+}
+
+/// Lets the jump at `k` go to here.
+fn Code.land(mut c: Code, k: u32) {
+    let i = c.ins[k.to_u64()]
+    let to = c.here()
+    if i.op == DO_FORK || i.op == DO_JUMP { i.a = to } else { i.b = to }
+    c.ins[k.to_u64()] = i
+}
+
+fn Code.wrong(mut c: Code, move why: std.bytes.Bytes, from: u32, to: u32) { c.errors.push(Broken { why, from: from.to_u64(), to: to.to_u64() }) }
+
+fn Code.name(c: Code, from: u32, to: u32) -> [u8] from { c } { c.tree.source.view_range(from.to_u64(), to.to_u64()) }
+
+/// Looks for a name. NONE if it isn't there.
+fn Code.look(c: Code, scope: u32, name: [u8], kinds: u8, arity: u32) -> u32 {
+    let k = scope
+    // `a::b` is `b` of module `a`.
+    if kinds == S_FUNCTION { if find_text(name, b"::", 0) is .Some(at) {
+        while k != NONE {
+            let s = c.scopes[k.to_u64()]
+            if s.kind == S_LIBRARY && c.name(s.from, s.to) == name[..at] {
+                let i = s.data
+                while i != NONE && c.scopes[i.to_u64()].kind != S_BOTTOM {
+                    let t = c.scopes[i.to_u64()]
+                    if t.kind == S_FUNCTION && t.arity == arity && c.name(t.from, t.to) == name[at + 2..] { return i }
+                    i = t.up
+                }
+                return NONE
+            }
+            k = s.up
+        }
+        return NONE
+    } }
+    while k != NONE {
+        let s = c.scopes[k.to_u64()]
+        let fits = if kinds == S_FUNCTION { s.kind <= S_PARAMETER && s.arity == arity } else { s.kind == kinds }
+        if fits && c.name(s.from, s.to) == name { return k }
+        k = s.up
+    }
+    NONE
+}
+
+fn Code.bind(mut c: Code, kind: u8, from: u32, to: u32, arity: u32, data: u32, up: u32) -> u32 {
+    c.scopes.push(Scope { kind, from, to, arity, data, level: c.level, up })
+    (c.scopes.len() - 1).to_u32()
+}
+
+/// Makes a function known. Returns the scope in which it is.
+fn Code.define(mut c: Code, f: u32, scope: u32) -> u32 {
+    let n = c.tree.nodes[f.to_u64()]
+    let name = c.tree.spans[n.d.to_u64()]
+    let body = c.bodies.len().to_u32()
+    let inner = c.bind(S_FUNCTION, name.from.to_u32(), name.to.to_u32(), n.b, body, scope)
+    c.bodies.push(Body { node: f, scope: inner, level: c.level + 1, params: n.b, plain: NOT_YET, paths: NOT_YET, plain_size: 0, paths_size: 0, function: true })
+    inner
+}
+
+fn Code.closure(mut c: Code, node: u32, scope: u32) -> u32 {
+    c.bodies.push(Body { node, scope, level: c.level + 1, params: 0, plain: NOT_YET, paths: NOT_YET, plain_size: 0, paths_size: 0, function: false })
+    (c.bodies.len() - 1).to_u32()
+}
+
+/// Checks the names in a function that is never called, as the original does for all of the program.
+fn Code.translate(mut c: Code, mut h: Heap, k: u32, paths: bool) {
+    let b = c.bodies[k.to_u64()]
+    let (level, next) = (c.level, c.next)
+    c.level = b.level
+    // The input comes first, then what is asked for as a value.
+    let input = FRAME + b.params
+    c.next = input + 2
+    let entry = c.here()
+    let scope = b.scope
+    let node = b.node
+    if b.function {
+        let n = c.tree.nodes[b.node.to_u64()]
+        for i in 0..n.b {
+            let q = c.tree.nodes[c.tree.kids[(n.a + i).to_u64()].to_u64()]
+            scope = c.bind(S_PARAMETER, q.c, q.d, 0, i, scope)
+        }
+        for i in 0..n.b {
+            let q = c.tree.nodes[c.tree.kids[(n.a + i).to_u64()].to_u64()]
+            if q.kind == N_VARIABLE {
+                // `$x` is the value of argument `x`.
+                let x = c.slot()
+                c.emit(DO_SHARE, input, 0, 0, 0)
+                c.emit(DO_CALL_PARAM, x, 0, input, i)
+                scope = c.bind(S_VARIABLE, q.c, q.d, 0, x, scope)
+            }
+        }
+        node = n.c
+    }
+    let r = c.expression(mut h, node, scope, Out { v: input, p: input + 1 }, true, paths)
+    let _ = c.emit(if b.level == 0 { DO_EMIT } else { DO_RETURN }, r.v, r.p, 0, 0)
+    let done = c.bodies[k.to_u64()]
+    if paths {
+        done.paths = entry
+        done.paths_size = c.next
+    } else {
+        done.plain = entry
+        done.plain_size = c.next
+    }
+    c.bodies[k.to_u64()] = done
+    c.level = level
+    c.next = next
+}
+
+/// A new value has no path. Used as one, it is an error, but only then.
+fn Code.pathless(mut c: Code, v: u32, input: Out, paths: bool) -> Out {
+    if !paths { return Out { v, p: 0 } }
+    let p = c.slot()
+    c.emit(DO_NO_PATH, p, v, input.v, input.p)
+    Out { v, p }
+}
+
+fn Code.constant(mut c: Code, v: Val) -> u32 { c.tree.constant(v) | CONSTANT }
+
+/// Translates an expression whose input is in `input`. With `last`, nothing after it needs that input.
+fn Code.expression(mut c: Code, mut h: Heap, node: u32, scope: u32, input: Out, last: bool, paths: bool) -> Out {
+    let n = c.tree.nodes[node.to_u64()]
+    match n.kind {
+        N_SELF => {
+            if !last { c.emit(DO_SHARE, input.v, 0, 0, 0) }
+            input
+        }
+        N_ALL => c.call_builtin(mut h, "recurse", [], scope, input, last, paths),
+        N_CONSTANT => c.pathless(n.a | CONSTANT, input, paths),
+        N_LOCATION => c.pathless(n.a | CONSTANT, input, paths),
+        N_STRING => c.string(mut h, n, scope, input, last, paths),
+        N_FORMAT => {
+            let args = c.slot()
+            c.emit(DO_MOVE, args, input.v, 0, 0)
+            let name = c.slot()
+            c.emit(DO_MOVE, name, n.a | CONSTANT, 0, 0)
+            let r = c.slot()
+            c.emit(DO_NATIVE, r, NF_FORMAT.to_u32(), args, 0)
+            c.pathless(r, input, paths)
+        }
+        N_INDEX => {
+            // The key comes first and changes most slowly.
+            let key = c.value(mut h, n.b, scope, input, false)
+            let t = c.looked_into(mut h, n.a, scope, input, last, paths)
+            let v = c.slot()
+            let p: u32 = 0
+            if paths {
+                c.emit(DO_CHECK_PATH, t.v, t.p, 1, key)
+                p = c.slot()
+            }
+            c.emit(DO_INDEX, v, t.v, key, 0)
+            if paths { c.emit(DO_PATH, p, t.p, key, 0) }
+            Out { v, p }
+        }
+        N_SLICE => {
+            let ends = c.slot()
+            let _ = c.slot()
+            let a = if n.b == NONE { c.constant(NOTHING) } else { c.value(mut h, n.b, scope, input, false) }
+            c.emit(DO_MOVE, ends, a, 0, 0)
+            let b = if n.c == NONE { c.constant(NOTHING) } else { c.value(mut h, n.c, scope, input, false) }
+            c.emit(DO_MOVE, ends + 1, b, 0, 0)
+            let t = c.looked_into(mut h, n.a, scope, input, last, paths)
+            let v = c.slot()
+            let p: u32 = 0
+            if paths {
+                c.emit(DO_CHECK_PATH, t.v, t.p, 3, ends)
+                p = c.slot()
+            }
+            c.emit(DO_SLICE, v, t.v, ends, 0)
+            if paths { c.emit(DO_PATH_SLICE, p, t.p, ends, 0) }
+            Out { v, p }
+        }
+        N_EACH => {
+            let t = c.looked_into(mut h, n.a, scope, input, last, paths)
+            let v = c.slot()
+            let k = c.slot()
+            if paths { c.emit(DO_CHECK_PATH, t.v, t.p, 2, 0) }
+            c.emit(DO_EACH, v, t.v, k, 0)
+            c.emit(DO_NEXT, v, t.v, k, 0)
+            if !paths { return Out { v, p: 0 } }
+            let key = c.slot()
+            let p = c.slot()
+            c.emit(DO_KEY_OF, key, t.v, k, 0)
+            c.emit(DO_PATH, p, t.p, key, 0)
+            Out { v, p }
+        }
+        N_PIPE => {
+            let x = c.expression(mut h, n.a, scope, input, last, paths)
+            c.expression(mut h, n.b, scope, x, true, paths)
+        }
+        N_COMMA => {
+            let r = c.pair(paths)
+            let f = c.emit(DO_FORK, 0, 0, 0, 0)
+            let x = c.expression(mut h, n.a, scope, input, false, paths)
+            c.deliver(r, x, paths)
+            let j = c.emit(DO_JUMP, 0, 0, 0, 0)
+            c.land(f)
+            let y = c.expression(mut h, n.b, scope, input, last, paths)
+            c.deliver(r, y, paths)
+            c.land(j)
+            r
+        }
+        N_NEGATE => {
+            let x = c.value(mut h, n.a, scope, input, last)
+            let v = c.slot()
+            c.emit(DO_NEGATE, v, x, 0, 0)
+            c.pathless(v, input, paths)
+        }
+        N_BINARY => {
+            // The right side changes most slowly.
+            let y = c.value(mut h, n.b, scope, input, false)
+            let x = c.value(mut h, n.a, scope, input, last)
+            let v = c.slot()
+            c.emit(DO_BINARY, v, x, y, n.c)
+            c.pathless(v, input, paths)
+        }
+        N_AND | N_OR => {
+            let v = c.slot()
+            let x = c.value(mut h, n.a, scope, input, false)
+            c.emit(DO_TRUTH, v, x, 0, 0)
+            let done: u32 = 0
+            if n.kind == N_AND { done = c.emit(DO_UNLESS, v, 0, 0, 0) } else {
+                let go = c.emit(DO_UNLESS, v, 0, 0, 0)
+                done = c.emit(DO_JUMP, 0, 0, 0, 0)
+                c.land(go)
+            }
+            let y = c.value(mut h, n.b, scope, input, last)
+            c.emit(DO_TRUTH, v, y, 0, 0)
+            c.land(done)
+            c.pathless(v, input, paths)
+        }
+        N_ELSE_VALUE => {
+            let r = c.pair(paths)
+            let found = c.slot()
+            c.emit(DO_MOVE, found, c.constant(NO), 0, 0)
+            let f = c.emit(DO_FORK, 0, 0, 0, 0)
+            let x = c.expression(mut h, n.a, scope, input, false, paths)
+            let skip = c.emit(DO_UNLESS, x.v, 0, 0, 0)
+            c.emit(DO_MOVE, found, c.constant(YES), 0, 0)
+            c.deliver(r, x, paths)
+            let j = c.emit(DO_JUMP, 0, 0, 0, 0)
+            c.land(skip)
+            c.emit(DO_BACK, 0, 0, 0, 0)
+            c.land(f)
+            let other = c.emit(DO_UNLESS, found, 0, 0, 0)
+            c.emit(DO_BACK, 0, 0, 0, 0)
+            c.land(other)
+            let y = c.expression(mut h, n.b, scope, input, last, paths)
+            c.deliver(r, y, paths)
+            c.land(j)
+            r
+        }
+        N_ASSIGN => c.assign(mut h, n, scope, input, last, paths),
+        N_TRY => {
+            let r = c.pair(paths)
+            let mark = c.slot()
+            let f = c.emit(DO_TRY, mark, 0, 0, 0)
+            let x = c.expression(mut h, n.a, scope, input, n.b == NONE && last, paths)
+            c.emit(DO_TRIED, mark, 0, 0, 0)
+            c.deliver(r, x, paths)
+            let j = c.emit(DO_JUMP, 0, 0, 0, 0)
+            c.land(f)
+            if n.b == NONE { c.emit(DO_BACK, 0, 0, 0, 0) } else {
+                // The error is in the same place.
+                let e = c.pathless(mark, input, paths)
+                let y = c.expression(mut h, n.b, scope, e, true, paths)
+                c.deliver(r, y, paths)
+            }
+            c.land(j)
+            r
+        }
+        N_IF => {
+            let r = c.pair(paths)
+            let x = c.value(mut h, n.a, scope, input, false)
+            let f = c.emit(DO_UNLESS, x, 0, 0, 0)
+            let y = c.expression(mut h, n.b, scope, input, last, paths)
+            c.deliver(r, y, paths)
+            let j = c.emit(DO_JUMP, 0, 0, 0, 0)
+            c.land(f)
+            let z = if n.c == NONE { input } else { c.expression(mut h, n.c, scope, input, last, paths) }
+            c.deliver(r, z, paths)
+            c.land(j)
+            r
+        }
+        N_REDUCE | N_FOREACH => c.fold(mut h, n, scope, input, last, paths),
+        N_AS => {
+            let x = c.value(mut h, n.a, scope, input, false)
+            let r = c.pair(paths)
+            let inner = scope
+            let jumps: Vec<u32> = []
+            c.with_patterns(mut h, n.b, x, scope, input, mut inner, r, paths, n.c, last, mut jumps)
+            for j in jumps { c.land(j) }
+            r
+        }
+        N_LABEL => {
+            let v = c.slot()
+            c.emit(DO_LABEL, v, 0, 0, 0)
+            let s = c.tree.spans[n.b.to_u64()]
+            let inner = c.bind(S_JUMP, s.from.to_u32(), s.to.to_u32(), 0, v, scope)
+            c.expression(mut h, n.a, inner, input, last, paths)
+        }
+        N_BREAK => {
+            let name = std.bytes.Bytes.new()
+            name.push_bytes(c.name(n.c, n.d))
+            let k = c.look(scope, name, S_JUMP, 0)
+            if k == NONE {
+                c.wrong(joined([b"$*label-", name, b" is not defined"]), n.from, n.to)
+                return input
+            }
+            let s = c.scopes[k.to_u64()]
+            c.emit(DO_BREAK, 0, c.level - s.level, s.data, 0)
+            input
+        }
+        N_DEF => {
+            let inner = c.define(n.a, scope)
+            c.expression(mut h, n.b, inner, input, last, paths)
+        }
+        N_CALL => c.call(mut h, n, scope, input, last, paths),
+        N_VARIABLE => {
+            let name = std.bytes.Bytes.new()
+            name.push_bytes(c.name(n.c, n.d))
+            let k = c.look(scope, name, S_VARIABLE, 0)
+            if k == NONE {
+                if name.view_of() == b"ENV"[..] {
+                    let v = c.slot()
+                    c.emit(DO_STATE, v, 0, 0, 0)
+                    return c.pathless(v, input, paths)
+                }
+                c.wrong(joined([b"$", name, b" is not defined"]), n.from, n.to)
+                return input
+            }
+            let s = c.scopes[k.to_u64()]
+            // Values given on the command line are constants.
+            if s.data & CONSTANT != 0 { return c.pathless(s.data, input, paths) }
+            let v = c.slot()
+            c.emit(DO_LOAD, v, c.level - s.level, s.data, 0)
+            c.pathless(v, input, paths)
+        }
+        N_LIST => {
+            let v = c.slot()
+            if n.a == NONE {
+                c.emit(DO_NATIVE, v, NF_EMPTY_LIST.to_u32(), v, 0)
+                return c.pathless(v, input, paths)
+            }
+            let kept = c.slot()
+            let k = c.emit(DO_COLLECT, v, 0, kept, 0)
+            let x = c.value(mut h, n.a, scope, input, false)
+            c.emit(DO_ADD, v, x, kept, 0)
+            c.land(k)
+            c.emit(DO_COLLECTED, v, 0, 0, 0)
+            c.pathless(v, input, paths)
+        }
+        N_OBJECT => {
+            let from = c.next
+            c.next += n.b
+            for i in 0..n.b / 2 {
+                let key = c.tree.kids[(n.a + 2 * i).to_u64()]
+                let value = c.tree.kids[(n.a + 2 * i + 1).to_u64()]
+                let q = c.tree.nodes[key.to_u64()]
+                let k = c.value(mut h, key, scope, input, false)
+                // `{$x: 1}` has the name as its key, and `{a}` is short for `{a: .a}`.
+                c.emit(DO_MOVE, from + 2 * i, k, 0, 0)
+                if q.kind != N_CONSTANT && value != NONE { c.emit(DO_KEY, from + 2 * i, 0, 0, 0) }
+                let x: u32 = 0
+                if value == NONE {
+                    x = c.slot()
+                    c.emit(DO_INDEX, x, input.v, k, 0)
+                } else { x = c.value(mut h, value, scope, input, false) }
+                c.emit(DO_MOVE, from + 2 * i + 1, x, 0, 0)
+            }
+            let v = c.slot()
+            c.emit(DO_OBJECT, v, from, 0, n.b)
+            c.pathless(v, input, paths)
+        }
+        _ => input,
+    }
+}
+
+fn joined(parts: [[u8]]) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    for d in parts { m.push_bytes(d) }
+    m
+}
+
+/// Something that is only looked into. The input itself needs no copy for that.
+fn Code.looked_into(mut c: Code, mut h: Heap, node: u32, scope: u32, input: Out, last: bool, paths: bool) -> Out { if c.tree.nodes[node.to_u64()].kind == N_SELF { input } else { c.expression(mut h, node, scope, input, last, paths) } }
+
+/// Only the value of an expression, in a place or a constant.
+fn Code.value(mut c: Code, mut h: Heap, node: u32, scope: u32, input: Out, last: bool) -> u32 {
+    let r = c.expression(mut h, node, scope, input, last, false)
+    r.v
+}
+
+fn Code.pair(mut c: Code, paths: bool) -> Out {
+    let v = c.slot()
+    Out { v, p: if paths { c.slot() } else { 0 } }
+}
+
+fn Code.deliver(mut c: Code, to: Out, from: Out, paths: bool) {
+    c.emit(DO_MOVE, to.v, from.v, 0, 0)
+    if paths { let _ = c.emit(DO_MOVE, to.p, from.p, 0, 0) }
+}
+
+fn Code.string(mut c: Code, mut h: Heap, n: Node, scope: u32, input: Out, last: bool, paths: bool) -> Out {
+    let from = c.next
+    c.next += n.b
+    // Parts further on change most slowly.
+    let k = n.b
+    while k > 0 {
+        k -= 1
+        let part = c.tree.kids[(n.a + k).to_u64()]
+        if k % 2 == 0 { c.emit(DO_MOVE, from + k, part | CONSTANT, 0, 0) } else {
+            let x = c.value(mut h, part, scope, input, false)
+            c.emit(DO_MOVE, from + k, x, 0, 0)
+        }
+    }
+    let v = c.slot()
+    c.emit(DO_STRING, v, from, if n.c == 0 { NONE } else { (n.c - 1) | CONSTANT }, n.b)
+    c.pathless(v, input, paths)
+}
+
+/// Lists the variables of a pattern.
+fn Code.variables(c: Code, node: u32, mut names: Vec<kit.Span>) {
+    let n = c.tree.nodes[node.to_u64()]
+    if n.kind == N_BIND {
+        for s in names { if c.name(n.c, n.d) == c.name(s.from.to_u32(), s.to.to_u32()) { return } }
+        names.push(kit.Span { from: n.c.to_u64(), to: n.d.to_u64() })
+    } else if n.kind == N_BIND_LIST || n.kind == N_BIND_OBJECT || n.kind == N_PATTERNS { for i in 0..n.b {
+        let k = c.tree.kids[(n.a + i).to_u64()]
+        if k != NONE { c.variables(k, mut names) }
+    } }
+}
+
+/// Takes the value in `x` apart and runs the body with the names. With several patterns, an error moves on to the next one.
+fn Code.with_patterns(mut c: Code, mut h: Heap, pats: u32, x: u32, scope: u32, input: Out, mut inner: u32, r: Out, paths: bool, body: u32, last: bool, mut jumps: Vec<u32>) {
+    let q = c.tree.nodes[pats.to_u64()]
+    let names: Vec<kit.Span> = []
+    c.variables(pats, mut names)
+    inner = scope
+    let first = c.next
+    c.next += names.len().to_u32()
+    for k in 0..names.len() { inner = c.bind(S_VARIABLE, names[k].from.to_u32(), names[k].to.to_u32(), 0, first + k.to_u32(), inner) }
+    for i in 0..q.b {
+        let final = i + 1 == q.b
+        let mark: u32 = 0
+        let f: u32 = 0
+        // Names that this pattern lacks are null.
+        if q.b > 1 { for k in 0..names.len() { c.emit(DO_MOVE, first + k.to_u32(), c.constant(NOTHING), 0, 0) } }
+        if !final {
+            mark = c.slot()
+            f = c.emit(DO_TRY, mark, 0, 0, 0)
+        }
+        c.emit(DO_SHARE, x, 0, 0, 0)
+        c.take_apart(mut h, c.tree.kids[(q.a + i).to_u64()], x, inner, input)
+        let y = c.expression(mut h, body, inner, input, last && final, paths)
+        // Errors further on lead back here as well.
+        c.deliver(r, y, paths)
+        jumps.push(c.emit(DO_JUMP, 0, 0, 0, 0))
+        if !final { c.land(f) }
+    }
+}
+
+fn Code.take_apart(mut c: Code, mut h: Heap, node: u32, x: u32, scope: u32, input: Out) {
+    let n = c.tree.nodes[node.to_u64()]
+    if n.kind == N_BIND {
+        let name = std.bytes.Bytes.new()
+        name.push_bytes(c.name(n.c, n.d))
+        let s = c.scopes[c.look(scope, name, S_VARIABLE, 0).to_u64()]
+        c.emit(DO_MOVE, s.data, x, 0, 0)
+        return
+    }
+    if n.kind == N_BIND_LIST {
+        for i in 0..n.b {
+            let v = c.slot()
+            c.emit(DO_INDEX, v, x, c.constant(count(i.to_u64())), 0)
+            c.take_apart(mut h, c.tree.kids[(n.a + i).to_u64()], v, scope, input)
+        }
+        return
+    }
+    for i in 0..n.b / 2 {
+        let key = c.tree.kids[(n.a + 2 * i).to_u64()]
+        let value = c.tree.kids[(n.a + 2 * i + 1).to_u64()]
+        let q = c.tree.nodes[key.to_u64()]
+        let v = c.slot()
+        if q.kind == N_BIND {
+            let name = h.text_of(c.name(q.c, q.d))
+            c.emit(DO_INDEX, v, x, c.constant(h.fix(name)), 0)
+            c.take_apart(mut h, key, v, scope, input)
+        } else {
+            let k = c.value(mut h, key, scope, input, false)
+            c.emit(DO_INDEX, v, x, k, 0)
+        }
+        if value != NONE { c.take_apart(mut h, value, v, scope, input) }
+    }
+}
+
+fn Code.fold(mut c: Code, mut h: Heap, n: Node, scope: u32, input: Out, last: bool, paths: bool) -> Out {
+    let parts: [u32; 3] = [NONE; 3]
+    let many: u32 = if n.kind == N_REDUCE { 2 } else { 3 }
+    for i in 0..many { parts[i.to_u64()] = c.tree.kids[(n.c + i).to_u64()] }
+    let first = c.expression(mut h, parts[0], scope, input, false, paths)
+    let state = c.slot()
+    let kept = c.slot()
+    c.emit(DO_MOVE, state, first.v, 0, 0)
+    let k = c.emit(DO_KEEP, kept, 0, 0, 0)
+    let x = c.value(mut h, n.a, scope, input, last)
+    let inner = scope
+    let jumps: Vec<u32> = []
+    // The patterns' body is the update; what comes out of it is put away or shown.
+    let r = c.pair(paths)
+    let old = c.next
+    let _ = old
+    c.fold_body(mut h, n, parts[1], parts[2], x, scope, input, mut inner, state, kept, first, r, paths, mut jumps)
+    c.land(k)
+    c.emit(DO_COLLECTED, kept, 0, 0, 0)
+    if n.kind == N_FOREACH {
+        c.emit(DO_BACK, 0, 0, 0, 0)
+        for j in jumps { c.land(j) }
+        return r
+    }
+    let v = c.slot()
+    c.emit(DO_MOVE, v, state, 0, 0)
+    // The path is that of the start: the original forgets the others.
+    Out { v, p: first.p }
+}
+
+fn Code.fold_body(mut c: Code, mut h: Heap, n: Node, update: u32, show: u32, x: u32, scope: u32, input: Out, mut inner: u32, state: u32, kept: u32, first: Out, r: Out, paths: bool, mut jumps: Vec<u32>) {
+    let q = c.tree.nodes[n.b.to_u64()]
+    let names: Vec<kit.Span> = []
+    c.variables(n.b, mut names)
+    inner = scope
+    let place = c.next
+    c.next += names.len().to_u32()
+    for k in 0..names.len() { inner = c.bind(S_VARIABLE, names[k].from.to_u32(), names[k].to.to_u32(), 0, place + k.to_u32(), inner) }
+    let before = c.slot()
+    c.emit(DO_MOVE, before, state, 0, 0)
+    for i in 0..q.b {
+        let final = i + 1 == q.b
+        let mark: u32 = 0
+        let f: u32 = 0
+        if q.b > 1 { for k in 0..names.len() { c.emit(DO_MOVE, place + k.to_u32(), c.constant(NOTHING), 0, 0) } }
+        if !final {
+            mark = c.slot()
+            f = c.emit(DO_TRY, mark, 0, 0, 0)
+            c.emit(DO_SHARE, before, 0, 0, 0)
+        }
+        c.emit(DO_SHARE, x, 0, 0, 0)
+        c.take_apart(mut h, c.tree.kids[(q.a + i).to_u64()], x, inner, input)
+        let now = c.slot()
+        if final && q.b == 1 { c.emit(DO_TAKE, now, state, 0, 0) } else { c.emit(DO_MOVE, now, before, 0, 0) }
+        let y = c.expression(mut h, update, inner, Out { v: now, p: first.p }, true, paths)
+        if n.kind == N_REDUCE { c.emit(DO_PUT, state, y.v, 0, kept) } else {
+            c.emit(DO_PUT, state, y.v, 1, kept)
+            let z = if show == NONE { y } else { c.expression(mut h, show, inner, y, true, paths) }
+            c.deliver(r, z, paths)
+            jumps.push(c.emit(DO_JUMP, 0, 0, 0, 0))
+        }
+        if !final { c.land(f) }
+    }
+}
+
+fn Code.assign(mut c: Code, mut h: Heap, n: Node, scope: u32, input: Out, last: bool, paths: bool) -> Out {
+    let sign = n.c.to_u8()
+    let result = c.slot()
+    let value: u32 = 0
+    if sign != S_UPDATE {
+        // The right side sees the input as it was.
+        value = c.value(mut h, n.b, scope, input, false)
+        c.emit(DO_SHARE, value, 0, 0, 0)
+    }
+    if !last { c.emit(DO_SHARE, input.v, 0, 0, 0) }
+    c.emit(DO_MOVE, result, input.v, 0, 0)
+    let gone = c.slot()
+    c.emit(DO_MOVE, gone, c.constant(NOTHING), 0, 0)
+    let root = c.slot()
+    c.emit(DO_MOVE, root, c.constant(NOTHING), 0, 0)
+    let kept = c.slot()
+    let k = c.emit(DO_KEEP, kept, 0, 0, 0)
+    let q = c.expression(mut h, n.a, scope, Out { v: input.v, p: root }, true, true)
+    c.emit(DO_CHECK_PATH, q.v, q.p, 0, 0)
+    c.emit(DO_OWN, input.v, kept, 0, 0)
+    let now = c.slot()
+    c.emit(DO_TAKE, now, result, 0, 0)
+    if sign == S_SET { c.emit(DO_SET_PATH, now, now, q.p, value) } else {
+        let old = c.slot()
+        c.emit(DO_TAKE_PATH, old, now, q.p, 0)
+        let new = c.slot()
+        if sign == S_UPDATE {
+            // Only the first result counts. If there is none, the place goes away at the end.
+            let found = c.slot()
+            c.emit(DO_MOVE, found, c.constant(NO), 0, 0)
+            let mark = c.slot()
+            c.emit(DO_LABEL, mark, 0, 0, 0)
+            let f = c.emit(DO_FORK, 0, 0, 0, 0)
+            let y = c.expression(mut h, n.b, scope, Out { v: old, p: 0 }, true, false)
+            c.emit(DO_CUT, mark, 1, 0, 0)
+            c.emit(DO_MOVE, new, y.v, 0, 0)
+            let j = c.emit(DO_JUMP, 0, 0, 0, 0)
+            c.land(f)
+            c.emit(DO_NATIVE, gone, NF_NOTE_PATH.to_u32(), gone, q.p)
+            c.emit(DO_PUT, gone, gone, 2, kept)
+            c.emit(DO_PUT, result, now, 0, kept)
+            c.land(j)
+        } else if sign == S_ELSE_SET {
+            c.emit(DO_MOVE, new, old, 0, 0)
+            let f = c.emit(DO_UNLESS, old, 0, 0, 0)
+            let j = c.emit(DO_JUMP, 0, 0, 0, 0)
+            c.land(f)
+            c.emit(DO_MOVE, new, value, 0, 0)
+            c.land(j)
+        } else {
+            let op = match sign {
+                27 => S_PLUS,
+                28 => S_MINUS,
+                29 => S_TIMES,
+                30 => S_DIVIDE,
+                _ => S_REST,
+            }
+            c.emit(DO_SHARE, value, 0, 0, 0)
+            c.emit(DO_BINARY, new, old, value, op.to_u32())
+        }
+        c.emit(DO_SET_PATH, now, now, q.p, new)
+    }
+    c.emit(DO_PUT, result, now, 0, kept)
+    c.land(k)
+    c.emit(DO_COLLECTED, kept, 0, 0, 0)
+    let v = c.slot()
+    c.emit(DO_TAKE, v, result, 0, 0)
+    if sign == S_UPDATE { c.emit(DO_NATIVE, v, NF_DELETE_NOTED.to_u32(), v, gone) }
+    c.pathless(v, input, paths)
+}
+
+/// Leaves only the first result of `node`, by cutting what else could come.
+fn Code.first_of(mut c: Code, mut h: Heap, node: u32, scope: u32, input: Out, last: bool, paths: bool) -> Out {
+    let mark = c.slot()
+    c.emit(DO_LABEL, mark, 0, 0, 0)
+    let x = c.expression(mut h, node, scope, input, last, paths)
+    c.emit(DO_CUT, mark, 0, 0, 0)
+    x
+}
+
+fn Code.call(mut c: Code, mut h: Heap, n: Node, scope: u32, input: Out, last: bool, paths: bool) -> Out {
+    let name = std.bytes.Bytes.new()
+    name.push_bytes(c.name(n.c, n.d))
+    let k = c.look(scope, name, S_FUNCTION, n.b)
+    if k == NONE {
+        let args: Vec<u32> = []
+        for i in 0..n.b { args.push(c.tree.kids[(n.a + i).to_u64()]) }
+        let old = c.errors.len()
+        let ok = c.builtin(mut h, name, args, scope, input, last, paths)
+        if ok is .Some(r) { return r }
+        if c.errors.len() == old {
+            let m = joined([name, b"/"])
+            m.push_u64(n.b.to_u64())
+            m.push_str(" is not defined")
+            c.wrong(m, n.from, n.to)
+        }
+        return input
+    }
+    let args: Vec<u32> = []
+    for i in 0..n.b { args.push(c.tree.kids[(n.a + i).to_u64()]) }
+    c.call_scope(mut h, k, args, scope, input, last, paths)
+}
+
+/// Calls what scope `k` stands for.
+fn Code.call_scope(mut c: Code, mut h: Heap, k: u32, args: [u32], scope: u32, input: Out, last: bool, paths: bool) -> Out {
+    let s = c.scopes[k.to_u64()]
+    let r = c.pair(paths)
+    if !last { c.emit(DO_SHARE, input.v, 0, 0, 0) }
+    let kind: u32 = if paths { 1 } else { 0 }
+    if s.kind == S_PARAMETER {
+        c.emit(DO_CALL_PARAM, r.v, c.level - s.level, input.v, s.data)
+        c.emit(DO_ARGUMENT, input.p, r.p, kind, 0)
+        return r
+    }
+    c.emit(DO_CALL, r.v, s.data, input.v, c.level - s.level)
+    c.need(s.data)
+    c.emit(DO_ARGUMENT, input.p, r.p, kind, args.len().to_u32())
+    for a in args {
+        // An argument that only names another one is passed on as it is.
+        let q = c.tree.nodes[a.to_u64()]
+        if q.kind == N_CALL && q.b == 0 {
+            let own = std.bytes.Bytes.new()
+            own.push_bytes(c.name(q.c, q.d))
+            let j = c.look(scope, own, S_FUNCTION, 0)
+            if j != NONE && c.scopes[j.to_u64()].kind == S_PARAMETER {
+                let t = c.scopes[j.to_u64()]
+                c.emit(DO_ARGUMENT, 1, c.level - t.level, t.data, 0)
+                continue
+            }
+        }
+        let b = c.closure(a, scope)
+        c.need(b)
+        c.emit(DO_ARGUMENT, 0, b, 0, 0)
+    }
+    r
+}
+
+/// Notes that body `k` is used, if it is from the program itself.
+fn Code.need(mut c: Code, k: u32) {
+    let from = c.tree.nodes[c.bodies[k.to_u64()].node.to_u64()].from.to_u64()
+    for f in c.tree.files { if from >= f.from && from <= f.to { c.queue.push(k) } }
+}
+
+/// Translates every function of the program that is used, for names that don't exist. New ones can turn up on the way.
+fn Code.check_all(mut c: Code, mut h: Heap) {
+    let k: u64 = 0
+    while k < c.queue.len() && c.errors.len() < 50 {
+        let b = c.queue[k]
+        if c.bodies[b.to_u64()].plain == NOT_YET { c.translate(mut h, b, false) }
+        k += 1
+    }
+}

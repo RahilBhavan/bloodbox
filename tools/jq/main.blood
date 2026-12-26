@@ -1,0 +1,410 @@
+/// `jq [OPTION]... FILTER [FILE]...`: works on JSON.
+///
+/// Supports the whole language with its modules, and every option of the original except `--help`, `--build-configuration` and
+/// `--run-tests`: `-n -R -s -c -r -j -a -S -C -M -e -f -L -b`, `--raw-output0`, `--tab`, `--indent`, `--unbuffered`, `--stream`,
+/// `--stream-errors`, `--seq`, `--arg`, `--argjson`, `--slurpfile`, `--rawfile`, `--args`, `--jsonargs`, `--version` and the long names.
+namespace jq
+
+/// Says what is wrong with a program, with the place underlined.
+fn Tree.report(t: Tree, errors: [Broken]) needs { kit.Io } {
+    let m = std.bytes.Bytes.new()
+    for e in errors {
+        m.push_str("jq: error: ")
+        m.push_bytes(e.why)
+        if e.to > 0 {
+            let k: u64 = 0
+            for i in 0..t.files.len() { if e.from >= t.files[i].from && e.from <= t.files[i].to { k = i } }
+            let start = e.from
+            while start > t.files[k].from && t.source.byte(start - 1) != '\n' { start -= 1 }
+            let end = std.bytes.find_byte(t.source, e.from, t.files[k].to, '\n')
+            m.push_str(" at ")
+            if k == 0 { m.push_str("<top-level>") } else { m.push_bytes(t.files[k].name) }
+            m.push_str(", line ")
+            m.push_u64(t.line(e.from))
+            m.push_str(", column ")
+            m.push_u64(e.from - start + 1)
+            m.push_str(":\n    ")
+            m.push_bytes(t.source.view_range(start, end))
+            m.push_str("\n    ")
+            for _ in start..e.from { m.push_byte(' ') }
+            for _ in e.from..std.num.min(e.to, end) { m.push_byte('^') }
+        }
+        m.push_byte('\n')
+    }
+    m.push_str("jq: ")
+    m.push_u64(errors.len())
+    m.push_str(if errors.len() == 1 { " compile error\n" } else { " compile errors\n" })
+    let _ = try kit.write_all(2, m)
+}
+
+fn say(d: [u8]) needs { kit.Io } { let _ = try kit.write_all(2, d) }
+
+/// Says what is wrong with the way it was called, and ends the program.
+fn misused(d: [u8]) needs { kit.Io } {
+    say(d)
+    say(b"\nUse jq --help for help with command-line options,\nor see the jq manpage, or online docs at https://jqlang.org\n")
+    kit.finish(2)
+}
+
+fn unknown(option: [u8]) needs { kit.Io } { misused(joined([b"jq: Unknown option ", option])) }
+
+fn slurp_file(path: [u8]) -> std.bytes.Bytes needs { kit.Io } fails { std.os.Errno } {
+    let all = std.bytes.Bytes.new()
+    let fd = kit.open(path, 0o2000000)?
+    loop {
+        let old = all.len()
+        all.resize(old + CHUNK, 0)
+        let got = kit.read(fd, mut all.slice_mut(old, old + CHUNK))?
+        all.truncate(old + got)
+        if got == 0 { break }
+    }
+    let _ = kit.Sys.close(fd)
+    all
+}
+
+fn default_colours() -> Vec<std.bytes.Bytes> {
+    let all: Vec<std.bytes.Bytes> = []
+    for c in ["0;90", "0;39", "0;39", "0;39", "0;32", "1;39", "1;39", "1;34"] {
+        let b = std.bytes.Bytes.new()
+        b.push_str("\x1b[")
+        b.push_str(c)
+        b.push_byte('m')
+        all.push(b)
+    }
+    all
+}
+
+/// Takes colours from `JQ_COLORS`. False if it makes no sense.
+fn set_colours(mut all: Vec<std.bytes.Bytes>, given: [u8]) -> bool {
+    for c in given { if !is_digit(c) && c != ';' && c != ':' { return false } }
+    let (k, at) = (0u64, 0u64)
+    while k < all.len() && at <= given.len() {
+        let end = std.bytes.find_byte(given, at, given.len(), ':')
+        if end > at || end < given.len() { all[k] = joined([b"\x1b[", given[at..end], b"m"]) }
+        at = end + 1
+        k += 1
+    }
+    true
+}
+
+/// Shows a result. False if that isn't possible.
+fn Vm.show(mut m: Vm, v: Val, raw: u8) -> bool needs { kit.Io } {
+    if raw > 0 && v.kind == TEXT && !(m.look.ascii && raw == 1) {
+        let d = m.h.bytes(v)
+        if raw == 3 && std.bytes.find_byte(d, 0, d.len(), 0) < d.len() { return false }
+        m.out.push_bytes(d)
+    } else {
+        if m.io.reader.seq { m.out.push_byte(MARK) }
+        m.h.print(v, m.look, 0, mut m.out)
+    }
+    if raw < 2 { m.out.push_byte('\n') } else if raw == 3 { m.out.push_byte(0) }
+    if m.out.len() > 60000 { m.flush() }
+    true
+}
+
+/// Reports an error that nothing caught.
+fn Vm.report(mut m: Vm, v: Val) needs { kit.Io } {
+    m.flush()
+    let out = std.bytes.Bytes.new()
+    out.push_str("jq: error (at ")
+    if !m.io.asked { out.push_str("<unknown>") } else {
+        if m.io.files.is_empty() { out.push_str("<stdin>") } else { out.push_bytes(m.io.files[std.num.max(m.io.next, 1) - 1]) }
+        out.push_byte(':')
+        out.push_u64(m.io.lines)
+    }
+    out.push_byte(')')
+    if v.kind == TEXT {
+        out.push_str(": ")
+        // Only up to the first NUL.
+        let d = m.h.bytes(v)
+        out.push_bytes(d[..std.bytes.find_byte(d, 0, d.len(), 0)])
+    } else {
+        out.push_str(" (not a string): ")
+        m.h.print(v, FLAT, 0, mut out)
+    }
+    out.push_byte('\n')
+    say(out)
+}
+
+fn run(args: [std.bytes.Bytes]) -> u8 needs { kit.Io, Libm } {
+    let m = Vm { c: Code {}, h: Heap {}, io: Input {}, look: Look {} }
+    let program: Option<std.bytes.Bytes> = .None
+    let from_file: Option<std.bytes.Bytes> = .None
+    let named = m.h.empty_object()
+    let positional: Vec<Val> = []
+    let positional_kind: u8 = 0
+    let nothing = false
+    let places: Vec<std.bytes.Bytes> = []
+    let coloured = 0i32
+    let raw: u8 = 0
+    let by_status = false
+    let ended = false
+    let k: u64 = 0
+    while k < args.len() {
+        let a = args[k].clone()
+        k += 1
+        let d = a.view_of()
+        if ended || d.len() < 2 || d[0] != '-' || is_digit(d[1]) {
+            if program.is_none() { program = .Some(a.clone()) } else if positional_kind == 0 { m.io.files.push(a.clone()) } else if positional_kind == 1 {
+                let from = m.h.text.len()
+                m.h.text.push_bytes(d)
+                let _ = m.h.mend(from)
+                positional.push(m.h.fix(m.h.text_since(from)))
+            } else {
+                let why = std.bytes.Bytes.new()
+                if m.h.parse(d, mut why) is .Some(v) { positional.push(v) } else { misused(b"jq: invalid JSON text passed to --jsonargs") }
+            }
+            continue
+        }
+        if d == b"--"[..] {
+            ended = true
+            continue
+        }
+        if d[1] != '-' {
+            // Letters, several in one.
+            if d[1] == 'L' {
+                if d.len() == 2 {
+                    if k >= args.len() { misused(b"-L takes a parameter: (e.g. -L /search/path or -L/search/path)") }
+                    places.push(args[k].clone())
+                    k += 1
+                } else { places.push(joined([d[2..]])) }
+                continue
+            }
+            for c in d[1..] { match c {
+                'n' => { nothing = true }
+                's' => { m.io.slurp = true }
+                'r' => { if raw == 0 { raw = 1 } }
+                'j' => { raw = 2 }
+                'c' => {
+                    m.look.tall = false
+                }
+                'a' => { m.look.ascii = true }
+                'S' => { m.look.sorted = true }
+                'C' => { coloured = 1 }
+                'M' => { coloured = -1 }
+                'R' => { m.io.raw = true }
+                'e' => { by_status = true }
+                'b' => (),
+                'f' => { from_file = .Some(std.bytes.Bytes.new()) }
+                'V' => {
+                    kit.emit(b"jq-1.8.2\n")
+                    return 0
+                }
+                _ => {
+                    let own = std.bytes.Bytes.new()
+                    own.push_byte('-')
+                    own.push_byte(c)
+                    unknown(own)
+                },
+            } }
+            continue
+        }
+        if is_name(d, "--null-input") { nothing = true } else if is_name(d, "--slurp") { m.io.slurp = true } else if is_name(d, "--raw-output") { if raw == 0 { raw = 1 } } else if is_name(d, "--raw-output0") { raw = 3 } else if is_name(d, "--join-output") { raw = 2 } else if is_name(d, "--compact-output") { m.look.tall = false } else if is_name(d, "--ascii-output") { m.look.ascii = true } else if is_name(d, "--sort-keys") { m.look.sorted = true } else if is_name(d, "--color-output") { coloured = 1 } else if is_name(d, "--monochrome-output") { coloured = -1 } else if is_name(d, "--raw-input") { m.io.raw = true } else if is_name(d, "--exit-status") { by_status = true } else if is_name(d, "--unbuffered") || is_name(d, "--binary") { () } else if is_name(d, "--from-file") { from_file = .Some(std.bytes.Bytes.new()) } else if is_name(d, "--tab") {
+            m.look.tall = true
+            m.look.tabs = true
+            m.look.step = 1
+        } else if is_name(d, "--indent") {
+            if k >= args.len() { misused(b"jq: --indent takes one parameter") }
+            let v = args[k].clone()
+            k += 1
+            let n = kit.parse_count(v)
+            if v.view_of() == b"-1"[..] {
+                m.look.tall = true
+                m.look.tabs = true
+            } else if n is .Some(x) && x <= 7 {
+                m.look.tall = true
+                m.look.tabs = false
+                m.look.step = x
+            } else { misused(b"jq: --indent takes a number between -1 and 7") }
+        } else if is_name(d, "--arg") || is_name(d, "--argjson") || is_name(d, "--slurpfile") || is_name(d, "--rawfile") {
+            if k + 1 >= args.len() { misused(joined([b"jq: ", d, if is_name(d, "--arg") || is_name(d, "--argjson") { b" takes two parameters (e.g. "[..] } else { b" takes two parameters (e.g. "[..] }, d, if is_name(d, "--arg") { b" varname value)"[..] } else if is_name(d, "--argjson") { b" varname text)"[..] } else { b" varname filename)"[..] }])) }
+            let name = m.h.fix(m.h.text_of(args[k]))
+            let given = args[k + 1].clone()
+            k += 2
+            let v = NOTHING
+            if is_name(d, "--arg") {
+                let from = m.h.text.len()
+                m.h.text.push_bytes(given)
+                let _ = m.h.mend(from)
+                v = m.h.fix(m.h.text_since(from))
+            } else if is_name(d, "--argjson") {
+                let why = std.bytes.Bytes.new()
+                if m.h.parse(given, mut why) is .Some(x) { v = x } else { misused(b"jq: invalid JSON text passed to --argjson") }
+            } else {
+                let before = joined([b"jq: Bad JSON in ", d, b" ", args[k - 2], b" ", given, b": "])
+                let text = std.bytes.Bytes.new()
+                try { text = slurp_file(given)? } catch { std.os.Errno { code } => {
+                    say(joined([before, b"Could not open ", given, b": ", std.bytes.of_str(kit.reason(code)), b"\n"]))
+                    return 2
+                } }
+                if is_name(d, "--rawfile") {
+                    let from = m.h.text.len()
+                    m.h.text.push_bytes(text)
+                    let _ = m.h.mend(from)
+                    v = m.h.text_since(from)
+                } else {
+                    let g = Heap {}
+                    g.input.push_bytes(text)
+                    let r = Reader {}
+                    let items: Vec<Val> = []
+                    loop { match r.step(mut g, true) {
+                        .Value { v: x } => items.push(m.h.adopt(g, x)),
+                        .Bad { why } => {
+                            let (line, column) = r.place(g.input, r.at)
+                            say(joined([before, std.bytes.of_str(why), if r.at_end { b" at EOF"[..] } else { b"x"[..0] }, std.bytes.of_str(" at line $line, column $column\n")]))
+                            return 2
+                        }
+                        _ => break,
+                    } }
+                    v = m.h.list_from(items)
+                }
+            }
+            m.h.share(v)
+            // The first of a name counts.
+            if m.h.find(named, name).is_none() { named = m.h.set(named, name, v) }
+        } else if is_name(d, "--args") { positional_kind = 1 } else if is_name(d, "--jsonargs") { positional_kind = 2 } else if is_name(d, "--stream") { m.io.reader.streams = true } else if is_name(d, "--stream-errors") {
+            m.io.reader.streams = true
+            m.io.stream_errors = true
+        } else if is_name(d, "--seq") { m.io.reader.seq = true } else if is_name(d, "--version") {
+            kit.emit(b"jq-1.8.2\n")
+            return 0
+        } else if is_name(d, "--library-path") {
+            if k >= args.len() { misused(b"-L takes a parameter: (e.g. -L /search/path or -L/search/path)") }
+            places.push(args[k].clone())
+            k += 1
+        } else { unknown(d) }
+    }
+    if program.is_none() && from_file.is_none() { program = .Some(joined([b"."])) }
+    let text = program ?? std.bytes.Bytes.new()
+    if from_file.is_some() {
+        if program.is_none() { misused(b"jq: -f takes a parameter") }
+        try { text = slurp_file(text)? } catch { std.os.Errno { code } => {
+            say(joined([b"jq: Could not open ", text, b": ", std.bytes.of_str(kit.reason(code)), b"\n"]))
+            return 2
+        } }
+    }
+    if coloured > 0 { m.look.colours = default_colours() }
+    if std.os.env_bytes("JQ_COLORS") is .Some(c) {
+        let all = default_colours()
+        if !set_colours(mut all, c) { say(b"Failed to set $JQ_COLORS\n") } else if coloured > 0 { m.look.colours = all }
+    }
+
+    // The program.
+    m.c.tree.source.push_bytes(text)
+    m.c.tree.files.push(File { name: std.bytes.Bytes.new(), from: 0, to: text.len() })
+    let p = Parser { at: 0, end: text.len() }
+    let g = Program {}
+    try { g = p.program(mut m.c.tree, mut m.h)? } catch { Stop { .. } => {
+        m.c.tree.report(p.errors)
+        return 3
+    } }
+    if !p.errors.is_empty() {
+        m.c.tree.report(p.errors)
+        return 3
+    }
+    if g.body == NONE {
+        let e = std.bytes.Bytes.new()
+        e.push_str("Top-level program not given (try \".\")")
+        m.c.tree.report([Broken { why: e, from: 0, to: 0 }])
+        return 3
+    }
+    // The program itself is the first body.
+    m.c.bodies.push(Body { node: g.body, scope: NONE, level: 0, params: 0, plain: NOT_YET, paths: NOT_YET, plain_size: 0, paths_size: 0, function: false })
+    // What is brought in comes first, then names from the command line, which are constants.
+    m.library.set_up(places)
+    let scope: u32 = NONE
+    let own = joined([home(), b"/.jq"])
+    let st = std.sys.CStat { words: [0; 18] }
+    try {
+        if own.len() > 4 && kit.stat(own, mut st) && kit.is_regular(st) { for f in m.c.read_source(mut m.h, own)?.defs { scope = m.c.define(f, scope) } }
+        scope = m.c.bring(mut m.h, mut m.library, g.imports, scope, b".")?
+    } catch { Missing { .. } => {
+        m.c.tree.report(m.c.errors)
+        return 3
+    } }
+    let list = m.h.list_from(positional)
+    let both = m.h.empty_object()
+    let t1 = m.h.fix(m.h.text_of(b"positional"))
+    let t2 = m.h.fix(m.h.text_of(b"named"))
+    both = m.h.set(both, t1, list)
+    both = m.h.set(both, t2, named)
+    m.h.share(both)
+    m.h.share(list)
+    m.h.share(named)
+    let constants: Vec<(Val, Val)> = []
+    for i in 0..m.h.entries(named) { constants.push((m.h.key(named, i), m.h.value(named, i))) }
+    constants.push((m.h.text_of(b"ARGS"), both))
+    for (name, v) in constants {
+        let from = m.c.tree.source.len()
+        m.c.tree.source.push_bytes(m.h.bytes(name))
+        let c = m.c.constant(v)
+        scope = m.c.bind(S_VARIABLE, from.to_u32(), m.c.tree.source.len().to_u32(), 0, c, scope)
+    }
+    let main_scope = scope
+    for f in g.defs { main_scope = m.c.define(f, main_scope) }
+    m.c.bodies[0].scope = main_scope
+    m.c.translate(mut m.h, 0, false)
+    m.c.check_all(mut m.h)
+    if !m.c.errors.is_empty() {
+        m.c.tree.report(m.c.errors)
+        return 3
+    }
+
+    let base = m.h.mark()
+    let status: u8 = if by_status { 4 } else { 0 }
+    let failed: u8 = 0
+    let first = true
+    loop {
+        let v = NOTHING
+        if nothing { if !first { break } } else {
+            if !m.io.slurp && !m.io.raw { m.io.reader.tidy(mut m.h) }
+            m.io.asked = true
+            if m.io.failures > 0 { break }
+            if m.fetch() is .Some(x) { v = x } else { break }
+        }
+        first = false
+        m.start(v)
+        // Only an error with the last input counts for the exit status.
+        failed = 0
+        let more = false
+        loop {
+            match m.run(more) {
+                .Output { v: w } => {
+                    if !m.show(w, raw) {
+                        let e = m.h.text_of(b"Cannot dump a string containing NUL with --raw-output0 option")
+                        m.report(e)
+                        failed = 5
+                        break
+                    }
+                    if by_status { status = if is_true(w) { 0 } else { 1 } }
+                }
+                .Done => break,
+                .Failed { v: e } => {
+                    m.report(e)
+                    failed = 5
+                    break
+                }
+                .Halt { status: s } => {
+                    m.flush()
+                    return s
+                }
+            }
+            more = true
+        }
+        m.h.release(base)
+    }
+    m.flush()
+    if m.io.broken && !m.io.message.is_empty() {
+        say(joined([b"jq: parse error: ", m.io.message, b"\n"]))
+        failed = 5
+    }
+    if m.io.failures > 0 { return 2 }
+    if failed != 0 { failed } else { status }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys, Libm } {
+        kit.finish(run(std.os.args_bytes()))
+        0
+    }
+}

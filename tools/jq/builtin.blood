@@ -1,0 +1,446 @@
+/// The functions that programs find ready.
+namespace jq
+
+// Native functions: they get the input and the values of their arguments.
+const NF_FORMAT: u8 = 0
+const NF_EMPTY_LIST: u8 = 1
+/// Adds a path to those that go away at the end of `|=`, and takes them away.
+const NF_NOTE_PATH: u8 = 2
+const NF_DELETE_NOTED: u8 = 3
+/// Checks the count of `limit`, `skip` and `nth`: true if there is anything to do.
+const NF_COUNT: u8 = 4
+const NF_SORT_BY: u8 = 5
+const NF_GROUP_BY: u8 = 6
+const NF_UNIQUE_BY: u8 = 7
+const NF_MIN_BY: u8 = 8
+const NF_MAX_BY: u8 = 9
+const NF_NOT: u8 = 10
+const NF_FIRST_NAMED: u8 = 11
+
+/// Functions with values as arguments. Their numbers go on from `NF_FIRST_NAMED`.
+struct Native { name: str, arity: u32 }
+
+const NATIVES: [Native; 84] = [
+    Native { name: "length", arity: 0 }, Native { name: "utf8bytelength", arity: 0 }, Native { name: "keys", arity: 0 }, Native { name: "keys_unsorted", arity: 0 },
+    Native { name: "to_entries", arity: 0 }, Native { name: "from_entries", arity: 0 }, Native { name: "tostring", arity: 0 }, Native { name: "tonumber", arity: 0 },
+    Native { name: "toboolean", arity: 0 }, Native { name: "type", arity: 0 }, Native { name: "tojson", arity: 0 }, Native { name: "fromjson", arity: 0 },
+    Native { name: "sort", arity: 0 }, Native { name: "unique", arity: 0 }, Native { name: "reverse", arity: 0 }, Native { name: "min", arity: 0 },
+    Native { name: "max", arity: 0 }, Native { name: "add", arity: 0 }, Native { name: "explode", arity: 0 }, Native { name: "implode", arity: 0 },
+    Native { name: "ascii_downcase", arity: 0 }, Native { name: "ascii_upcase", arity: 0 }, Native { name: "trim", arity: 0 }, Native { name: "ltrim", arity: 0 },
+    Native { name: "rtrim", arity: 0 }, Native { name: "infinite", arity: 0 }, Native { name: "nan", arity: 0 }, Native { name: "isinfinite", arity: 0 },
+    Native { name: "isnan", arity: 0 }, Native { name: "isnormal", arity: 0 }, Native { name: "env", arity: 0 }, Native { name: "builtins", arity: 0 },
+    Native { name: "input", arity: 0 }, Native { name: "debug", arity: 0 }, Native { name: "stderr", arity: 0 }, Native { name: "halt", arity: 0 },
+    Native { name: "input_filename", arity: 0 }, Native { name: "input_line_number", arity: 0 }, Native { name: "now", arity: 0 },
+    Native { name: "has", arity: 1 }, Native { name: "contains", arity: 1 }, Native { name: "ltrimstr", arity: 1 }, Native { name: "rtrimstr", arity: 1 },
+    Native { name: "trimstr", arity: 1 }, Native { name: "startswith", arity: 1 }, Native { name: "endswith", arity: 1 }, Native { name: "split", arity: 1 },
+    Native { name: "join", arity: 1 }, Native { name: "indices", arity: 1 }, Native { name: "_flatten", arity: 1 }, Native { name: "delpaths", arity: 1 },
+    Native { name: "format", arity: 1 }, Native { name: "bsearch", arity: 1 }, Native { name: "halt_error", arity: 1 }, Native { name: "setpath", arity: 2 },
+    Native { name: "_match", arity: 3 }, Native { name: "gmtime", arity: 0 }, Native { name: "localtime", arity: 0 }, Native { name: "mktime", arity: 0 },
+    Native { name: "strftime", arity: 1 }, Native { name: "strflocaltime", arity: 1 }, Native { name: "strptime", arity: 1 },
+    Native { name: "abs", arity: 0 }, Native { name: "modulemeta", arity: 0 }, Native { name: "get_search_list", arity: 0 }, Native { name: "getpath", arity: 1 }, Native { name: "ldexp", arity: 2 }, Native { name: "scalb", arity: 2 }, Native { name: "scalbln", arity: 2 },
+    Native { name: "nextafter", arity: 2 }, Native { name: "nexttoward", arity: 2 }, Native { name: "copysign", arity: 2 }, Native { name: "drem", arity: 2 },
+    Native { name: "fma", arity: 3 }, Native { name: "pow", arity: 2 }, Native { name: "atan2", arity: 2 }, Native { name: "fmod", arity: 2 },
+    Native { name: "fmin", arity: 2 }, Native { name: "fmax", arity: 2 }, Native { name: "fdim", arity: 2 }, Native { name: "hypot", arity: 2 }, Native { name: "jn", arity: 2 }, Native { name: "yn", arity: 2 }, Native { name: "remainder", arity: 2 },
+]
+
+/// Functions written in the language itself. They are only read when a program uses them.
+struct Written { name: str, arity: u32, text: str }
+
+const WRITTEN: [Written; 89] = [
+    Written { name: "map_values", arity: 1, text: "def map_values(f): .[] |= f;" },
+    Written { name: "recurse", arity: 0, text: "def recurse: def r: ., (.[]? | r); r;" },
+    Written { name: "recurse", arity: 1, text: "def recurse(f): def r: ., (f | r); r;" },
+    Written { name: "recurse", arity: 2, text: "def recurse(f; cond): def r: ., (f | select(cond) | r); r;" },
+    Written { name: "with_entries", arity: 1, text: "def with_entries(f): to_entries | map(f) | from_entries;" },
+    Written { name: "del", arity: 1, text: "def del(f): delpaths([path(f)]);" },
+    Written { name: "paths", arity: 0, text: "def paths: path(..) | select(length > 0);" },
+    Written { name: "paths", arity: 1, text: "def paths(node_filter): path(.. | select(node_filter)) | select(length > 0);" },
+    Written { name: "pick", arity: 1, text: "def pick(pathexps): . as $$top | reduce path(pathexps) as $$p (null; setpath($$p; $$top | getpath($$p)));" },
+    Written { name: "range", arity: 1, text: "def range($$x): range(0; $$x);" },
+    Written { name: "while", arity: 2, text: "def while(cond; update): def _while: if cond then ., (update | _while) else empty end; _while;" },
+    Written { name: "until", arity: 2, text: "def until(cond; update): def _until: if cond then . else (update | _until) end; _until;" },
+    Written { name: "repeat", arity: 1, text: "def repeat(f): def _repeat: f, _repeat; _repeat;" },
+    Written { name: "in", arity: 1, text: "def in(xs): . as $$x | xs | has($$x);" },
+    Written { name: "inside", arity: 1, text: "def inside(xs): . as $$x | xs | contains($$x);" },
+    Written { name: "isempty", arity: 1, text: "def isempty(g): label $$go | (g | false, break $$go), true;" },
+    Written { name: "any", arity: 0, text: "def any: any(.);" },
+    Written { name: "all", arity: 0, text: "def all: all(.);" },
+    Written { name: "any", arity: 1, text: "def any(f): any(.[]; f);" },
+    Written { name: "all", arity: 1, text: "def all(f): all(.[]; f);" },
+    Written { name: "any", arity: 2, text: "def any(generator; condition): isempty(first(generator | condition or empty)) | not;" },
+    Written { name: "all", arity: 2, text: "def all(generator; condition): isempty(first(generator | condition and empty));" },
+    Written { name: "first", arity: 0, text: "def first: .[0];" },
+    Written { name: "last", arity: 0, text: "def last: .[-1];" },
+    Written { name: "last", arity: 1, text: "def last(f): reduce f as $$x ([]; [$$x]) | .[];" },
+    Written { name: "nth", arity: 1, text: "def nth($$n): .[$$n];" },
+    Written { name: "nth", arity: 2, text: "def nth($$n; f): if $$n < 0 then error(\"nth doesn't support negative indices\") else first(skip($$n; f)) end;" },
+    Written { name: "add", arity: 1, text: "def add(f): reduce f as $$x (null; . + $$x);" },
+    Written { name: "flatten", arity: 0, text: "def flatten: _flatten(1e9);" },
+    Written { name: "flatten", arity: 1, text: "def flatten($$x): if $$x < 0 then error(\"flatten depth must not be negative\") else _flatten($$x) end;" },
+    Written { name: "sort_by", arity: 1, text: "def sort_by(f): _sort_by(map([f]));" },
+    Written { name: "group_by", arity: 1, text: "def group_by(f): _group_by(map([f]));" },
+    Written { name: "unique_by", arity: 1, text: "def unique_by(f): _unique_by(map([f]));" },
+    Written { name: "min_by", arity: 1, text: "def min_by(f): _min_by(map([f]));" },
+    Written { name: "max_by", arity: 1, text: "def max_by(f): _max_by(map([f]));" },
+    Written { name: "arrays", arity: 0, text: "def arrays: select(type == \"array\");" },
+    Written { name: "objects", arity: 0, text: "def objects: select(type == \"object\");" },
+    Written { name: "iterables", arity: 0, text: "def iterables: select(type | . == \"array\" or . == \"object\");" },
+    Written { name: "booleans", arity: 0, text: "def booleans: select(type == \"boolean\");" },
+    Written { name: "numbers", arity: 0, text: "def numbers: select(type == \"number\");" },
+    Written { name: "normals", arity: 0, text: "def normals: select(isnormal);" },
+    Written { name: "finites", arity: 0, text: "def finites: select(isinfinite or isnan | not);" },
+    Written { name: "strings", arity: 0, text: "def strings: select(type == \"string\");" },
+    Written { name: "nulls", arity: 0, text: "def nulls: select(. == null);" },
+    Written { name: "values", arity: 0, text: "def values: select(. != null);" },
+    Written { name: "scalars", arity: 0, text: "def scalars: select(type | . != \"array\" and . != \"object\");" },
+    Written { name: "isfinite", arity: 0, text: "def isfinite: type == \"number\" and (isinfinite | not);" },
+    Written { name: "index", arity: 1, text: "def index($$i): indices($$i) | .[0];" },
+    Written { name: "rindex", arity: 1, text: "def rindex($$i): indices($$i) | .[-1:][0];" },
+    Written { name: "combinations", arity: 0, text: "def combinations: if length == 0 then [] else .[0][] as $$x | (.[1:] | combinations) as $$w | [$$x] + $$w end;" },
+    Written { name: "combinations", arity: 1, text: "def combinations(n): . as $$dot | [range(n)] | map($$dot) | combinations;" },
+    Written { name: "walk", arity: 1, text: "def walk(f): def w: if type == \"object\" then map_values(w) elif type == \"array\" then map(w) else . end | f; w;" },
+    Written { name: "transpose", arity: 0, text: "def transpose: [range(0; map(length) | max // 0) as $$i | [.[][$$i]]];" },
+    Written { name: "inputs", arity: 0, text: "def inputs: def r: (try input catch (if . == \"break\" then empty else error end)) | (., r); r;" },
+    Written { name: "debug", arity: 1, text: "def debug(msg): (msg | debug | empty), .;" },
+    Written { name: "halt_error", arity: 0, text: "def halt_error: halt_error(5);" },
+    Written { name: "todate", arity: 0, text: "def todate: strftime(\"%Y-%m-%dT%H:%M:%SZ\");" },
+    Written { name: "todateiso8601", arity: 0, text: "def todateiso8601: strftime(\"%Y-%m-%dT%H:%M:%SZ\");" },
+    Written { name: "fromdate", arity: 0, text: "def fromdate: fromdateiso8601;" },
+    Written { name: "fromdateiso8601", arity: 0, text: "def fromdateiso8601: strptime(\"%Y-%m-%dT%H:%M:%SZ\") | mktime;" },
+    Written { name: "INDEX", arity: 1, text: "def INDEX(idx_expr): INDEX(.[]; idx_expr);" },
+    Written { name: "INDEX", arity: 2, text: "def INDEX(stream; idx_expr): reduce stream as $$row ({}; .[$$row | idx_expr | tostring] |= $$row);" },
+    Written { name: "IN", arity: 1, text: "def IN(s): any(s == .; .);" },
+    Written { name: "IN", arity: 2, text: "def IN(src; s): any(src == s; .);" },
+    Written { name: "JOIN", arity: 2, text: "def JOIN($$idx; idx_expr): [.[] | [., $$idx[idx_expr]]];" },
+    Written { name: "JOIN", arity: 3, text: "def JOIN($$idx; stream; idx_expr): stream | [., $$idx[idx_expr]];" },
+    Written { name: "JOIN", arity: 4, text: "def JOIN($$idx; stream; idx_expr; join_expr): stream | [., $$idx[idx_expr]] | join_expr;" },
+    Written { name: "tostream", arity: 0, text: "def tostream: path(def r: (.[]? | r), .; r) as $$p | getpath($$p) | reduce path(.[]?) as $$q ([$$p, .]; [$$p + $$q]);" },
+    Written { name: "fromstream", arity: 1, text: "def fromstream(f): {x: null, e: false} as $$init | foreach f as $$i ($$init; if .e then $$init else . end | if $$i | length == 2 then setpath([\"e\"]; $$i[0] | length == 0) | setpath([\"x\"] + $$i[0]; $$i[1]) else setpath([\"e\"]; $$i[0] | length == 1) end; if .e then .x else empty end);" },
+    Written { name: "truncate_stream", arity: 1, text: "def truncate_stream(stream): . as $$n | null | stream | . as $$input | if (.[0] | length) > $$n then setpath([0]; .[0][$$n:]) else empty end;" },
+    Written { name: "match", arity: 1, text: "def match($$val): ($$val | type) as $$vt | if $$vt == \"string\" then match($$val; null) elif $$vt == \"array\" and ($$val | length) > 1 then match($$val[0]; $$val[1]) elif $$vt == \"array\" and ($$val | length) > 0 then match($$val[0]; null) else error($$vt + \" not a string or array\") end;" },
+    Written { name: "match", arity: 2, text: "def match(re; mode): _match(re; mode; false) | .[];" },
+    Written { name: "test", arity: 1, text: "def test($$val): ($$val | type) as $$vt | if $$vt == \"string\" then test($$val; null) elif $$vt == \"array\" and ($$val | length) > 1 then test($$val[0]; $$val[1]) elif $$vt == \"array\" and ($$val | length) > 0 then test($$val[0]; null) else error($$vt + \" not a string or array\") end;" },
+    Written { name: "test", arity: 2, text: "def test(re; mode): _match(re; mode; true);" },
+    Written { name: "capture", arity: 1, text: "def capture($$val): ($$val | type) as $$vt | if $$vt == \"string\" then capture($$val; null) elif $$vt == \"array\" and ($$val | length) > 1 then capture($$val[0]; $$val[1]) elif $$vt == \"array\" and ($$val | length) > 0 then capture($$val[0]; null) else error($$vt + \" not a string or array\") end;" },
+    Written { name: "capture", arity: 2, text: "def capture(re; mods): match(re; mods) | _captures;" },
+    Written { name: "_captures", arity: 0, text: "def _captures: [.captures[] | select(.name != null) | {key: .name, value: .string}] | from_entries;" },
+    Written { name: "scan", arity: 1, text: "def scan($$re): scan($$re; null);" },
+    Written { name: "scan", arity: 2, text: "def scan($$re; $$flags): match($$re; \"g\" + $$flags) | if .captures | length > 0 then [.captures[].string] else .string end;" },
+    Written { name: "split", arity: 2, text: "def split($$re; flags): . as $$s | [foreach ((match($$re; flags + \"g\") | [.offset, .length]), null) as $$m ([0, null]; if $$m == null then [.[0], $$s[.[0]:]] else [$$m[0] + $$m[1], $$s[.[0]:$$m[0]]] end; .[1])];" },
+    Written { name: "splits", arity: 1, text: "def splits($$re): splits($$re; null);" },
+    Written { name: "splits", arity: 2, text: "def splits($$re; flags): split($$re; flags) | .[];" },
+    Written { name: "sub", arity: 2, text: "def sub(re; str): sub(re; str; \"\");" },
+    Written { name: "sub", arity: 3, text: "def sub($$re; str; $$flags): . as $$in | reduce match($$re; $$flags) as $$edit ({result: [], previous: 0}; $$in[.previous:$$edit.offset] as $$gap | [$$edit | _captures | str] as $$inserts | reduce range(0; $$inserts | length) as $$ix (.; .result[$$ix] += $$gap + $$inserts[$$ix]) | .previous = $$edit.offset + $$edit.length) | if .result == [] then $$in else .previous as $$last | .result[] + $$in[$$last:] end;" },
+    Written { name: "gsub", arity: 2, text: "def gsub(re; str): sub(re; str; \"g\");" },
+    Written { name: "gsub", arity: 3, text: "def gsub(re; str; $$flags): sub(re; str; $$flags + \"g\");" },
+    Written { name: "have_decnum", arity: 0, text: "def have_decnum: true;" },
+    Written { name: "have_literal_numbers", arity: 0, text: "def have_literal_numbers: true;" },
+    Written { name: "_done", arity: 0, text: "def _done: .;" },
+]
+
+fn is_name(d: [u8], t: str) -> bool {
+    let own: [u8] = t
+    d == own
+}
+
+/// The number of a native function, or 255.
+fn native_of(name: [u8], arity: u32) -> u8 {
+    for k in 0..NATIVES.len() { if NATIVES[k].arity == arity && std.bytes.of_str(NATIVES[k].name).view_of() == name { return NF_FIRST_NAMED + k.to_u8() } }
+    if arity == 0 { for k in 0..CURVES.len() { if std.bytes.of_str(CURVES[k]).view_of() == name { return NF_FIRST_NAMED + (NATIVES.len() + k).to_u8() } } }
+    if arity == 1 {
+        let by = ["_sort_by", "_group_by", "_unique_by", "_min_by", "_max_by"]
+        for k in 0..5u64 { if std.bytes.of_str(by[k]).view_of() == name { return NF_SORT_BY + k.to_u8() } }
+    }
+    255
+}
+
+/// Calls a function that is ready, or puts it in place. None if there is no such function.
+fn Code.builtin(mut c: Code, mut h: Heap, name: [u8], args: [u32], scope: u32, input: Out, last: bool, paths: bool) -> Option<Out> {
+    let n = args.len()
+    if n == 0 && is_name(name, "empty") {
+        c.emit(DO_BACK, 0, 0, 0, 0)
+        return .Some(input)
+    }
+    if n == 0 && (is_name(name, "null") || is_name(name, "true") || is_name(name, "false")) { return .Some(c.pathless(c.constant(if is_name(name, "null") { NOTHING } else { truth(is_name(name, "true")) }), input, paths)) }
+    if n == 0 && is_name(name, "error") {
+        c.emit(DO_SHARE, input.v, 0, 0, 0)
+        c.emit(DO_FAIL, 0, input.v, 0, 0)
+        return .Some(input)
+    }
+    if n == 1 && is_name(name, "error") {
+        let v = c.value(mut h, args[0], scope, input, last)
+        c.emit(DO_FAIL, 0, v, 0, 0)
+        return .Some(input)
+    }
+    if n == 0 && is_name(name, "not") {
+        let v = c.slot()
+        c.emit(DO_NATIVE, v, NF_NOT.to_u32(), input.v, 0)
+        return .Some(c.pathless(v, input, paths))
+    }
+    if n == 1 && is_name(name, "select") {
+        let x = c.value(mut h, args[0], scope, input, false)
+        let f = c.emit(DO_UNLESS, x, 0, 0, 0)
+        let j = c.emit(DO_JUMP, 0, 0, 0, 0)
+        c.land(f)
+        c.emit(DO_BACK, 0, 0, 0, 0)
+        c.land(j)
+        if !last { c.emit(DO_SHARE, input.v, 0, 0, 0) }
+        return .Some(input)
+    }
+    if n == 1 && is_name(name, "map") {
+        let v = c.slot()
+        let kept = c.slot()
+        let k = c.emit(DO_COLLECT, v, 0, kept, 0)
+        let item = c.slot()
+        let at = c.slot()
+        c.emit(DO_EACH, item, input.v, at, 0)
+        c.emit(DO_NEXT, item, input.v, at, 0)
+        let x = c.value(mut h, args[0], scope, Out { v: item, p: 0 }, true)
+        c.emit(DO_ADD, v, x, kept, 0)
+        c.land(k)
+        return .Some(c.pathless(v, input, paths))
+    }
+    if n == 1 && is_name(name, "first") { return .Some(c.first_of(mut h, args[0], scope, input, last, paths)) }
+    if n == 1 && is_name(name, "path") {
+        let root = c.slot()
+        c.emit(DO_MOVE, root, c.constant(NOTHING), 0, 0)
+        let x = c.expression(mut h, args[0], scope, Out { v: input.v, p: root }, false, true)
+        c.emit(DO_CHECK_PATH, x.v, x.p, 0, 0)
+        let v = c.slot()
+        c.emit(DO_PATH_LIST, v, x.p, 0, 0)
+        return .Some(c.pathless(v, input, paths))
+    }
+    if n == 1 && is_name(name, "getpath") && paths {
+        let l = c.value(mut h, args[0], scope, input, false)
+        let p = c.slot()
+        let v = c.slot()
+        c.emit(DO_PATH_JOIN, p, input.p, l, input.v)
+        return .Some(Out { v, p })
+    }
+    if (n == 2 || n == 3) && is_name(name, "range") {
+        // The start changes most slowly here, as these are written with variables in the original.
+        let parts: [u32; 3] = [0; 3]
+        for k in 0..n { parts[k] = c.value(mut h, args[k], scope, input, false) }
+        let from = c.next
+        c.next += 3
+        for k in 0..3u32 { c.emit(DO_MOVE, from + k, if k.to_u64() < n { parts[k.to_u64()] } else { c.constant(number(1.0)) }, 0, 0) }
+        let v = c.slot()
+        c.emit(DO_RANGE, v, from, n.to_u32(), 0)
+        return .Some(c.pathless(v, input, paths))
+    }
+    if n == 2 && (is_name(name, "limit") || is_name(name, "skip")) {
+        let many = c.value(mut h, args[0], scope, input, false)
+        let from = c.next
+        c.next += 2
+        c.emit(DO_MOVE, from, many, 0, 0)
+        c.emit(DO_MOVE, from + 1, c.constant(if is_name(name, "limit") { YES } else { NO }), 0, 0)
+        let go = c.slot()
+        c.emit(DO_NATIVE, go, NF_COUNT.to_u32(), from, 0)
+        if is_name(name, "limit") {
+            let f = c.emit(DO_UNLESS, go, 0, 0, 0)
+            let j = c.emit(DO_JUMP, 0, 0, 0, 0)
+            c.land(f)
+            c.emit(DO_BACK, 0, 0, 0, 0)
+            c.land(j)
+        }
+        let mark = c.slot()
+        c.emit(DO_LABEL, mark, 0, 0, 0)
+        let x = c.expression(mut h, args[1], scope, input, last, paths)
+        c.emit(DO_COUNT, from, mark, if is_name(name, "limit") { 0 } else { 1 }, 0)
+        return .Some(x)
+    }
+    let k = native_of(name, n.to_u32())
+    if k != 255 {
+        // The input, then the arguments, of which the last is worked out first.
+        let from = c.next
+        c.next += (n + 1).to_u32()
+        let i = n
+        while i > 0 {
+            i -= 1
+            let x = c.value(mut h, args[i], scope, input, false)
+            c.emit(DO_MOVE, from + i.to_u32() + 1, x, 0, 0)
+        }
+        c.emit(DO_MOVE, from, input.v, 0, 0)
+        let v = c.slot()
+        c.emit(DO_NATIVE, v, k.to_u32(), from, if last { 1 } else { 0 })
+        return .Some(c.pathless(v, input, paths))
+    }
+    let s = c.written(mut h, name, n.to_u32())
+    if s == NONE { return .None }
+    .Some(c.call_scope(mut h, s, args, scope, input, last, paths))
+}
+
+fn Code.call_builtin(mut c: Code, mut h: Heap, name: str, args: [u32], scope: u32, input: Out, last: bool, paths: bool) -> Out { c.builtin(mut h, std.bytes.of_str(name), args, scope, input, last, paths) ?? input }
+
+/// The scope in which a function that is written in the language is known. It is read the first time. NONE if there is none.
+fn Code.written(mut c: Code, mut h: Heap, name: [u8], arity: u32) -> u32 {
+    for k in 0..WRITTEN.len() {
+        if WRITTEN[k].arity != arity || std.bytes.of_str(WRITTEN[k].name).view_of() != name { continue }
+        while c.known.len() < WRITTEN.len() { c.known.push(NONE) }
+        if c.known[k] != NONE { return c.known[k] }
+        let from = c.tree.source.len()
+        c.tree.source.push_str(WRITTEN[k].text)
+        let p = Parser { at: from, end: c.tree.source.len() }
+        p.advance(c.tree)
+        let f: u32 = NONE
+        try { f = p.function(mut c.tree, mut h)? } catch { Stop { .. } => return NONE }
+        let level = c.level
+        c.level = 0
+        let s = c.define(f, NONE)
+        c.level = level
+        c.known[k] = s
+        return s
+    }
+    NONE
+}
+
+// Formats
+
+const LETTERS: [u8; 64] = [65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 43, 47]
+
+fn push_quote_shell(mut out: std.bytes.Bytes, d: [u8]) {
+    out.push_byte(39)
+    for c in d { if c == 39 { out.push_str("'\\''") } else { out.push_byte(c) } }
+    out.push_byte(39)
+}
+
+/// `v` as the format `name` writes it.
+fn Heap.format(mut h: Heap, v: Val, name: Val) -> Answer {
+    let f = std.bytes.Bytes.new()
+    f.push_bytes(h.bytes(name))
+    if is_name(f, "text") { return good(h.plain_text(v)) }
+    let out = std.bytes.Bytes.new()
+    if is_name(f, "json") { h.print(v, FLAT, 0, mut out) } else if is_name(f, "csv") || is_name(f, "tsv") {
+        let comma = is_name(f, "csv")
+        if v.kind != LIST { return Answer.Bad { v: h.complaint_after(v, if comma { " cannot be csv-formatted, only array" } else { " cannot be tsv-formatted, only array" }) } }
+        for k in 0..v.size.to_u64() {
+            let x = h.item(v, k)
+            if k > 0 { out.push_byte(if comma { ',' } else { '\t' }) }
+            if x.kind == TEXT {
+                if comma {
+                    out.push_byte('"')
+                    for c in h.bytes(x) {
+                        if c == '"' { out.push_byte('"') }
+                        out.push_byte(c)
+                    }
+                    out.push_byte('"')
+                } else { for c in h.bytes(x) { match c {
+                    '\t' => out.push_str("\\t"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\\' => out.push_str("\\\\"),
+                    _ => out.push_byte(c),
+                } } }
+            } else if x.kind == NULL { () } else if x.kind >= LIST { return Answer.Bad { v: h.complaint_after(x, " is not valid in a csv row") } } else { h.print(x, FLAT, 0, mut out) }
+        }
+    } else if is_name(f, "html") {
+        let t = h.plain_text(v)
+        for c in h.bytes(t) { match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            39 => out.push_str("&apos;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push_byte(c),
+        } }
+    } else if is_name(f, "uri") {
+        let t = h.plain_text(v)
+        for c in h.bytes(t) { if begins_name(c) || is_digit(c) || c == '-' || c == '.' || c == '~' { out.push_byte(c) } else {
+            out.push_byte('%')
+            for x in [c >> 4, c & 15] { out.push_byte(if x < 10 { '0' + x } else { 'A' + x - 10 }) }
+        } }
+    } else if is_name(f, "urid") {
+        let t = h.plain_text(v)
+        let d = std.bytes.Bytes.new()
+        d.push_bytes(h.bytes(t))
+        let k: u64 = 0
+        while k < d.len() {
+            if d.byte(k) == '%' {
+                let x = if k + 3 <= d.len() { two(d.byte(k + 1), d.byte(k + 2)) } else { -1 }
+                if x < 0 { return Answer.Bad { v: h.complaint_after(t, " is not a valid uri encoding") } }
+                out.push_byte(x.to_u8())
+                k += 3
+            } else {
+                out.push_byte(d.byte(k))
+                k += 1
+            }
+        }
+    } else if is_name(f, "sh") {
+        if v.kind == LIST {
+            for k in 0..v.size.to_u64() {
+                let x = h.item(v, k)
+                if k > 0 { out.push_byte(' ') }
+                if x.kind == TEXT { push_quote_shell(mut out, h.bytes(x)) } else if x.kind >= LIST { return Answer.Bad { v: h.complaint_after(x, " can not be escaped for shell") } } else { h.print(x, FLAT, 0, mut out) }
+            }
+        } else if v.kind == TEXT { push_quote_shell(mut out, h.bytes(v)) } else if v.kind == OBJECT { return Answer.Bad { v: h.complaint_after(v, " can not be escaped for shell") } } else { h.print(v, FLAT, 0, mut out) }
+    } else if is_name(f, "base64") {
+        let t = h.plain_text(v)
+        let d = h.bytes(t)
+        let k: u64 = 0
+        while k < d.len() {
+            let left = d.len() - k
+            let x = (d[k].to_u32() << 16) | (if left > 1 { d[k + 1].to_u32() << 8 } else { 0 }) | (if left > 2 { d[k + 2].to_u32() } else { 0 })
+            for i in 0..4u32 { out.push_byte(if i.to_u64() <= left { LETTERS[((x >> (18 - 6 * i)) & 63).to_u64()] } else { '=' }) }
+            k += 3
+        }
+    } else if is_name(f, "base64d") {
+        let t = h.plain_text(v)
+        let d = std.bytes.Bytes.new()
+        d.push_bytes(h.bytes(t))
+        let (x, bits) = (0u32, 0u32)
+        let wrong = false
+        let many: u64 = 0
+        for c in d.view_of() {
+            if c == '=' { break }
+            let q: u32 = 64
+            for i in 0..64u64 { if LETTERS[i] == c { q = i.to_u32() } }
+            if q == 64 {
+                wrong = true
+                break
+            }
+            many += 1
+            x = ((x << 6) | q) & 0xffffff
+            bits += 6
+            if bits >= 8 {
+                bits -= 8
+                out.push_byte(((x >> bits) & 255).to_u8())
+            }
+        }
+        if wrong { return Answer.Bad { v: h.complaint_after(t, " is not valid base64 data") } }
+        if many % 4 == 1 { return Answer.Bad { v: h.complaint_after(t, " trailing base64 byte found") } }
+        let from = h.text.len()
+        h.text.push_bytes(out)
+        let _ = h.mend(from)
+        return good(h.text_since(from))
+    } else {
+        let m = joined([f, b" is not a valid format"])
+        let e = h.text_of(m)
+        return Answer.Bad { v: e }
+    }
+    good(h.text_of(out))
+}
+
+fn two(a: u8, b: u8) -> i32 {
+    let x = 0i32
+    for c in [a, b] {
+        let l = lower(c)
+        let v = if c >= '0' && c <= '9' { c - '0' } else if l >= 'a' && l <= 'f' { l - 'a' + 10 } else { return -1 }
+        x = x * 16 + v.to_i32()
+    }
+    x
+}
+
+/// A string with expressions in it: every second part is a value, written in the format.
+fn Heap.text_of_parts(mut h: Heap, parts: [Val], format: Val) -> Answer {
+    let out = std.bytes.Bytes.new()
+    for k in 0..parts.len() {
+        if k % 2 == 0 { out.push_bytes(h.bytes(parts[k])) } else if format.kind == NULL {
+            let t = h.plain_text(parts[k])
+            out.push_bytes(h.bytes(t))
+        } else { match h.format(parts[k], format) {
+            .Good { v } => out.push_bytes(h.bytes(v)),
+            .Bad { v } => return Answer.Bad { v }
+        } }
+    }
+    good(h.text_of(out))
+}

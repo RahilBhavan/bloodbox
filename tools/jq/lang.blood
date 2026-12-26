@@ -1,0 +1,1024 @@
+/// Reading programs: words, and the tree that they make.
+namespace jq
+
+// Kinds of words. The names are those that the original uses in its messages.
+const T_END: u8 = 0
+const T_WRONG: u8 = 1
+const T_NAME: u8 = 2
+const T_FIELD: u8 = 3
+const T_VARIABLE: u8 = 4
+const T_NUMBER: u8 = 5
+const T_FORMAT: u8 = 6
+const T_QUOTE: u8 = 7
+/// A sign or keyword: `sign` says which.
+const T_SIGN: u8 = 8
+
+const SIGNS: [str; 46] = ["|", ",", "(", ")", "[", "]", "{", "}", ":", ";", ".", "?", "=", "<", ">", "+", "-", "*", "/", "%", "==", "!=", "<=", ">=", "//", "?//", "|=", "+=", "-=", "*=", "/=", "%=", "//=", "..", "def", "if", "then", "else", "elif", "end", "as", "reduce", "foreach", "try", "catch", "label"]
+const MORE_SIGNS: [str; 7] = ["and", "or", "import", "include", "module", "$$__loc__", "break"]
+
+const S_PIPE: u8 = 0
+const S_COMMA: u8 = 1
+const S_OPEN: u8 = 2
+const S_CLOSE: u8 = 3
+const S_LIST: u8 = 4
+const S_LIST_END: u8 = 5
+const S_OBJECT: u8 = 6
+const S_OBJECT_END: u8 = 7
+const S_COLON: u8 = 8
+const S_SEMI: u8 = 9
+const S_DOT: u8 = 10
+const S_ASK: u8 = 11
+const S_SET: u8 = 12
+const S_LESS: u8 = 13
+const S_MORE: u8 = 14
+const S_PLUS: u8 = 15
+const S_MINUS: u8 = 16
+const S_TIMES: u8 = 17
+const S_DIVIDE: u8 = 18
+const S_REST: u8 = 19
+const S_SAME: u8 = 20
+const S_OTHER: u8 = 21
+const S_AT_MOST: u8 = 22
+const S_AT_LEAST: u8 = 23
+const S_ELSE_VALUE: u8 = 24
+const S_ELSE_PATTERN: u8 = 25
+const S_UPDATE: u8 = 26
+const S_ADD_TO: u8 = 27
+const S_ELSE_SET: u8 = 32
+const S_ALL: u8 = 33
+const S_DEF: u8 = 34
+const S_IF: u8 = 35
+const S_THEN: u8 = 36
+const S_ELSE: u8 = 37
+const S_ELIF: u8 = 38
+const S_DONE: u8 = 39
+const S_AS: u8 = 40
+const S_REDUCE: u8 = 41
+const S_FOREACH: u8 = 42
+const S_TRY: u8 = 43
+const S_CATCH: u8 = 44
+const S_LABEL: u8 = 45
+const S_AND: u8 = 46
+const S_OR: u8 = 47
+const S_IMPORT: u8 = 48
+const S_INCLUDE: u8 = 49
+const S_MODULE: u8 = 50
+const S_LOCATION: u8 = 51
+const S_BREAK: u8 = 52
+
+fn sign_text(k: u8) -> str { if k < 46 { SIGNS[k.to_u64()] } else { MORE_SIGNS[(k - 46).to_u64()] } }
+
+@derive(Copy)
+struct Token { kind: u8, sign: u8, from: u64, to: u64 }
+
+// Kinds of nodes, with what `a`, `b`, `c` and `d` are.
+/// The input.
+const N_SELF: u8 = 0
+const N_ALL: u8 = 1
+/// a: a value among the constants.
+const N_CONSTANT: u8 = 2
+/// a, b: its parts among the kids: texts (constants) and expressions in turn. c: the format plus one, as a constant, or 0.
+const N_STRING: u8 = 3
+/// a: the name as a constant.
+const N_FORMAT: u8 = 4
+/// a: what is looked into, b: the key.
+const N_INDEX: u8 = 5
+/// a: what is cut, b and c: the ends, or NONE.
+const N_SLICE: u8 = 6
+const N_EACH: u8 = 7
+const N_PIPE: u8 = 8
+const N_COMMA: u8 = 9
+const N_NEGATE: u8 = 10
+/// a, b: the sides, c: the sign.
+const N_BINARY: u8 = 11
+const N_AND: u8 = 12
+const N_OR: u8 = 13
+const N_ELSE_VALUE: u8 = 14
+/// a, b: the sides, c: the sign.
+const N_ASSIGN: u8 = 15
+/// a: the body, b: what to do with an error, or NONE.
+const N_TRY: u8 = 16
+/// a: the condition, b, c: the ways, c may be NONE.
+const N_IF: u8 = 17
+/// a: the source, b: the pattern list, c: a place among the kids with the other parts.
+const N_REDUCE: u8 = 18
+const N_FOREACH: u8 = 19
+/// a: the source, b: the pattern list, c: the body.
+const N_AS: u8 = 20
+/// a: the body. The name is at `from` and `to` of kid b.
+const N_LABEL: u8 = 21
+const N_BREAK: u8 = 22
+/// a: a definition, b: the body.
+const N_DEF: u8 = 23
+/// a, b: arguments among the kids. The name is the place `c` up to `d` in the source.
+const N_CALL: u8 = 24
+/// The name is the place `c` up to `d` in the source, without the dollar sign.
+const N_VARIABLE: u8 = 25
+/// a: the body or NONE.
+const N_LIST: u8 = 26
+/// a, b: keys and values in turn among the kids.
+const N_OBJECT: u8 = 27
+/// a: an object with the file and the line, as a constant.
+const N_LOCATION: u8 = 28
+/// A list of patterns with `?//` in between: a, b among the kids.
+const N_PATTERNS: u8 = 29
+/// Patterns: a variable (c, d), a list (a, b), an object (a, b: a key expression, and a pattern or NONE; a key that is a variable is bound).
+const N_BIND: u8 = 30
+const N_BIND_LIST: u8 = 31
+const N_BIND_OBJECT: u8 = 32
+/// A definition: a, b: parameters among the kids (names, bound ones as N_VARIABLE), c: the body, d: the place of its name among the spans.
+const N_FUNCTION: u8 = 33
+const N_PARAMETER: u8 = 34
+/// `import` and `include`: a: the path (constant), b: metadata or NONE, c: 0 include, 1 import, 2 import of data, d: the name's place.
+const N_IMPORT: u8 = 35
+
+const NONE: u32 = 0xffffffff
+
+@derive(Copy)
+struct Node { kind: u8, a: u32, b: u32, c: u32, d: u32, from: u32, to: u32 }
+
+/// Where a part of the source came from.
+struct File { name: std.bytes.Bytes, from: u64, to: u64 }
+
+struct Tree {
+    source: std.bytes.Bytes = std.bytes.Bytes.new()
+    files: Vec<File> = []
+    nodes: Vec<Node> = []
+    kids: Vec<u32> = []
+    spans: Vec<kit.Span> = []
+    constants: Vec<Val> = []
+}
+
+struct Broken { why: std.bytes.Bytes, from: u64, to: u64 }
+
+/// Reads one source text.
+struct Parser {
+    at: u64
+    end: u64
+    token: Token = Token { kind: T_END, sign: 0, from: 0, to: 0 }
+    /// The word before, which is shown when something is missing at the end.
+    last: Token = Token { kind: T_END, sign: 0, from: 0, to: 0 }
+    nest: Vec<u8> = []
+    /// What went wrong so far, after which there may be more to say.
+    errors: Vec<Broken> = []
+}
+
+fn begins_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn name_end(d: [u8], from: u64, end: u64, spaces: bool) -> u64 {
+    let k = from
+    loop {
+        while k < end && (begins_name(d[k]) || is_digit(d[k])) { k += 1 }
+        if spaces && k + 2 < end && d[k] == ':' && d[k + 1] == ':' && begins_name(d[k + 2]) { k += 2 } else { return k }
+    }
+    k
+}
+
+fn Parser.advance(mut p: Parser, t: Tree) {
+    if p.token.kind != T_END { p.last = p.token }
+    p.token = p.scan(t.source)
+    p.at = p.token.to
+}
+
+priv fn Parser.scan(mut p: Parser, d: [u8]) -> Token {
+    let k = p.at
+    let end = p.end
+    loop {
+        while k < end && (d[k] == ' ' || d[k] == '\t' || d[k] == '\n' || d[k] == '\r') { k += 1 }
+        if k < end && d[k] == '#' {
+            // A backslash at the end of the line makes the next one part of it.
+            loop {
+                let odd = false
+                while k < end && d[k] != '\n' {
+                    odd = d[k] == '\\' && !odd
+                    if d[k] == '\r' && k + 1 < end && d[k + 1] == '\n' { break }
+                    k += 1
+                }
+                if k >= end || !odd { break }
+                k += 1
+            }
+            continue
+        }
+        break
+    }
+    if k >= end { return Token { kind: T_END, sign: 0, from: end, to: end } }
+    let c = d[k]
+    let next: u8 = if k + 1 < end { d[k + 1] } else { 0 }
+    if c == '"' { return Token { kind: T_QUOTE, sign: 0, from: k, to: k + 1 } }
+    if c == '.' && begins_name(next) { return Token { kind: T_FIELD, sign: 0, from: k, to: name_end(d, k + 1, end, false) } }
+    if is_digit(c) || (c == '.' && is_digit(next)) {
+        let e = k
+        while e < end && is_digit(d[e]) { e += 1 }
+        if e < end && d[e] == '.' {
+            e += 1
+            while e < end && is_digit(d[e]) { e += 1 }
+        }
+        if e < end && (d[e] == 'e' || d[e] == 'E') {
+            let f = e + 1
+            if f < end && (d[f] == '+' || d[f] == '-') { f += 1 }
+            if f < end && is_digit(d[f]) {
+                e = f
+                while e < end && is_digit(d[e]) { e += 1 }
+            }
+        }
+        return Token { kind: T_NUMBER, sign: 0, from: k, to: e }
+    }
+    if begins_name(c) {
+        let e = name_end(d, k, end, true)
+        let word = d[k..e]
+        for i in S_DEF..53u8 { if i != S_LOCATION && std.bytes.of_str(sign_text(i)).view_of() == word { return Token { kind: T_SIGN, sign: i, from: k, to: e } } }
+        return Token { kind: T_NAME, sign: 0, from: k, to: e }
+    }
+    if c == '$' && begins_name(next) {
+        let e = name_end(d, k + 1, end, true)
+        if d[k + 1..e] == b"__loc__"[..] { return Token { kind: T_SIGN, sign: S_LOCATION, from: k, to: e } }
+        return Token { kind: T_VARIABLE, sign: 0, from: k, to: e }
+    }
+    if c == '@' && (begins_name(next) || is_digit(next)) {
+        let e = k + 1
+        while e < end && (begins_name(d[e]) || is_digit(d[e])) { e += 1 }
+        return Token { kind: T_FORMAT, sign: 0, from: k, to: e }
+    }
+    // The longest sign that fits.
+    let best = Token { kind: T_WRONG, sign: 0, from: k, to: k + 1 }
+    for i in 0..S_DEF {
+        let s: [u8] = SIGNS[i.to_u64()]
+        if s.len() >= (if best.kind == T_WRONG { 1 } else { best.to - k + 1 }) && k + s.len() <= end && d[k..k + s.len()] == s { best = Token { kind: T_SIGN, sign: i, from: k, to: k + s.len() } }
+    }
+    if best.kind == T_SIGN {
+        let s = best.sign
+        if s == S_OPEN || s == S_LIST || s == S_OBJECT { p.nest.push(s + 1) }
+        if s == S_CLOSE || s == S_LIST_END || s == S_OBJECT_END {
+            // A bracket that nothing opened isn't a word of the language.
+            if p.nest.is_empty() || p.nest[p.nest.len() - 1] != s { best.kind = T_WRONG } else { let _ = try p.nest.pop() }
+        }
+    }
+    best
+}
+
+@inline
+fn Parser.is(p: Parser, sign: u8) -> bool { p.token.kind == T_SIGN && p.token.sign == sign }
+
+fn token_name(t: Token) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    match t.kind {
+        T_END => m.push_str("end of file"),
+        T_WRONG => m.push_str("INVALID_CHARACTER"),
+        T_NAME => m.push_str("IDENT"),
+        T_FIELD => m.push_str("FIELD"),
+        T_VARIABLE => m.push_str("BINDING"),
+        T_NUMBER => m.push_str("LITERAL"),
+        T_FORMAT => m.push_str("FORMAT"),
+        T_QUOTE => m.push_str("QQSTRING_START"),
+        _ => {
+            let s = sign_text(t.sign)
+            if s.len() == 1 {
+                m.push_byte(39)
+                m.push_str(s)
+                m.push_byte(39)
+            } else { m.push_str(s) }
+        }
+    }
+    m
+}
+
+/// Fails because of the word at hand. `wanted` is the original's list of what could have been there.
+fn Parser.wrong(mut p: Parser, wanted: str) fails { Stop } {
+    let m = std.bytes.Bytes.new()
+    m.push_str("syntax error, unexpected ")
+    m.push_bytes(token_name(p.token))
+    if wanted.len() > 0 {
+        m.push_str(", expecting ")
+        m.push_str(wanted)
+    }
+    let shown = if p.token.kind == T_END { p.last } else { p.token }
+    p.errors.push(Broken { why: m, from: shown.from, to: shown.to })
+    fail Stop {}
+}
+
+struct Stop {}
+
+fn Parser.say(mut p: Parser, why: str, from: u64, to: u64) {
+    let m = std.bytes.Bytes.new()
+    m.push_str(why)
+    p.errors.push(Broken { why: m, from, to })
+}
+
+fn Parser.need(mut p: Parser, t: Tree, sign: u8, wanted: str) fails { Stop } {
+    if !p.is(sign) { p.wrong(wanted)? }
+    p.advance(t)
+}
+
+fn Tree.add(mut t: Tree, kind: u8, a: u32, b: u32, c: u32, d: u32, from: u64, to: u64) -> u32 {
+    t.nodes.push(Node { kind, a, b, c, d, from: from.to_u32(), to: to.to_u32() })
+    (t.nodes.len() - 1).to_u32()
+}
+
+fn Tree.list(mut t: Tree, items: [u32]) -> (u32, u32) {
+    let from = t.kids.len()
+    for k in items { t.kids.push(k) }
+    (from.to_u32(), items.len().to_u32())
+}
+
+fn Tree.constant(mut t: Tree, v: Val) -> u32 {
+    t.constants.push(v)
+    (t.constants.len() - 1).to_u32()
+}
+
+const PIPES: str = "'|' or ','"
+
+/// A whole expression. `wanted` is what the original asks for if something else follows.
+fn Parser.pipe(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { Stop } {
+    let from = p.token.from
+    if p.is(S_DEF) {
+        let f = p.function(mut t, mut h)?
+        let body = p.pipe(mut t, mut h)?
+        return t.add(N_DEF, f, body, 0, 0, from, p.last.to)
+    }
+    if p.is(S_LABEL) {
+        p.advance(t)
+        if p.token.kind != T_VARIABLE { p.wrong("BINDING")? }
+        let name = kit.Span { from: p.token.from + 1, to: p.token.to }
+        p.advance(t)
+        p.need(t, S_PIPE, "'|'")?
+        let body = p.pipe(mut t, mut h)?
+        t.spans.push(name)
+        return t.add(N_LABEL, body, (t.spans.len() - 1).to_u32(), 0, 0, from, p.last.to)
+    }
+    let left = p.commas(mut t, mut h)?
+    if !p.is(S_PIPE) { return left }
+    p.advance(t)
+    let right = p.pipe(mut t, mut h)?
+    t.add(N_PIPE, left, right, 0, 0, from, p.last.to)
+}
+
+fn Parser.commas(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { Stop } {
+    let from = p.token.from
+    let left = p.binary(mut t, mut h, 0)?
+    while p.is(S_COMMA) {
+        p.advance(t)
+        // These take in everything after them.
+        let right = if p.is(S_DEF) || p.is(S_LABEL) { p.pipe(mut t, mut h)? } else { p.binary(mut t, mut h, 0)? }
+        left = t.add(N_COMMA, left, right, 0, 0, from, p.last.to)
+    }
+    left
+}
+
+/// How tightly a sign binds: 0 `//`, 1 assignments, 2 `or`, 3 `and`, 4 comparisons, 5 sums, 6 products.
+fn Parser.strength(p: Parser) -> u8 {
+    if p.token.kind != T_SIGN { return 9 }
+    let s = p.token.sign
+    if s == S_ELSE_VALUE { return 0 }
+    if s == S_SET || (s >= S_UPDATE && s <= S_ELSE_SET) { return 1 }
+    if s == S_OR { return 2 }
+    if s == S_AND { return 3 }
+    if (s >= S_SAME && s <= S_AT_LEAST) || s == S_LESS || s == S_MORE { return 4 }
+    if s == S_PLUS || s == S_MINUS { return 5 }
+    if s >= S_TIMES && s <= S_REST { return 6 }
+    9
+}
+
+fn Parser.binary(mut p: Parser, mut t: Tree, mut h: Heap, level: u8) -> u32 fails { Stop } {
+    let from = p.token.from
+    let left = p.prefix(mut t, mut h)?
+    loop {
+        let s = p.strength()
+        if s == 9 || s < level { return left }
+        let sign = p.token.sign
+        p.advance(t)
+        // `//` goes to the right, the others to the left.
+        let right = p.binary(mut t, mut h, if s == 0 { 0 } else { s + 1 })?
+        let kind = match s {
+            0 => N_ELSE_VALUE,
+            1 => N_ASSIGN,
+            2 => N_OR,
+            3 => N_AND,
+            _ => N_BINARY,
+        }
+        left = t.add(kind, left, right, sign.to_u32(), 0, from, p.last.to)
+        // Neither assignments nor comparisons can follow each other.
+        if (s == 1 || s == 4) && p.strength() == s { p.wrong("")? }
+    }
+    left
+}
+
+fn Parser.prefix(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { Stop } {
+    let from = p.token.from
+    if p.is(S_MINUS) {
+        p.advance(t)
+        let x = p.prefix(mut t, mut h)?
+        return t.add(N_NEGATE, x, 0, 0, 0, from, p.last.to)
+    }
+    if p.is(S_TRY) {
+        p.advance(t)
+        let body = p.post(mut t, mut h)?
+        if !p.is(S_CATCH) { return t.add(N_TRY, body, NONE, 0, 0, from, p.last.to) }
+        p.advance(t)
+        let old = p.errors.len()
+        let other: u32 = NONE
+        try { other = p.post(mut t, mut h)? } catch { Stop { .. } => {
+            if p.errors.len() == old + 1 { p.say("Possibly unterminated 'try' statement", from, p.last.to) }
+            fail Stop {}
+        } }
+        return t.add(N_TRY, body, other, 0, 0, from, p.last.to)
+    }
+    p.post(mut t, mut h)?
+}
+
+/// A term with what follows it, and with `as` the rest of the expression too.
+fn Parser.post(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { Stop } {
+    let from = p.token.from
+    let x = p.term(mut t, mut h)?
+    if !p.is(S_AS) { return x }
+    p.advance(t)
+    let pats = p.patterns(mut t, mut h)?
+    p.need(t, S_PIPE, "'|'")?
+    let body = p.pipe(mut t, mut h)?
+    t.add(N_AS, x, pats, body, 0, from, p.last.to)
+}
+
+fn Parser.name_constant(p: Parser, mut t: Tree, mut h: Heap, from: u64, to: u64) -> u32 {
+    let v = h.text_of(t.source.view_range(from, to))
+    let k = t.constant(h.fix(v))
+    t.add(N_CONSTANT, k, 0, 0, 0, from, to)
+}
+
+fn Parser.term(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { Stop } {
+    let from = p.token.from
+    let x = p.simple(mut t, mut h)?
+    loop {
+        let k = p.token
+        if k.kind == T_FIELD {
+            p.advance(t)
+            let key = p.name_constant(mut t, mut h, k.from + 1, k.to)
+            x = t.add(N_INDEX, x, key, 0, 0, from, p.last.to)
+        } else if p.is(S_DOT) {
+            p.advance(t)
+            if p.token.kind == T_QUOTE || p.token.kind == T_FORMAT {
+                let key = p.text(mut t, mut h)?
+                x = t.add(N_INDEX, x, key, 0, 0, from, p.last.to)
+            } else if p.is(S_LIST) { x = p.brackets(mut t, mut h, x, from, false)? } else { p.wrong("FORMAT or QQSTRING_START or '['")? }
+        } else if p.is(S_LIST) { x = p.brackets(mut t, mut h, x, from, true)? } else if p.is(S_ASK) {
+            p.advance(t)
+            x = t.add(N_TRY, x, NONE, 0, 0, from, p.last.to)
+        } else { return x }
+    }
+    x
+}
+
+/// `[]`, `[key]` and `[from:to]` after `x`.
+fn Parser.brackets(mut p: Parser, mut t: Tree, mut h: Heap, x: u32, from: u64, cuts: bool) -> u32 fails { Stop } {
+    p.advance(t)
+    if p.is(S_LIST_END) {
+        p.advance(t)
+        return t.add(N_EACH, x, 0, 0, 0, from, p.last.to)
+    }
+    if cuts && p.is(S_COLON) {
+        p.advance(t)
+        let end = p.pipe(mut t, mut h)?
+        p.need(t, S_LIST_END, "'|' or ',' or ']'")?
+        return t.add(N_SLICE, x, NONE, end, 0, from, p.last.to)
+    }
+    let key = p.pipe(mut t, mut h)?
+    if cuts && p.is(S_COLON) {
+        p.advance(t)
+        if p.is(S_LIST_END) {
+            p.advance(t)
+            return t.add(N_SLICE, x, key, NONE, 0, from, p.last.to)
+        }
+        let end = p.pipe(mut t, mut h)?
+        p.need(t, S_LIST_END, "'|' or ',' or ']'")?
+        return t.add(N_SLICE, x, key, end, 0, from, p.last.to)
+    }
+    p.need(t, S_LIST_END, if cuts { "'|' or ',' or ':' or ']'" } else { "'|' or ',' or ']'" })?
+    t.add(N_INDEX, x, key, 0, 0, from, p.last.to)
+}
+
+/// The line that `at` is on, in its own source text.
+fn Tree.line(t: Tree, at: u64) -> u64 {
+    let start: u64 = 0
+    for f in t.files { if at >= f.from && at <= f.to { start = f.from } }
+    let n: u64 = 1
+    for c in t.source.view_range(start, at) { if c == '\n' { n += 1 } }
+    n
+}
+
+/// `{"file": ..., "line": ...}` for `$$__loc__`.
+fn Tree.location(mut t: Tree, mut h: Heap, at: u64) -> u32 {
+    let line = t.line(at)
+    let v = h.empty_object()
+    let a = h.text_of(b"file")
+    let b = h.text_of(b"<top-level>")
+    let c = h.text_of(b"line")
+    let (p, q, r) = (h.fix(a), h.fix(b), h.fix(c))
+    v = h.set(v, p, q)
+    v = h.set(v, r, count(line))
+    h.share(v)
+    t.constant(v)
+}
+
+fn Parser.simple(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { Stop } {
+    let k = p.token
+    let from = k.from
+    match k.kind {
+        T_NUMBER => {
+            p.advance(t)
+            let own = std.bytes.Bytes.new()
+            own.push_bytes(t.source.view_range(k.from, k.to))
+            let v = h.number_of(own) ?? NOTHING
+            let c = t.constant(h.fix(v))
+            return t.add(N_CONSTANT, c, 0, 0, 0, from, k.to)
+        }
+        T_QUOTE | T_FORMAT => return p.text(mut t, mut h)?,
+        T_FIELD => {
+            p.advance(t)
+            let own = t.add(N_SELF, 0, 0, 0, 0, from, from)
+            let key = p.name_constant(mut t, mut h, k.from + 1, k.to)
+            return t.add(N_INDEX, own, key, 0, 0, from, k.to)
+        }
+        T_VARIABLE => {
+            p.advance(t)
+            return t.add(N_VARIABLE, 0, 0, (k.from + 1).to_u32(), k.to.to_u32(), from, k.to)
+        }
+        T_NAME => {
+            p.advance(t)
+            let args: Vec<u32> = []
+            if p.is(S_OPEN) {
+                p.advance(t)
+                loop {
+                    args.push(p.pipe(mut t, mut h)?)
+                    if p.is(S_SEMI) {
+                        p.advance(t)
+                        continue
+                    }
+                    p.need(t, S_CLOSE, "'|' or ',' or ';' or ')'")?
+                    break
+                }
+            }
+            let (a, b) = t.list(args)
+            return t.add(N_CALL, a, b, k.from.to_u32(), k.to.to_u32(), from, k.to)
+        }
+        T_SIGN => (),
+        _ => p.wrong(if p.last.kind == T_END { "end of file" } else { "" })?,
+    }
+    match k.sign {
+        S_DOT => {
+            p.advance(t)
+            let own = t.add(N_SELF, 0, 0, 0, 0, from, k.to)
+            if p.token.kind == T_QUOTE || p.token.kind == T_FORMAT {
+                let key = p.text(mut t, mut h)?
+                return t.add(N_INDEX, own, key, 0, 0, from, p.last.to)
+            }
+            own
+        }
+        S_ALL => {
+            p.advance(t)
+            t.add(N_ALL, 0, 0, 0, 0, from, k.to)
+        }
+        S_LOCATION => {
+            p.advance(t)
+            t.add(N_LOCATION, t.location(mut h, from), 0, 0, 0, from, k.to)
+        }
+        S_OPEN => {
+            p.advance(t)
+            let x = p.pipe(mut t, mut h)?
+            p.need(t, S_CLOSE, "'|' or ',' or ')'")?
+            x
+        }
+        S_LIST => {
+            p.advance(t)
+            if p.is(S_LIST_END) {
+                p.advance(t)
+                return t.add(N_LIST, NONE, 0, 0, 0, from, p.last.to)
+            }
+            let x = p.pipe(mut t, mut h)?
+            p.need(t, S_LIST_END, "'|' or ',' or ']'")?
+            t.add(N_LIST, x, 0, 0, 0, from, p.last.to)
+        }
+        S_OBJECT => p.object(mut t, mut h)?,
+        S_IF => {
+            p.advance(t)
+            p.condition(mut t, mut h, from)?
+        }
+        S_REDUCE | S_FOREACH => {
+            p.advance(t)
+            let source = p.term(mut t, mut h)?
+            p.need(t, S_AS, "")?
+            let pats = p.patterns(mut t, mut h)?
+            p.need(t, S_OPEN, "'('")?
+            let parts: Vec<u32> = []
+            parts.push(p.pipe(mut t, mut h)?)
+            p.need(t, S_SEMI, "'|' or ',' or ';'")?
+            parts.push(p.pipe(mut t, mut h)?)
+            if k.sign == S_FOREACH && p.is(S_SEMI) {
+                p.advance(t)
+                parts.push(p.pipe(mut t, mut h)?)
+                p.need(t, S_CLOSE, "'|' or ',' or ')'")?
+            } else {
+                if k.sign == S_FOREACH {
+                    p.need(t, S_CLOSE, "'|' or ',' or ';' or ')'")?
+                    parts.push(NONE)
+                } else { p.need(t, S_CLOSE, "'|' or ',' or ')'")? }
+            }
+            let (a, _) = t.list(parts)
+            t.add(if k.sign == S_REDUCE { N_REDUCE } else { N_FOREACH }, source, pats, a, 0, from, p.last.to)
+        }
+        S_BREAK => {
+            p.advance(t)
+            if p.token.kind != T_VARIABLE {
+                try { p.wrong("BINDING")? } catch { Stop { .. } => {} }
+                p.say("break requires a label to break to", from, k.to)
+                fail Stop {}
+            }
+            let v = p.token
+            p.advance(t)
+            t.add(N_BREAK, 0, 0, (v.from + 1).to_u32(), v.to.to_u32(), from, v.to)
+        }
+        _ => {
+            p.wrong(if p.last.kind == T_END { "end of file" } else { "" })?
+            0
+        }
+    }
+}
+
+/// The rest of an `if` that began at `from`, after `if` or `elif`.
+fn Parser.condition(mut p: Parser, mut t: Tree, mut h: Heap, from: u64) -> u32 fails { Stop } {
+    let here = p.last.from
+    let first = p.pipe(mut t, mut h)?
+    p.need(t, S_THEN, "then or '|' or ','")?
+    let old = p.errors.len()
+    let yes: u32 = NONE
+    let no: u32 = NONE
+    try {
+        yes = p.pipe(mut t, mut h)?
+        if p.is(S_ELIF) {
+            p.advance(t)
+            no = p.condition(mut t, mut h, from)?
+            return t.add(N_IF, first, yes, no, 0, here, p.last.to)
+        }
+        if p.is(S_ELSE) {
+            p.advance(t)
+            no = p.pipe(mut t, mut h)?
+            p.need(t, S_DONE, "end or '|' or ','")?
+        } else { p.need(t, S_DONE, "")? }
+    } catch { Stop { .. } => {
+        if p.errors.len() == old + 1 { p.say("Possibly unterminated 'if' statement", from, if p.token.kind == T_END { p.last.to } else { p.token.to }) }
+        fail Stop {}
+    } }
+    t.add(N_IF, first, yes, no, 0, here, p.last.to)
+}
+
+/// A string or a format, or both.
+fn Parser.text(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { Stop } {
+    let from = p.token.from
+    let format: u32 = 0
+    if p.token.kind == T_FORMAT {
+        let v = h.text_of(t.source.view_range(p.token.from + 1, p.token.to))
+        format = t.constant(h.fix(v)) + 1
+        p.advance(t)
+        if p.token.kind != T_QUOTE { return t.add(N_FORMAT, format - 1, 0, 0, 0, from, p.last.to) }
+    }
+    let quote = p.token
+    let parts: Vec<u32> = []
+    let at = p.at
+    loop {
+        // Text up to the next expression in it or the end.
+        let start = at
+        while at < p.end && t.source.byte(at) != '"' && !(t.source.byte(at) == '\\' && at + 1 < p.end && t.source.byte(at + 1) == '(') { at += if t.source.byte(at) == '\\' { 2 } else { 1 } }
+        if at >= p.end {
+            // What is there of it is shown.
+            p.last = if start < p.end { Token { kind: T_WRONG, sign: 0, from: start, to: p.end } } else if parts.is_empty() { quote } else { p.token }
+            p.token = Token { kind: T_END, sign: 0, from: p.end, to: p.end }
+            p.wrong("QQSTRING_TEXT or QQSTRING_INTERP_START or QQSTRING_END")?
+        }
+        let v = p.piece(t, mut h, start, at)?
+        parts.push(t.constant(h.fix(v)))
+        if t.source.byte(at) == '"' { break }
+        p.token = Token { kind: T_SIGN, sign: S_OPEN, from: at, to: at + 2 }
+        p.at = at + 2
+        p.nest.push(S_CLOSE)
+        p.advance(t)
+        parts.push(p.pipe(mut t, mut h)?)
+        if !p.is(S_CLOSE) { p.wrong("QQSTRING_INTERP_END or '|' or ','")? }
+        at = p.token.to
+    }
+    p.token = Token { kind: T_QUOTE, sign: 0, from: at, to: at + 1 }
+    p.at = at + 1
+    p.advance(t)
+    if parts.len() == 1 && format == 0 { return t.add(N_CONSTANT, parts[0], 0, 0, 0, from, at + 1) }
+    let (a, b) = t.list(parts)
+    t.add(N_STRING, a, b, format, 0, from, at + 1)
+}
+
+/// The text between quotes in the source, with its escapes read.
+fn Parser.piece(mut p: Parser, t: Tree, mut h: Heap, from: u64, to: u64) -> Val fails { Stop } {
+    // It is read as JSON is, so it goes through the input block.
+    let old = h.input.len()
+    // Line ends and the like are allowed here.
+    let plain = std.bytes.Bytes.new()
+    for c in t.source.view_range(from, to) { if c < 32 { push_escape(mut plain, c.to_u32()) } else { plain.push_byte(c) } }
+    h.input.push_bytes(plain)
+    let step = h.odd_string(old, h.input.len())
+    match step {
+        .Value { v } => {
+            // Constants stay longer than the input.
+            let w = if v.at & IN_INPUT != 0 { h.text_of(plain) } else { v }
+            h.input.truncate(old)
+            return w
+        }
+        .Bad { why } => {
+            h.input.truncate(old)
+            let m = std.bytes.Bytes.new()
+            m.push_str(why)
+            m.push_str(" at line 1, column ")
+            m.push_u64(to - from + 2)
+            m.push_str(" (while parsing '\"")
+            m.push_bytes(t.source.view_range(from, to))
+            m.push_str("\"')")
+            p.errors.push(Broken { why: m, from, to })
+            fail Stop {}
+        }
+        _ => fail Stop {},
+    }
+}
+
+fn Parser.object(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { Stop } {
+    let from = p.token.from
+    p.advance(t)
+    let parts: Vec<u32> = []
+    loop {
+        if p.is(S_OBJECT_END) { break }
+        let k = p.token
+        let key: u32 = NONE
+        let value: u32 = NONE
+        let needs = false
+        if k.kind == T_VARIABLE || p.is(S_LOCATION) {
+            // `{$x}` is short for `{x: $x}`.
+            p.advance(t)
+            key = p.name_constant(mut t, mut h, k.from + 1, k.to)
+            value = if k.kind == T_VARIABLE { t.add(N_VARIABLE, 0, 0, (k.from + 1).to_u32(), k.to.to_u32(), k.from, k.to) } else { t.add(N_LOCATION, t.location(mut h, k.from), 0, 0, 0, k.from, k.to) }
+            if k.kind == T_VARIABLE && p.is(S_COLON) {
+                key = value
+                value = NONE
+            }
+        } else if k.kind == T_NAME || (k.kind == T_SIGN && k.sign >= S_DEF) {
+            p.advance(t)
+            key = p.name_constant(mut t, mut h, k.from, k.to)
+        } else if k.kind == T_QUOTE { key = p.text(mut t, mut h)? } else if k.kind == T_FORMAT {
+            key = p.text(mut t, mut h)?
+            if t.nodes[key.to_u64()].kind == N_FORMAT {
+                try { p.wrong("QQSTRING_START")? } catch { Stop { .. } => {} }
+                p.say("May need parentheses around object key expression", k.from, p.token.to)
+                fail Stop {}
+            }
+        } else if p.is(S_OPEN) {
+            p.advance(t)
+            let inner = p.token.from
+            key = p.pipe(mut t, mut h)?
+            p.check_key(t, mut h, key, inner)
+            p.need(t, S_CLOSE, "'|' or ',' or ')'")?
+            needs = true
+        } else {
+            let odd = k.kind == T_NUMBER
+            try { p.wrong("")? } catch { Stop { .. } => {} }
+            if odd && parts.is_empty() { p.say("May need parentheses around object key expression", k.from, k.to) }
+            fail Stop {}
+        }
+        if p.is(S_COLON) && value == NONE {
+            p.advance(t)
+            value = p.object_value(mut t, mut h)?
+        } else if needs { p.wrong("':'")? }
+        parts.push(key)
+        parts.push(value)
+        if p.is(S_COMMA) {
+            p.advance(t)
+            continue
+        }
+        if !p.is(S_OBJECT_END) { p.wrong("'}'")? }
+    }
+    p.advance(t)
+    let (a, b) = t.list(parts)
+    t.add(N_OBJECT, a, b, 0, 0, from, p.last.to)
+}
+
+/// The value of an expression that is a constant, as far as the original works it out beforehand.
+fn Tree.known_value(t: Tree, mut h: Heap, node: u32) -> Option<Val> {
+    let n = t.nodes[node.to_u64()]
+    if n.kind == N_CONSTANT { return .Some(t.constants[n.a.to_u64()]) }
+    if n.kind == N_CALL && n.b == 0 {
+        let name = t.source.view_range(n.c.to_u64(), n.d.to_u64())
+        if name == b"null"[..] { return .Some(NOTHING) }
+        if name == b"true"[..] { return .Some(YES) }
+        if name == b"false"[..] { return .Some(NO) }
+    }
+    if n.kind == N_BINARY {
+        let .Some(x) = t.fixed_value(mut h, n.a) else { return .None }
+        let .Some(y) = t.fixed_value(mut h, n.b) else { return .None }
+        if h.compute(x, y, n.c.to_u8()) is .Good { v } { return .Some(v) }
+    }
+    .None
+}
+
+/// The value of an expression without anything in it that has to run.
+fn Tree.fixed_value(t: Tree, mut h: Heap, node: u32) -> Option<Val> {
+    let n = t.nodes[node.to_u64()]
+    if n.kind == N_OBJECT {
+        let v = h.empty_object()
+        for i in 0..n.b / 2 {
+            let .Some(k) = t.fixed_value(mut h, t.kids[(n.a + 2 * i).to_u64()]) else { return .None }
+            let x = t.kids[(n.a + 2 * i + 1).to_u64()]
+            if x == NONE || k.kind != TEXT { return .None }
+            let .Some(y) = t.fixed_value(mut h, x) else { return .None }
+            v = h.set(v, k, y)
+        }
+        return .Some(v)
+    }
+    if n.kind == N_LIST {
+        let items: Vec<Val> = []
+        if n.a != NONE {
+            let at = n.a
+            let rest: Vec<u32> = []
+            while t.nodes[at.to_u64()].kind == N_COMMA {
+                rest.push(t.nodes[at.to_u64()].b)
+                at = t.nodes[at.to_u64()].a
+            }
+            rest.push(at)
+            let i = rest.len()
+            while i > 0 {
+                i -= 1
+                let .Some(y) = t.fixed_value(mut h, rest[i]) else { return .None }
+                items.push(y)
+            }
+        }
+        return .Some(h.list_from(items))
+    }
+    t.known_value(mut h, node)
+}
+
+/// Complains about a key that is known not to be a text. That is no reason to stop reading.
+fn Parser.check_key(mut p: Parser, t: Tree, mut h: Heap, key: u32, from: u64) {
+    if !p.is(S_CLOSE) { return }
+    let .Some(v) = t.fixed_value(mut h, key) else { return }
+    if v.kind == TEXT { return }
+    let m = std.bytes.Bytes.new()
+    m.push_str("Cannot use ")
+    h.describe(v, mut m)
+    m.push_str(" as object key")
+    p.errors.push(Broken { why: m, from, to: p.last.to })
+}
+
+/// What stands for a key: no commas, but pipes.
+fn Parser.object_value(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { Stop } {
+    let from = p.token.from
+    let left = p.binary(mut t, mut h, 0)?
+    if !p.is(S_PIPE) { return left }
+    p.advance(t)
+    let right = p.object_value(mut t, mut h)?
+    t.add(N_PIPE, left, right, 0, 0, from, p.last.to)
+}
+
+fn Parser.patterns(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { Stop } {
+    let from = p.token.from
+    let all: Vec<u32> = []
+    all.push(p.pattern(mut t, mut h)?)
+    while p.is(S_ELSE_PATTERN) {
+        p.advance(t)
+        all.push(p.pattern(mut t, mut h)?)
+    }
+    let (a, b) = t.list(all)
+    t.add(N_PATTERNS, a, b, 0, 0, from, p.last.to)
+}
+
+fn Parser.pattern(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { Stop } {
+    let k = p.token
+    if k.kind == T_VARIABLE {
+        p.advance(t)
+        return t.add(N_BIND, 0, 0, (k.from + 1).to_u32(), k.to.to_u32(), k.from, k.to)
+    }
+    let parts: Vec<u32> = []
+    if p.is(S_LIST) {
+        p.advance(t)
+        loop {
+            parts.push(p.pattern(mut t, mut h)?)
+            if p.is(S_COMMA) {
+                p.advance(t)
+                continue
+            }
+            p.need(t, S_LIST_END, "',' or ']'")?
+            break
+        }
+        let (a, b) = t.list(parts)
+        return t.add(N_BIND_LIST, a, b, 0, 0, k.from, p.last.to)
+    }
+    if !p.is(S_OBJECT) { p.wrong("BINDING or '[' or '{'")? }
+    p.advance(t)
+    loop {
+        let w = p.token
+        let key: u32 = NONE
+        let bound = false
+        if w.kind == T_VARIABLE {
+            p.advance(t)
+            key = t.add(N_BIND, 0, 0, (w.from + 1).to_u32(), w.to.to_u32(), w.from, w.to)
+            bound = true
+        } else if w.kind == T_NAME || (w.kind == T_SIGN && w.sign >= S_DEF && w.sign != S_LOCATION) {
+            p.advance(t)
+            key = p.name_constant(mut t, mut h, w.from, w.to)
+        } else if w.kind == T_QUOTE || w.kind == T_FORMAT { key = p.text(mut t, mut h)? } else if p.is(S_OPEN) {
+            p.advance(t)
+            let inner = p.token.from
+            key = p.pipe(mut t, mut h)?
+            p.check_key(t, mut h, key, inner)
+            p.need(t, S_CLOSE, "'|' or ',' or ')'")?
+        } else { p.wrong("")? }
+        let value: u32 = NONE
+        if p.is(S_COLON) {
+            p.advance(t)
+            value = p.pattern(mut t, mut h)?
+        } else if !bound { p.wrong("':'")? }
+        parts.push(key)
+        parts.push(value)
+        if p.is(S_COMMA) {
+            p.advance(t)
+            continue
+        }
+        p.need(t, S_OBJECT_END, "',' or '}'")?
+        break
+    }
+    let (a, b) = t.list(parts)
+    t.add(N_BIND_OBJECT, a, b, 0, 0, k.from, p.last.to)
+}
+
+/// `def name(params): body;`
+fn Parser.function(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { Stop } {
+    let from = p.token.from
+    p.advance(t)
+    if p.token.kind != T_NAME && !(p.token.kind == T_SIGN && p.token.sign >= S_DEF && p.token.sign != S_LOCATION) { p.wrong("IDENT")? }
+    t.spans.push(kit.Span { from: p.token.from, to: p.token.to })
+    let name = (t.spans.len() - 1).to_u32()
+    p.advance(t)
+    let params: Vec<u32> = []
+    if p.is(S_OPEN) {
+        p.advance(t)
+        loop {
+            let k = p.token
+            if k.kind == T_VARIABLE { params.push(t.add(N_VARIABLE, 0, 0, (k.from + 1).to_u32(), k.to.to_u32(), k.from, k.to)) } else if k.kind == T_NAME || (k.kind == T_SIGN && k.sign >= S_DEF && k.sign != S_LOCATION) { params.push(t.add(N_PARAMETER, 0, 0, k.from.to_u32(), k.to.to_u32(), k.from, k.to)) } else { p.wrong("IDENT or BINDING")? }
+            p.advance(t)
+            if p.is(S_SEMI) {
+                p.advance(t)
+                continue
+            }
+            p.need(t, S_CLOSE, "';' or ')'")?
+            break
+        }
+        p.need(t, S_COLON, "':'")?
+    } else { p.need(t, S_COLON, "':' or '('")? }
+    let body = p.pipe(mut t, mut h)?
+    p.need(t, S_SEMI, "'|' or ',' or ';'")?
+    let (a, b) = t.list(params)
+    t.add(N_FUNCTION, a, b, body, name, from, p.last.to)
+}
+
+/// A program or a module.
+struct Program { imports: Vec<u32> = [], defs: Vec<u32> = [], body: u32 = NONE, metadata: u32 = NONE }
+
+fn Parser.program(mut p: Parser, mut t: Tree, mut h: Heap) -> Program fails { Stop } {
+    let g = Program {}
+    p.advance(t)
+    if p.is(S_MODULE) {
+        p.advance(t)
+        g.metadata = p.term(mut t, mut h)?
+        let x = t.nodes[g.metadata.to_u64()]
+        let v = t.fixed_value(mut h, g.metadata)
+        if v.is_none() || (v is .Some(y) && y.kind != OBJECT) { p.say(if v.is_none() { "Module metadata must be constant" } else { "Module metadata must be an object" }, x.from.to_u64(), x.to.to_u64()) }
+        p.need(t, S_SEMI, "';'")?
+    }
+    while p.is(S_IMPORT) || p.is(S_INCLUDE) {
+        let from = p.token.from
+        let includes = p.is(S_INCLUDE)
+        p.advance(t)
+        if p.token.kind != T_QUOTE && p.token.kind != T_FORMAT { p.wrong("FORMAT or QQSTRING_START")? }
+        let path = p.text(mut t, mut h)?
+        let kind: u32 = 0
+        let name: u32 = 0
+        if !includes {
+            p.need(t, S_AS, "as")?
+            if p.token.kind != T_NAME && p.token.kind != T_VARIABLE { p.wrong("IDENT or BINDING")? }
+            kind = if p.token.kind == T_NAME { 1 } else { 2 }
+            t.spans.push(kit.Span { from: p.token.from + (if kind == 2 { 1 } else { 0 }), to: p.token.to })
+            name = (t.spans.len() - 1).to_u32()
+            p.advance(t)
+        }
+        let meta: u32 = NONE
+        if !p.is(S_SEMI) { meta = p.term(mut t, mut h)? }
+        p.need(t, S_SEMI, "';'")?
+        g.imports.push(t.add(N_IMPORT, path, meta, kind, name, from, p.last.to))
+    }
+    while p.is(S_DEF) { g.defs.push(p.function(mut t, mut h)?) }
+    if p.token.kind != T_END {
+        g.body = p.pipe(mut t, mut h)?
+        if p.token.kind != T_END { p.wrong("end of file")? }
+    }
+    g
+}

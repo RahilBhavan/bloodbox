@@ -1,0 +1,5 @@
+Package {
+    name: "jq"
+    deps: [Dep { name: "kit", allow_ffi: true, caps: [.Env] }]
+    ffi: Ffi { symbols: ["sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "cbrt", "tgamma", "j0", "j1", "y0", "y1", "erf", "erfc", "exp", "exp2", "expm1", "log", "log2", "log10", "log1p", "logb", "pow", "atan2", "fmod", "nextafter", "remainder", "hypot", "exp10", "jn", "yn", "fma", "scalbln", "lgamma_r", "frexp", "modf"] }
+}

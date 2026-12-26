@@ -1,0 +1,165 @@
+/// Mathematics from the C library.
+namespace jq
+
+pub shareable extern service Libm {
+    fn sin(x: f64) -> f64 = "sin";
+    fn cos(x: f64) -> f64 = "cos";
+    fn tan(x: f64) -> f64 = "tan";
+    fn asin(x: f64) -> f64 = "asin";
+    fn acos(x: f64) -> f64 = "acos";
+    fn atan(x: f64) -> f64 = "atan";
+    fn sinh(x: f64) -> f64 = "sinh";
+    fn cosh(x: f64) -> f64 = "cosh";
+    fn tanh(x: f64) -> f64 = "tanh";
+    fn asinh(x: f64) -> f64 = "asinh";
+    fn acosh(x: f64) -> f64 = "acosh";
+    fn atanh(x: f64) -> f64 = "atanh";
+    fn cbrt(x: f64) -> f64 = "cbrt";
+    fn tgamma(x: f64) -> f64 = "tgamma";
+    fn j0(x: f64) -> f64 = "j0";
+    fn j1(x: f64) -> f64 = "j1";
+    fn y0(x: f64) -> f64 = "y0";
+    fn y1(x: f64) -> f64 = "y1";
+    fn erf(x: f64) -> f64 = "erf";
+    fn erfc(x: f64) -> f64 = "erfc";
+    fn exp(x: f64) -> f64 = "exp";
+    fn exp2(x: f64) -> f64 = "exp2";
+    fn expm1(x: f64) -> f64 = "expm1";
+    fn log(x: f64) -> f64 = "log";
+    fn log2(x: f64) -> f64 = "log2";
+    fn log10(x: f64) -> f64 = "log10";
+    fn log1p(x: f64) -> f64 = "log1p";
+    fn logb(x: f64) -> f64 = "logb";
+    fn pow(x: f64, y: f64) -> f64 = "pow";
+    fn atan2(x: f64, y: f64) -> f64 = "atan2";
+    fn fmod(x: f64, y: f64) -> f64 = "fmod";
+    fn nextafter(x: f64, y: f64) -> f64 = "nextafter";
+    fn remainder(x: f64, y: f64) -> f64 = "remainder";
+    fn hypot(x: f64, y: f64) -> f64 = "hypot";
+    fn exp10(x: f64) -> f64 = "exp10";
+    fn jn(n: i32, x: f64) -> f64 = "jn";
+    fn yn(n: i32, x: f64) -> f64 = "yn";
+    fn fma(x: f64, y: f64, z: f64) -> f64 = "fma";
+    fn scalbln(x: f64, n: i64) -> f64 = "scalbln";
+    /// Fills in the sign.
+    fn lgamma_r(x: f64, mut sign: i32) -> f64 = "lgamma_r";
+    /// Fills in the power of two, or the whole part.
+    fn frexp(x: f64, mut power: i32) -> f64 = "frexp";
+    fn modf(x: f64, mut whole: f64) -> f64 = "modf";
+}
+
+const C_floor: u8 = 0
+const C_sqrt: u8 = 1
+const C_ceil: u8 = 2
+const C_round: u8 = 3
+const C_trunc: u8 = 4
+const C_rint: u8 = 5
+const C_nearbyint: u8 = 6
+const C_fabs: u8 = 7
+const C_sin: u8 = 8
+const C_cos: u8 = 9
+const C_tan: u8 = 10
+const C_asin: u8 = 11
+const C_acos: u8 = 12
+const C_atan: u8 = 13
+const C_sinh: u8 = 14
+const C_cosh: u8 = 15
+const C_tanh: u8 = 16
+const C_asinh: u8 = 17
+const C_acosh: u8 = 18
+const C_atanh: u8 = 19
+const C_cbrt: u8 = 20
+const C_tgamma: u8 = 21
+const C_j0: u8 = 22
+const C_j1: u8 = 23
+const C_y0: u8 = 24
+const C_y1: u8 = 25
+const C_erf: u8 = 26
+const C_erfc: u8 = 27
+const C_exp: u8 = 28
+const C_exp2: u8 = 29
+const C_expm1: u8 = 30
+const C_log: u8 = 31
+const C_log2: u8 = 32
+const C_log10: u8 = 33
+const C_log1p: u8 = 34
+const C_exp10: u8 = 35
+const C_logb: u8 = 36
+const C_significand: u8 = 37
+const C_gamma: u8 = 38
+const C_lgamma: u8 = 39
+const C_frexp: u8 = 40
+const C_modf: u8 = 41
+const C_lgamma_r: u8 = 42
+
+/// Functions of one number, by name. Their numbers follow those of `NATIVES`.
+const CURVES: [str; 43] = ["floor", "sqrt", "ceil", "round", "trunc", "rint", "nearbyint", "fabs", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "cbrt", "tgamma", "j0", "j1", "y0", "y1", "erf", "erfc", "exp", "exp2", "expm1", "log", "log2", "log10", "log1p", "exp10", "logb", "significand", "gamma", "lgamma", "frexp", "modf", "lgamma_r"]
+
+fn curve(op: u8, x: f64) -> f64 needs { Libm } {
+    match op {
+        C_floor => std.f64.floor(x),
+        C_sqrt => x.sqrt(),
+        C_ceil => std.f64.ceil(x),
+        C_round => if x.abs() >= 4503599627370496.0 || x == 0.0 || std.f64.is_nan(x) { x } else if x.abs() == 0.49999999999999994 { std.f64.copysign(0.0, x) } else { std.f64.copysign(std.f64.floor(x.abs() + 0.5), x) },
+        C_trunc => if x < 0.0 { std.f64.ceil(x) } else { std.f64.floor(x) },
+        C_rint | C_nearbyint => if x.abs() >= 4503599627370496.0 || std.f64.is_nan(x) { x } else { std.f64.copysign(x.abs() + 4503599627370496.0 - 4503599627370496.0, x) },
+        C_fabs => x.abs(),
+        C_sin => Libm.sin(x),
+        C_cos => Libm.cos(x),
+        C_tan => Libm.tan(x),
+        C_asin => Libm.asin(x),
+        C_acos => Libm.acos(x),
+        C_atan => Libm.atan(x),
+        C_sinh => Libm.sinh(x),
+        C_cosh => Libm.cosh(x),
+        C_tanh => Libm.tanh(x),
+        C_asinh => Libm.asinh(x),
+        C_acosh => Libm.acosh(x),
+        C_atanh => Libm.atanh(x),
+        C_cbrt => Libm.cbrt(x),
+        C_tgamma => Libm.tgamma(x),
+        C_j0 => Libm.j0(x),
+        C_j1 => Libm.j1(x),
+        C_y0 => Libm.y0(x),
+        C_y1 => Libm.y1(x),
+        C_erf => Libm.erf(x),
+        C_erfc => Libm.erfc(x),
+        C_exp => Libm.exp(x),
+        C_exp2 => Libm.exp2(x),
+        C_expm1 => Libm.expm1(x),
+        C_log => Libm.log(x),
+        C_log2 => Libm.log2(x),
+        C_log10 => Libm.log10(x),
+        C_log1p => Libm.log1p(x),
+        C_logb => Libm.logb(x),
+        C_exp10 => Libm.exp10(x),
+        C_significand => {
+            if x == 0.0 || std.f64.is_infinite(x) || std.f64.is_nan(x) { return x }
+            let power = 0i32
+            let y = Libm.frexp(x, mut power)
+            y * 2.0
+        }
+        _ => {
+            let sign = 0i32
+            Libm.lgamma_r(x, mut sign)
+        }
+    }
+}
+
+fn curve_two(name: u8, x: f64, y: f64) -> f64 needs { Libm } {
+    match name {
+        NV_pow_2 => Libm.pow(x, y),
+        NV_atan2_2 => Libm.atan2(x, y),
+        NV_fmod_2 => Libm.fmod(x, y),
+        NV_fmin_2 => if std.f64.is_nan(x) || y < x { y } else { x },
+        NV_fmax_2 => if std.f64.is_nan(x) || y > x { y } else { x },
+        NV_fdim_2 => if x > y { x - y } else if std.f64.is_nan(x) || std.f64.is_nan(y) { std.f64.NAN } else { 0.0 },
+        NV_hypot_2 => Libm.hypot(x, y),
+        NV_ldexp_2 | NV_scalb_2 | NV_scalbln_2 => Libm.scalbln(x, whole(std.f64.clamp(if std.f64.is_nan(y) { 0.0 } else { y }, -100000.0, 100000.0))),
+        NV_nextafter_2 | NV_nexttoward_2 => Libm.nextafter(x, y),
+        NV_copysign_2 => std.f64.copysign(x, y),
+        NV_drem_2 | NV_remainder_2 => Libm.remainder(x, y),
+        NV_jn_2 => Libm.jn(whole(std.f64.clamp(x, -2147483647.0, 2147483647.0)).to_i32(), y),
+        _ => Libm.yn(whole(std.f64.clamp(x, -2147483647.0, 2147483647.0)).to_i32(), y),
+    }
+}

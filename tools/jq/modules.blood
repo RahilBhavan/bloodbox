@@ -1,0 +1,234 @@
+/// Files with functions or data that programs bring in.
+namespace jq
+
+/// A name for the functions of a module. `data` is the last scope of the module, where looking begins.
+const S_LIBRARY: u8 = 4
+/// Where the functions of a module begin: what comes before belongs to what it brought in itself.
+const S_BOTTOM: u8 = 5
+
+struct Library {
+    /// Where to look, in order.
+    paths: Vec<std.bytes.Bytes> = []
+    given: bool = false
+    /// Modules that were read: their files and last scopes.
+    files: Vec<std.bytes.Bytes> = []
+    scopes: Vec<u32> = []
+}
+
+struct Missing {}
+
+fn home() -> std.bytes.Bytes needs { std.sys.Env } { std.os.env_bytes("HOME") ?? std.bytes.Bytes.new() }
+
+/// The whole path of `path`, with links followed. None if there is nothing.
+fn real(path: [u8]) -> Option<std.bytes.Bytes> needs { kit.Io } {
+    let into: [u8; 4096] = [0; 4096]
+    if kit.Sys.realpath(joined([path, b"\0"]), mut into).is_none() { return .None }
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(into[..std.bytes.find_byte(into, 0, into.len(), 0)])
+    .Some(own)
+}
+
+/// The places that are searched when nothing else is said.
+fn Library.set_up(mut l: Library, more: [std.bytes.Bytes]) needs { kit.Io } {
+    l.given = !more.is_empty()
+    if l.given {
+        for p in more { l.paths.push(real(p) ?? p.clone()) }
+        return
+    }
+    let own = std.bytes.Bytes.new()
+    if real(b"/proc/self/exe") is .Some(exe) { own.push_bytes(exe.view_range(0, std.bytes.rfind_byte(exe, '/') ?? 0)) }
+    l.paths.push(joined([home(), b"/.jq"]))
+    l.paths.push(joined([own, b"/../lib/jq"]))
+    l.paths.push(joined([own, b"/../lib"]))
+}
+
+fn Library.find(l: Library, name: [u8], search: Vec<std.bytes.Bytes>, chosen: bool, around: [u8], end: str) -> Option<std.bytes.Bytes> needs { kit.Io } {
+    let places: Vec<std.bytes.Bytes> = []
+    if chosen { for p in search {
+        if p.view_of() == b"."[..] || std.bytes.starts_with(p, b"./") { places.push(joined([around, b"/", p])) } else if std.bytes.starts_with(p, b"~/") { places.push(joined([home(), p.view_range(1, p.len())])) } else { places.push(p.clone()) }
+    } } else {
+        places.push(joined([b"."]))
+        for p in l.paths { places.push(p.clone()) }
+    }
+    let last = if std.bytes.rfind_byte(name, '/') is .Some(k) { name[k + 1..] } else { name }
+    let st = std.sys.CStat { words: [0; 18] }
+    if name.len() > 0 && name[0] == '/' { return .None }
+    for p in places { for path in [joined([p, b"/", name, std.bytes.of_str(end)]), joined([p, b"/", name, b"/", last, std.bytes.of_str(end)])] {
+        if kit.stat(path, mut st) && kit.is_regular(st) { return real(path) }
+    } }
+    .None
+}
+
+/// Why a program can't be translated, in the words of the original, without a place.
+fn Code.no_module(mut c: Code, name: [u8]) {
+    let m = joined([b"module not found: ", name, b"\n"])
+    c.errors.push(Broken { why: m, from: 0, to: 0 })
+}
+
+/// Brings in what `imports` name. Returns the scope after them. `around` is the folder of the file that asks.
+fn Code.bring(mut c: Code, mut h: Heap, mut l: Library, imports: [u32], given: u32, around: [u8]) -> u32 needs { kit.Io } fails { Missing } {
+    let scope = given
+    // The last one is looked for first.
+    let found: Vec<u32> = []
+    let k = imports.len()
+    while k > 0 {
+        k -= 1
+        let n = c.tree.nodes[imports[k].to_u64()]
+        let p = c.tree.nodes[n.a.to_u64()]
+        if p.kind != N_CONSTANT {
+            c.wrong(joined([b"Import path must be constant"]), p.from, p.to)
+            fail Missing {}
+        }
+        let name = std.bytes.Bytes.new()
+        name.push_bytes(h.bytes(c.tree.constants[p.a.to_u64()]))
+        let search: Vec<std.bytes.Bytes> = []
+        let chosen = false
+        if n.b != NONE {
+            let meta = c.tree.fixed_value(mut h, n.b)
+            if meta is .Some(v) && v.kind == OBJECT {
+                let s = h.text_of(b"search")
+                let x = h.get(v, s)
+                chosen = x.kind == TEXT || x.kind == LIST
+                if x.kind == TEXT { search.push(joined([h.bytes(x)])) }
+                if x.kind == LIST { for i in 0..x.size.to_u64() { if h.item(x, i).kind == TEXT { search.push(joined([h.bytes(h.item(x, i))])) } } }
+            }
+        }
+        let file = l.find(name, search, chosen, around, if n.c == 2 { ".json" } else { ".jq" })
+        let .Some(path) = file else {
+            c.no_module(name)
+            fail Missing {}
+        }
+        if n.c == 2 {
+            let s = c.tree.spans[n.d.to_u64()]
+            let text = slurp_file(path) catch { std.os.Errno { .. } => std.bytes.Bytes.new() }
+            let g = Heap {}
+            g.input.push_bytes(text)
+            let r = Reader {}
+            let items: Vec<Val> = []
+            loop { match r.step(mut g, true) {
+                .Value { v } => items.push(h.adopt(g, v)),
+                _ => break,
+            } }
+            let v = h.list_from(items)
+            h.share(v)
+            let x = c.constant(v)
+            scope = c.bind(S_VARIABLE, s.from.to_u32(), s.to.to_u32(), 0, x, scope)
+            // `$x::x` is the same.
+            let from = c.tree.source.len()
+            let own = joined([c.name(s.from.to_u32(), s.to.to_u32())])
+            c.tree.source.push_bytes(own)
+            c.tree.source.push_str("::")
+            c.tree.source.push_bytes(own)
+            scope = c.bind(S_VARIABLE, from.to_u32(), c.tree.source.len().to_u32(), 0, x, scope)
+            continue
+        }
+        let last = c.module(mut h, mut l, path)?
+        if n.c == 1 {
+            let s = c.tree.spans[n.d.to_u64()]
+            scope = c.bind(S_LIBRARY, s.from.to_u32(), s.to.to_u32(), 0, last, scope)
+        } else {
+            // Its functions are known here as if they had been written here.
+            let own: Vec<u32> = []
+            let i = last
+            while i != NONE && c.scopes[i.to_u64()].kind != S_BOTTOM {
+                own.push(i)
+                i = c.scopes[i.to_u64()].up
+            }
+            let j = own.len()
+            while j > 0 {
+                j -= 1
+                let x = c.scopes[own[j].to_u64()]
+                c.scopes.push(Scope { up: scope, kind: x.kind, from: x.from, to: x.to, arity: x.arity, data: x.data, level: x.level })
+                scope = (c.scopes.len() - 1).to_u32()
+            }
+        }
+    }
+    scope
+}
+
+/// Reads a module, once. Returns its last scope.
+fn Code.module(mut c: Code, mut h: Heap, mut l: Library, path: [u8]) -> u32 needs { kit.Io } fails { Missing } {
+    for k in 0..l.files.len() { if l.files[k].view_of() == path { return l.scopes[k] } }
+    let g = c.read_source(mut h, path)?
+    let scope = c.bring(mut h, mut l, g.imports, NONE, path[..std.bytes.rfind_byte(path, '/') ?? 0])?
+    scope = c.bind(S_BOTTOM, 0, 0, 0, 0, scope)
+    for f in g.defs { scope = c.define(f, scope) }
+    if g.body != NONE {
+        c.errors.push(Broken { why: joined([b"jq: error: library should only have function definitions, not a main expression"]), from: 0, to: 0 })
+        fail Missing {}
+    }
+    l.files.push(joined([path]))
+    l.scopes.push(scope)
+    scope
+}
+
+/// Reads the text of a module.
+fn Code.read_source(mut c: Code, mut h: Heap, path: [u8]) -> Program needs { kit.Io } fails { Missing } {
+    let text = slurp_file(path) catch { std.os.Errno { .. } => {
+        c.no_module(path)
+        fail Missing {}
+    } }
+    let from = c.tree.source.len()
+    c.tree.source.push_bytes(text)
+    c.tree.files.push(File { name: joined([path]), from, to: c.tree.source.len() })
+    let p = Parser { at: from, end: c.tree.source.len() }
+    try { p.program(mut c.tree, mut h)? } catch { Stop { .. } => {
+        for e in p.errors { c.errors.push(e.clone()) }
+        fail Missing {}
+    } }
+}
+
+/// `modulemeta`.
+fn Vm.about_module(mut m: Vm, x: Val) -> Answer needs { kit.Io } {
+    if x.kind != TEXT { return m.h.bad_text("modulemeta input module name must be a string") }
+    let name = joined([m.h.bytes(x)])
+    let nowhere: Vec<std.bytes.Bytes> = []
+    let .Some(path) = m.library.find(name, nowhere, false, b".", ".jq") else {
+        let e = m.h.text_of(joined([b"module not found: ", name]))
+        return Answer.Bad { v: e }
+    }
+    let old = m.c.errors.len()
+    let g = Program {}
+    try { g = m.c.read_source(mut m.h, path)? } catch { Missing { .. } => {
+        let own: Vec<Broken> = []
+        for k in old..m.c.errors.len() { own.push(m.c.errors[k].clone()) }
+        m.flush()
+        m.c.tree.report(own)
+        m.c.errors.truncate(old)
+        return good(NOTHING)
+    } }
+    let v = m.h.empty_object()
+    if g.metadata != NONE { if m.c.tree.fixed_value(mut m.h, g.metadata) is .Some(y) && y.kind == OBJECT { v = y } }
+    let deps: Vec<Val> = []
+    for i in g.imports {
+        let n = m.c.tree.nodes[i.to_u64()]
+        let d = m.h.empty_object()
+        if n.b != NONE { if m.c.tree.fixed_value(mut m.h, n.b) is .Some(y) && y.kind == OBJECT { d = y } }
+        if n.c != 0 {
+            let s = m.c.tree.spans[n.d.to_u64()]
+            let k = m.h.text_of(b"as")
+            let y = m.h.text_of(m.c.name(s.from.to_u32(), s.to.to_u32()))
+            d = m.h.set(d, k, y)
+        }
+        let k = m.h.text_of(b"is_data")
+        d = m.h.set(d, k, truth(n.c == 2))
+        let r = m.h.text_of(b"relpath")
+        let p = m.c.tree.nodes[n.a.to_u64()]
+        d = m.h.set(d, r, if p.kind == N_CONSTANT { m.c.tree.constants[p.a.to_u64()] } else { NOTHING })
+        deps.push(d)
+    }
+    let defs: Vec<Val> = []
+    for f in g.defs {
+        let n = m.c.tree.nodes[f.to_u64()]
+        let s = m.c.tree.spans[n.d.to_u64()]
+        let own = joined([m.c.name(s.from.to_u32(), s.to.to_u32()), b"/"])
+        own.push_u64(n.b.to_u64())
+        defs.push(m.h.text_of(own))
+    }
+    let k = m.h.text_of(b"deps")
+    let y = m.h.list_from(deps)
+    v = m.h.set(v, k, y)
+    let q = m.h.text_of(b"defs")
+    let z = m.h.list_from(defs)
+    good(m.h.set(v, q, z))
+}

@@ -1,0 +1,364 @@
+/// Dates: seconds since 1970, their parts, and texts.
+namespace jq
+
+/// Year, month from 0, day, hour, minute, second, day of the week and day of the year.
+fn Heap.parts_of(mut h: Heap, t: kit.Moment, second: f64) -> Val {
+    let items: Vec<Val> = []
+    for x in [t.year, t.month, t.day, t.hour, t.min] { items.push(number(x.to_f64())) }
+    items.push(number(second))
+    items.push(number(t.wday.to_f64()))
+    items.push(number(t.yday.to_f64()))
+    h.list_from(items)
+}
+
+/// The numbers of a date that is given in parts. None if it isn't one. What is missing is 0.
+fn Heap.fields(h: Heap, x: Val) -> Option<[i64; 8]> {
+    let f: [i64; 8] = [0; 8]
+    if x.kind != LIST { return .None }
+    for k in 0..std.num.min(x.size.to_u64(), 8) {
+        let v = h.item(x, k)
+        if !is_number(v) { return .None }
+        let y = h.float(v)
+        f[k] = if std.f64.is_nan(y) { 0 } else { whole(std.f64.clamp(y, -2147483648.0, if k == 0 { 2147485547.0 } else { 2147483647.0 })) }
+    }
+    if x.size == 0 { f[0] = 1900 }
+    .Some(f)
+}
+
+fn seconds_of(z: kit.Zone, f: [i64; 8]) -> i64 { z.seconds(f[0], f[1], f[2], f[3], f[4], f[5], -1) }
+
+fn Vm.dates(mut m: Vm, i: Ins, x: Val) -> Answer needs { kit.Io } {
+    let op = i.b.to_u8()
+    let utc = kit.Zone.named(b"GMT0")
+    if op == NV_gmtime_0 || op == NV_localtime_0 {
+        if !is_number(x) { return m.h.bad_text(if op == NV_gmtime_0 { "gmtime() requires numeric inputs" } else { "localtime() requires numeric inputs" }) }
+        let f = m.h.float(x)
+        // The year has to fit in 32 bits.
+        if std.f64.is_nan(f) || f.abs() > 67767976233532799.0 { return m.h.bad_text("error converting number of seconds since epoch to datetime") }
+        let t = (if op == NV_gmtime_0 { utc } else { kit.Zone.local() }).moment(whole(f), 0)
+        return good(m.h.parts_of(t, t.second.to_f64() + (f - std.f64.floor(f))))
+    }
+    if op == NV_mktime_0 {
+        if x.kind != LIST { return m.h.bad_text("mktime requires array inputs") }
+        let .Some(f) = m.h.fields(x) else { return m.h.bad_text("mktime requires parsed datetime inputs") }
+        return good(number(seconds_of(utc, f).to_f64()))
+    }
+    let y = m.get(i.c + 1)
+    if op == NV_strptime_1 {
+        if x.kind != TEXT || y.kind != TEXT { return m.h.bad_text("strptime/1 requires string inputs and arguments") }
+        let own = std.bytes.Bytes.new()
+        own.push_bytes(m.h.bytes(x))
+        let format = std.bytes.Bytes.new()
+        format.push_bytes(m.h.bytes(y))
+        let r = Scanner { year: 1900 }
+        let end = r.scan(own, 0, format)
+        let left = end ?? 0
+        if end.is_none() || (left < own.len() && !is_blank_code(own.byte(left))) {
+            let e = m.h.text_of(joined([b"date \"", own, b"\" does not match format \"", format, b"\""]))
+            return Answer.Bad { v: e }
+        }
+        r.finish()
+        let items: Vec<Val> = []
+        for v in [r.year, r.month, r.day, r.hour, r.minute, r.second, r.wday, r.yday] { items.push(number(v.to_f64())) }
+        if left < own.len() { items.push(m.h.text_of(own.view_range(left, own.len()))) }
+        return good(m.h.list_from(items))
+    }
+    let local = op == NV_strflocaltime_1
+    let name = if local { "strflocaltime/1" } else { "strftime/1" }
+    if !is_number(x) && x.kind != LIST { return m.h.bad_text("$name requires parsed datetime inputs") }
+    if y.kind != TEXT { return m.h.bad_text("$name requires a string format") }
+    let z = if local { kit.Zone.local() } else { utc }
+    let t = kit.Moment { sec: 0, nsec: 0 }
+    if is_number(x) {
+        let f = m.h.float(x)
+        if std.f64.is_nan(f) || f.abs() > 67767976233532799.0 { return m.h.bad_text("error converting number of seconds since epoch to datetime") }
+        t = z.moment(whole(f), 0)
+    } else {
+        let .Some(f) = m.h.fields(x) else { return m.h.bad_text("$name requires parsed datetime inputs") }
+        t = z.moment(seconds_of(z, f), 0)
+    }
+    let format = std.bytes.Bytes.new()
+    format.push_bytes(m.h.bytes(y))
+    let out = std.bytes.Bytes.new()
+    t.put(z, c_format(t, format, local), mut out)
+    if out.len() >= format.len() + 100 { return m.h.bad_text("$name: unknown system failure") }
+    good(m.h.text_of(out))
+}
+
+/// Rewrites a format where the C library differs from `date`: years have no zeros in front, `%s` takes the time for a local one, and
+/// some parts don't exist.
+fn c_format(t: kit.Moment, f: [u8], local: bool) -> std.bytes.Bytes needs { kit.Io } {
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < f.len() {
+        if f[k] != '%' {
+            out.push_byte(f[k])
+            k += 1
+            continue
+        }
+        let from = k
+        k += 1
+        while k < f.len() && std.bytes.find_byte(b"_-0^#+", 0, 6, f[k]) < 6 { k += 1 }
+        while k < f.len() && is_digit(f[k]) { k += 1 }
+        let plain = k == from + 1
+        if k < f.len() && (f[k] == 'E' || f[k] == 'O') { k += 1 }
+        if k >= f.len() {
+            out.push_byte('%')
+            out.push_bytes(f[from..])
+            break
+        }
+        let c = f[k]
+        k += 1
+        let known = b"aAbBcCdDeFgGhHIjklmMnpPrRsStTuUVwWxXyYzZ%"
+        if std.bytes.find_byte(known, 0, known.len(), c) == known.len() {
+            out.push_byte('%')
+            out.push_bytes(f[from..k])
+        } else if plain && (c == 'Y' || c == 'F') {
+            out.push_i64(t.year)
+            if c == 'F' { out.push_str("-%m-%d") }
+        } else if c == 's' { out.push_i64(if local { t.sec } else { kit.Zone.local().seconds(t.year, t.month, t.day, t.hour, t.min, t.second, 0) }) } else { out.push_bytes(f[from..k]) }
+    }
+    out
+}
+
+/// Reads a date by a format, as the C library does.
+struct Scanner {
+    year: i64 = 0, month: i64 = 0, day: i64 = 0, hour: i64 = 0, minute: i64 = 0, second: i64 = 0, wday: i64 = 8, yday: i64 = 367
+    /// What was given, and whether the others follow from it.
+    wants: bool = false
+    has_wday: bool = false
+    has_yday: bool = false
+    has_month: bool = false
+    has_day: bool = false
+    has_hour12: bool = false
+    after: bool = false
+    century: i64 = -1
+    wants_century: bool = false
+    wants_era: bool = false
+    weeks: i64 = -1
+    monday: bool = false
+}
+
+fn Scanner.number(mut r: Scanner, d: [u8], mut at: u64, low: i64, high: i64, digits: u64) -> Option<i64> {
+    while at < d.len() && d[at] == ' ' { at += 1 }
+    if at >= d.len() || !is_digit(d[at]) { return .None }
+    let x: i64 = 0
+    let n: u64 = 0
+    while n < digits && at < d.len() && is_digit(d[at]) {
+        x = x * 10 + (d[at] - '0').to_i64()
+        at += 1
+        n += 1
+    }
+    if x < low || x > high { .None } else { .Some(x) }
+}
+
+const DAY_NAMES: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+const MONTH_NAMES: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+/// Which of the names is there, whole or as its first three letters.
+fn one_of(d: [u8], mut at: u64, names: [str]) -> Option<i64> {
+    for whole_name in [true, false] { for k in 0..names.len() {
+        let own: [u8] = names[k]
+        let n = if whole_name { own.len() } else { 3 }
+        if at + n <= d.len() && same_letters(d[at..at + n], own[..n]) {
+            at += n
+            return .Some(k.to_i64())
+        }
+    } }
+    .None
+}
+
+/// Reads `d` from `from` on. Where it stopped, or None if it doesn't fit.
+fn Scanner.scan(mut r: Scanner, d: [u8], from: u64, f: [u8]) -> Option<u64> needs { kit.Io } {
+    let at = from
+    let k: u64 = 0
+    while k < f.len() {
+        let c = f[k]
+        k += 1
+        if is_blank_code(c) {
+            while at < d.len() && is_blank_code(d[at]) { at += 1 }
+            continue
+        }
+        if c != '%' || k >= f.len() {
+            if at >= d.len() || d[at] != c { return .None }
+            at += 1
+            continue
+        }
+        while k < f.len() && std.bytes.find_byte(b"-_0^#", 0, 5, f[k]) < 5 { k += 1 }
+        if k < f.len() && (f[k] == 'E' || f[k] == 'O') { k += 1 }
+        if k >= f.len() { return .None }
+        let p = f[k]
+        k += 1
+        match p {
+            '%' => {
+                if at >= d.len() || d[at] != '%' { return .None }
+                at += 1
+            }
+            'a' | 'A' => {
+                r.wday = one_of(d, mut at, DAY_NAMES)?
+                r.has_wday = true
+            }
+            'b' | 'B' | 'h' => {
+                r.month = one_of(d, mut at, MONTH_NAMES)?
+                r.has_month = true
+                r.wants = true
+            }
+            'c' => {
+                at = r.scan(d, at, b"%a %b %e %H:%M:%S %Y")?
+                r.wants = true
+            }
+            'C' => {
+                r.century = r.number(d, mut at, 0, 99, 2)?
+                r.wants = true
+            }
+            'd' | 'e' => {
+                r.day = r.number(d, mut at, 1, 31, 2)?
+                r.has_day = true
+                r.wants = true
+            }
+            'x' | 'D' => {
+                at = r.scan(d, at, b"%m/%d/%y")?
+                r.wants = true
+            }
+            'F' => {
+                at = r.scan(d, at, b"%Y-%m-%d")?
+                r.wants = true
+            }
+            'k' | 'H' => {
+                r.hour = r.number(d, mut at, 0, 23, 2)?
+                r.has_hour12 = false
+            }
+            'l' | 'I' => {
+                r.hour = r.number(d, mut at, 1, 12, 2)? % 12
+                r.has_hour12 = true
+            }
+            'j' => {
+                r.yday = r.number(d, mut at, 1, 366, 3)? - 1
+                r.has_yday = true
+            }
+            'm' => {
+                r.month = r.number(d, mut at, 1, 12, 2)? - 1
+                r.has_month = true
+                r.wants = true
+            }
+            'M' => { r.minute = r.number(d, mut at, 0, 59, 2)? }
+            'n' | 't' => { while at < d.len() && is_blank_code(d[at]) { at += 1 } }
+            'p' | 'P' => {
+                if at + 2 > d.len() { return .None }
+                let l = lower(d[at])
+                if (l != 'a' && l != 'p') || lower(d[at + 1]) != 'm' { return .None }
+                r.after = l == 'p'
+                at += 2
+            }
+            'r' => { at = r.scan(d, at, b"%I:%M:%S %p")? }
+            'R' => { at = r.scan(d, at, b"%H:%M")? }
+            's' => {
+                if at >= d.len() || !is_digit(d[at]) { return .None }
+                let x: i64 = 0
+                while at < d.len() && is_digit(d[at]) && x < 100000000000000 {
+                    x = x * 10 + (d[at] - '0').to_i64()
+                    at += 1
+                }
+                let t = kit.Zone.local().moment(x, 0)
+                r.year = t.year
+                r.month = t.month
+                r.day = t.day
+                r.hour = t.hour
+                r.minute = t.min
+                r.second = t.second
+                r.wday = t.wday
+                r.yday = t.yday
+            }
+            'S' => { r.second = r.number(d, mut at, 0, 61, 2)? }
+            'X' | 'T' => { at = r.scan(d, at, b"%H:%M:%S")? }
+            'u' => {
+                r.wday = r.number(d, mut at, 1, 7, 1)? % 7
+                r.has_wday = true
+            }
+            'g' => { let _ = r.number(d, mut at, 0, 99, 2)? }
+            'G' => {
+                if at >= d.len() || !is_digit(d[at]) { return .None }
+                while at < d.len() && is_digit(d[at]) { at += 1 }
+            }
+            'U' | 'W' => {
+                r.weeks = r.number(d, mut at, 0, 53, 2)?
+                r.monday = p == 'W'
+            }
+            'V' => { let _ = r.number(d, mut at, 0, 53, 2)? }
+            'w' => {
+                r.wday = r.number(d, mut at, 0, 6, 1)?
+                r.has_wday = true
+            }
+            'y' => {
+                let x = r.number(d, mut at, 0, 99, 2)?
+                r.year = if x >= 69 { 1900 + x } else { 2000 + x }
+                r.wants_century = false
+                r.wants_era = true
+                r.wants = true
+            }
+            'Y' => {
+                r.year = r.number(d, mut at, 0, 9999, 4)?
+                r.century = -1
+                r.wants_era = false
+                r.wants = true
+            }
+            'Z' => { while at < d.len() && !is_blank_code(d[at]) { at += 1 } }
+            'z' => {
+                while at < d.len() && d[at] == ' ' { at += 1 }
+                if at < d.len() && d[at] == 'Z' { at += 1 } else {
+                    if at >= d.len() || (d[at] != '+' && d[at] != '-') { return .None }
+                    at += 1
+                    let n: u64 = 0
+                    while n < 4 && at < d.len() && is_digit(d[at]) {
+                        at += 1
+                        n += 1
+                        if n == 2 && at < d.len() && d[at] == ':' { at += 1 }
+                    }
+                    if n != 2 && n != 4 { return .None }
+                }
+            }
+            _ => return .None,
+        }
+    }
+    .Some(at)
+}
+
+/// Works out what follows from what was given.
+fn Scanner.finish(mut r: Scanner) {
+    if r.has_hour12 && r.after { r.hour += 12 }
+    if r.century >= 0 {
+        if r.wants_era { r.year = r.century * 100 + r.year % 100 } else { r.year = r.century * 100 }
+    }
+    let days = kit.days_before(r.year)
+    if r.wants && !r.has_wday {
+        if !(r.has_month && r.has_day) && r.has_yday { r.from_yday() }
+        r.wday = weekday(days + kit.days_to(r.year, r.month) + r.day - 1)
+    }
+    if r.wants && !r.has_yday && (r.has_month || r.has_day || true) { r.yday = kit.days_to(r.year, r.month) + r.day - 1 } else if r.wants && r.has_yday && !(r.has_month && r.has_day) { r.from_yday() }
+    if r.weeks >= 0 && r.has_wday && !(r.has_month && r.has_day) {
+        // A week and a day in it.
+        let first = weekday(days)
+        let shift: i64 = if r.monday { 1 } else { 0 }
+        let off = (7 - (first - shift)) % 7
+        r.yday = off + (r.weeks - 1) * 7 + (r.wday - shift + 7) % 7
+        r.from_yday()
+    }
+    // What nobody asked for is worked out if there is a day.
+    if r.day >= 1 && r.day <= 31 && r.month >= 0 && r.month <= 11 {
+        if r.wday == 8 { r.wday = weekday(days + kit.days_to(r.year, r.month) + r.day - 1) }
+        if r.yday == 367 { r.yday = kit.days_to(r.year, r.month) + r.day - 1 }
+    }
+}
+
+fn weekday(days: i64) -> i64 {
+    let w = (days + 4) % 7
+    if w < 0 { w + 7 } else { w }
+}
+
+fn Scanner.from_yday(mut r: Scanner) {
+    if r.yday < 0 || r.yday > 365 { return }
+    let k: i64 = 11
+    while k > 0 && kit.days_to(r.year, k) > r.yday { k -= 1 }
+    if !r.has_month { r.month = k }
+    if !r.has_day { r.day = r.yday - kit.days_to(r.year, r.month) + 1 }
+}

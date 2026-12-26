@@ -1,0 +1,381 @@
+/// Values, and where they live.
+///
+/// A value is a small handle that is copied freely. Texts, lists and objects lie in three growing blocks, and nothing is freed on its
+/// own: whoever starts something remembers how full the blocks were (`Mark`) and goes back to that once the results are used up.
+/// Lists and objects that only one handle leads to are changed in place. Every handle that is kept twice is marked as shared first.
+namespace jq
+
+const NULL: u32 = 0
+const FALSE: u32 = 1
+const TRUE: u32 = 2
+/// `at` holds the bits of a double.
+const NUMBER: u32 = 3
+/// A number as it was written. `at` and `size` say where.
+const PLAIN: u32 = 4
+const TEXT: u32 = 5
+const LIST: u32 = 6
+const OBJECT: u32 = 7
+
+/// `at` of a text or a written number: where it starts, in the input if this bit is set.
+const IN_INPUT: u64 = 0x8000000000000000
+/// The same for texts that are part of the program and stay until the end.
+const IN_FIXED: u64 = 0x4000000000000000
+const LOW: u64 = 0xffffffff
+
+/// A list: `at` is where its items start, and above that where its header is. An object: `at` is where its header is.
+@derive(Copy)
+struct Val { kind: u32, size: u32, at: u64 }
+
+const NOTHING: Val = Val { kind: NULL, size: 0, at: 0 }
+const YES: Val = Val { kind: TRUE, size: 0, at: 0 }
+const NO: Val = Val { kind: FALSE, size: 0, at: 0 }
+
+fn truth(x: bool) -> Val { if x { YES } else { NO } }
+
+@inline
+fn is_true(v: Val) -> bool { v.kind > FALSE }
+
+fn number(x: f64) -> Val { Val { kind: NUMBER, size: 0, at: x.to_bits() } }
+
+fn count(n: u64) -> Val { number(n.to_f64()) }
+
+struct Heap {
+    /// What was read, with strings that need no change still in place.
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    fixed: std.bytes.Bytes = std.bytes.Bytes.new()
+    cells: Vec<Val> = []
+}
+
+/// How full the blocks are.
+@derive(Copy)
+struct Mark { text: u64, cells: u64 }
+
+fn Heap.mark(h: Heap) -> Mark { Mark { text: h.text.len(), cells: h.cells.len() } }
+
+fn Heap.release(mut h: Heap, m: Mark) {
+    h.text.truncate(m.text)
+    h.cells.truncate(m.cells)
+}
+
+// Texts
+
+@inline
+fn Heap.bytes(h: Heap, v: Val) -> [u8] from { h } {
+    let at = v.at & 0xffffffffffff
+    if v.at & IN_INPUT != 0 { h.input.view_range(at, at + v.size.to_u64()) } else if v.at & IN_FIXED != 0 { h.fixed.view_range(at, at + v.size.to_u64()) } else { h.text.view_range(at, at + v.size.to_u64()) }
+}
+
+/// A copy of a text or written number that is never freed.
+fn Heap.fix(mut h: Heap, v: Val) -> Val {
+    if v.kind != TEXT && v.kind != PLAIN { return v }
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(h.bytes(v))
+    let at = h.fixed.len()
+    h.fixed.push_bytes(own)
+    Val { kind: v.kind, size: v.size, at: at | IN_FIXED }
+}
+
+fn Heap.text_of(mut h: Heap, d: [u8]) -> Val {
+    let at = h.text.len()
+    h.text.push_bytes(d)
+    Val { kind: TEXT, size: d.len().to_u32(), at }
+}
+
+/// The text that was added since the block had `from` bytes.
+fn Heap.text_since(h: Heap, from: u64) -> Val { Val { kind: TEXT, size: (h.text.len() - from).to_u32(), at: from } }
+
+// Lists
+
+/// A list of the cells from `from` on, which become its own. The cell before them is its header.
+fn Heap.list_since(mut h: Heap, from: u64) -> Val {
+    let n = h.cells.len() - from
+    h.cells[from - 1] = Val { kind: LIST, size: n.to_u32(), at: n }
+    Val { kind: LIST, size: n.to_u32(), at: from | ((from - 1) << 32) }
+}
+
+/// Starts a list: its items are pushed on the cells next. Returns where they start.
+fn Heap.open(mut h: Heap) -> u64 {
+    h.cells.push(NOTHING)
+    h.cells.len()
+}
+
+fn Heap.empty_list(mut h: Heap) -> Val {
+    let from = h.open()
+    h.list_since(from)
+}
+
+@inline
+fn Heap.item(h: Heap, v: Val, k: u64) -> Val { h.cells[(v.at & LOW) + k] }
+
+const SHARED: u64 = 0x8000000000000000
+
+/// Says that `v` is kept in one more place, so that it is copied before a change.
+@inline
+fn Heap.share(mut h: Heap, v: Val) {
+    if v.kind >= LIST { h.share_far(v) }
+}
+
+fn Heap.share_far(mut h: Heap, v: Val) {
+    let k = if v.kind == LIST { v.at >> 32 } else { v.at + 1 }
+    let c = h.cells[k]
+    c.at |= SHARED
+    h.cells[k] = c
+}
+
+/// A list with the same items that may be changed, with room for `room` more.
+fn Heap.own_list(mut h: Heap, v: Val, room: u64) -> Val {
+    let home = v.at >> 32
+    let start = v.at & LOW
+    let n = v.size.to_u64()
+    let c = h.cells[home]
+    if c.at & SHARED == 0 && start == home + 1 && (c.size == v.size) {
+        if n + room <= c.at { return v }
+        // The last block can simply grow.
+        if start + c.at == h.cells.len() {
+            for _ in c.at..n + room { h.cells.push(NOTHING) }
+            c.at = n + room
+            h.cells[home] = c
+            return v
+        }
+    }
+    let wide = if room == 0 { n } else { std.num.max(n + room, n * 2) }
+    let from = h.open()
+    for k in 0..n {
+        let x = h.cells[start + k]
+        h.share(x)
+        h.cells.push(x)
+    }
+    for _ in n..wide { h.cells.push(NOTHING) }
+    h.cells[from - 1] = Val { kind: LIST, size: n.to_u32(), at: wide }
+    Val { kind: LIST, size: n.to_u32(), at: from | ((from - 1) << 32) }
+}
+
+/// `v` with `x` added at its end.
+fn Heap.push(mut h: Heap, v: Val, x: Val) -> Val {
+    let n = v.size.to_u64()
+    let w = h.own_list(v, 1)
+    h.cells[(w.at & LOW) + n] = x
+    h.resized(w, n + 1)
+}
+
+/// `v`, which may be changed, once `n` of its places are in use.
+fn Heap.resized(mut h: Heap, v: Val, n: u64) -> Val {
+    let c = h.cells[v.at >> 32]
+    c.size = n.to_u32()
+    h.cells[v.at >> 32] = c
+    Val { kind: LIST, size: n.to_u32(), at: v.at }
+}
+
+/// `v` with item `k` replaced by `x`. Places in between are null.
+fn Heap.put(mut h: Heap, v: Val, k: u64, x: Val) -> Val {
+    let n = v.size.to_u64()
+    if k < n {
+        let w = h.own_list(v, 0)
+        h.cells[(w.at & LOW) + k] = x
+        return w
+    }
+    let w = h.own_list(v, k + 1 - n)
+    let start = w.at & LOW
+    for i in n..k { h.cells[start + i] = NOTHING }
+    h.cells[start + k] = x
+    h.resized(w, k + 1)
+}
+
+/// The items from `a` up to `b`.
+fn Heap.slice(mut h: Heap, v: Val, a: u64, b: u64) -> Val {
+    if a >= b { return h.empty_list() }
+    h.share(v)
+    Val { kind: LIST, size: (b - a).to_u32(), at: v.at + a }
+}
+
+// Objects: the header has the number of entries and where they start, then the room for them and whether they are shared, then an index
+// that is made once it pays. Entries are a key and a value each, in the order in which the keys came.
+
+const HEADER: u64 = 3
+const FEW: u64 = 12
+
+/// Starts an object: keys and values are pushed on the cells next. Returns where they start.
+fn Heap.open_object(mut h: Heap) -> u64 {
+    for _ in 0..HEADER { h.cells.push(NOTHING) }
+    h.cells.len()
+}
+
+/// An object of the entries from `from` on, whose keys all differ.
+fn Heap.object_since(mut h: Heap, from: u64) -> Val {
+    let n = (h.cells.len() - from) / 2
+    h.cells[from - 3] = Val { kind: OBJECT, size: n.to_u32(), at: from }
+    h.cells[from - 2] = Val { kind: OBJECT, size: n.to_u32(), at: 0 }
+    h.cells[from - 1] = NOTHING
+    Val { kind: OBJECT, size: 0, at: from - 3 }
+}
+
+fn Heap.empty_object(mut h: Heap) -> Val {
+    let from = h.open_object()
+    h.object_since(from)
+}
+
+@inline
+fn Heap.entries(h: Heap, v: Val) -> u64 { h.cells[v.at].size.to_u64() }
+
+@inline
+fn Heap.key(h: Heap, v: Val, k: u64) -> Val { h.cells[h.cells[v.at].at + 2 * k] }
+
+@inline
+fn Heap.value(h: Heap, v: Val, k: u64) -> Val { h.cells[h.cells[v.at].at + 2 * k + 1] }
+
+@overflow(wrap)
+fn hash(d: [u8]) -> u64 {
+    let x: u64 = 0xcbf29ce484222325
+    for c in d { x = (x ^ c.to_u64()) * 0x100000001b3 }
+    x ^ (x >> 29)
+}
+
+/// Which entry has the key `name`.
+fn Heap.find(mut h: Heap, v: Val, name: Val) -> Option<u64> {
+    let head = h.cells[v.at]
+    let n = head.size.to_u64()
+    if n > FEW { return h.find_far(v, name) }
+    let want = h.bytes(name)
+    for k in 0..n {
+        let x = h.cells[head.at + 2 * k]
+        if x.size == name.size && h.bytes(x) == want { return .Some(k) }
+    }
+    .None
+}
+
+fn Heap.find_far(mut h: Heap, v: Val, name: Val) -> Option<u64> {
+    let head = h.cells[v.at]
+    let n = head.size.to_u64()
+    let table = h.cells[v.at + 2]
+    if table.kind == NULL {
+        let wide: u64 = 32
+        while wide < h.cells[v.at + 1].size.to_u64() * 2 { wide *= 2 }
+        table = Val { kind: OBJECT, size: wide.to_u32(), at: h.cells.len() }
+        for _ in 0..wide { h.cells.push(NOTHING) }
+        h.cells[v.at + 2] = table
+        for k in 0..n { h.enter(table, head.at, k) }
+    }
+    let wide = table.size.to_u64()
+    let want = h.bytes(name)
+    let at = hash(want) % wide
+    loop {
+        let e = h.cells[table.at + at]
+        if e.at == 0 { return .None }
+        let x = h.cells[head.at + 2 * (e.at - 1)]
+        if x.size == name.size && h.bytes(x) == want { return .Some(e.at - 1) }
+        at = (at + 1) % wide
+    }
+    .None
+}
+
+/// Puts entry `k` in the index. Its places hold the number of the entry plus one, or 0.
+priv fn Heap.enter(mut h: Heap, table: Val, start: u64, k: u64) {
+    let wide = table.size.to_u64()
+    let at = hash(h.bytes(h.cells[start + 2 * k])) % wide
+    while h.cells[table.at + at].at != 0 { at = (at + 1) % wide }
+    h.cells[table.at + at] = Val { kind: NULL, size: 0, at: k + 1 }
+}
+
+fn Heap.get(mut h: Heap, v: Val, name: Val) -> Val { if h.find(v, name) is .Some(k) { h.value(v, k) } else { NOTHING } }
+
+/// An object with the same entries that may be changed, with room for one more.
+priv fn Heap.own_object(mut h: Heap, v: Val) -> Val {
+    let head = h.cells[v.at]
+    let more = h.cells[v.at + 1]
+    let n = head.size
+    if more.at & SHARED == 0 {
+        if n < more.size { return v }
+        // Moves the entries to a larger place.
+        let wide = std.num.max(4, n.to_u64() * 2)
+        let from = h.cells.len()
+        for k in 0..2 * n.to_u64() { h.cells.push(h.cells[head.at + k]) }
+        for _ in 2 * n.to_u64()..2 * wide { h.cells.push(NOTHING) }
+        head.at = from
+        more.size = wide.to_u32()
+        h.cells[v.at] = head
+        h.cells[v.at + 1] = more
+        h.cells[v.at + 2] = NOTHING
+        return v
+    }
+    let from = h.open_object()
+    for k in 0..2 * n.to_u64() {
+        let x = h.cells[head.at + k]
+        h.share(x)
+        h.cells.push(x)
+    }
+    let w = h.object_since(from)
+    h.cells.push(NOTHING)
+    h.cells.push(NOTHING)
+    h.cells[from - 2] = Val { kind: OBJECT, size: n + 1, at: 0 }
+    w
+}
+
+/// `v` with `x` as what `name` stands for.
+fn Heap.set(mut h: Heap, v: Val, name: Val, x: Val) -> Val {
+    let w = h.own_object(v)
+    let head = h.cells[w.at]
+    if h.find(w, name) is .Some(k) {
+        h.cells[head.at + 2 * k + 1] = x
+        return w
+    }
+    let n = head.size.to_u64()
+    h.cells[head.at + 2 * n] = name
+    h.cells[head.at + 2 * n + 1] = x
+    head.size += 1
+    h.cells[w.at] = head
+    let table = h.cells[w.at + 2]
+    if table.kind != NULL {
+        if table.size.to_u64() < (n + 1) * 3 / 2 { h.cells[w.at + 2] = NOTHING } else { h.enter(table, head.at, n) }
+    }
+    w
+}
+
+/// `v` without entry `k`.
+fn Heap.drop_entry(mut h: Heap, v: Val, k: u64) -> Val {
+    let w = h.own_object(v)
+    let head = h.cells[w.at]
+    let n = head.size.to_u64()
+    for i in 2 * k + 2..2 * n { h.cells[head.at + i - 2] = h.cells[head.at + i] }
+    head.size -= 1
+    h.cells[w.at] = head
+    h.cells[w.at + 2] = NOTHING
+    w
+}
+
+// Numbers
+
+fn Heap.float(h: Heap, v: Val) -> f64 {
+    if v.kind == NUMBER { return f64.from_bits(v.at) }
+    read_number(h.bytes(v))
+}
+
+/// The double nearest to a number as JSON writes it.
+fn read_number(d: [u8]) -> f64 {
+    let k: u64 = 0
+    let below = d.len() > 0 && d[0] == '-'
+    if below { k = 1 }
+    let x: u64 = 0
+    let digits: u64 = 0
+    let places: u64 = 0
+    let point = false
+    while k < d.len() {
+        let c = d[k]
+        if c == '.' && !point { point = true } else if c >= '0' && c <= '9' && digits < 18 {
+            x = x * 10 + (c - '0').to_u64()
+            if x > 0 { digits += 1 }
+            if point { places += 1 }
+        } else { break }
+        k += 1
+    }
+    if k == d.len() && x < 9007199254740992 && places <= 22 {
+        // Both parts are exact, so one division rounds right.
+        let y = x.to_f64()
+        if places > 0 { y = y / TENS[places] }
+        return if below { 0.0 - y } else { y }
+    }
+    let y = (try std.num.parse_f64_bytes(d)).unwrap_or(0.0)
+    y
+}
+
+const TENS: [f64; 23] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0, 10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0, 10000000000000000.0, 100000000000000000.0, 1000000000000000000.0, 10000000000000000000.0, 100000000000000000000.0, 1000000000000000000000.0, 10000000000000000000000.0]

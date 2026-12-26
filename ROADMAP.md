@@ -23,6 +23,7 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 | `curl` | subset, correct for the options at the top of its source; not measured yet | | the progress meter; `bench.py` needs a server to measure against |
 | `date` | correct, all options but `--debug`; not measured yet | | `--debug` |
 | `cp` | correct, not measured yet | | copy several folders at once |
+| `jq` | correct, not measured yet | | `NOTES.md` lists the few known differences; speed |
 
 ## What every tool can reuse
 
@@ -34,6 +35,7 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 - `kit.relay` is `kit.lanes` for output that depends on how many lines came before, such as line numbers. `kit.flow` is for work on bytes that ignores lines and never makes the text longer.
 - `kit/regex.blood` matches basic and extended regular expressions, for whole lines or places in them. `kit.Needle` finds a text, and `kit.Sieve` finds places by which bytes the first three may be. `kit.Inflater` undoes DEFLATE compression. `kit.Few` is a list that stays off the heap while it is short.
 - `kit.Zone` reads time zones, `kit.Moment.put` writes dates in the formats of `date`, and `kit.compare_versions` orders names by the numbers in them.
+- `kit.add_property`, `kit.has_property` and `kit.case_folds` know the Unicode 16 properties and which letters differ only in case.
 - `kit.Mode` reads file modes as `chmod` does and says which bits they mention.
 - Blood's own packages can be used: a tool names them in `package.blood`, `workspace.blood` grants what they need, `package.lock` pins them, and `./dev setup` fetches them.
 - `cases/curl_server.py` is a web server for checks that need one.

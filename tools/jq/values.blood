@@ -1,0 +1,793 @@
+/// What can be done with values: looking into them, arithmetic, order, paths, and the messages when it can't.
+namespace jq
+
+enum Answer { Good { v: Val }, Bad { v: Val } }
+
+fn kind_name(v: Val) -> str {
+    match v.kind {
+        NULL => "null",
+        FALSE | TRUE => "boolean",
+        NUMBER | PLAIN => "number",
+        TEXT => "string",
+        LIST => "array",
+        _ => "object",
+    }
+}
+
+const FLAT: Look = Look { tall: false }
+
+/// `v` as JSON, shortened if it is long.
+fn Heap.brief(h: Heap, v: Val, mut out: std.bytes.Bytes) {
+    let text = std.bytes.Bytes.new()
+    h.print(v, FLAT, 0, mut text)
+    if text.len() <= 29 {
+        out.push_bytes(text)
+        return
+    }
+    let closed = v.kind >= TEXT
+    let end: u64 = if closed { 25 } else { 26 }
+    // No character is cut in two.
+    while end > 0 && text.byte(end) & 0xC0 == 0x80 { end -= 1 }
+    out.push_bytes(text.view_range(0, end))
+    out.push_str("...")
+    if closed { out.push_byte(text.byte(text.len() - 1)) }
+}
+
+/// `v` for a message: its kind and what it is.
+fn Heap.describe(h: Heap, v: Val, mut out: std.bytes.Bytes) {
+    out.push_str(kind_name(v))
+    out.push_str(" (")
+    h.brief(v, mut out)
+    out.push_byte(')')
+}
+
+fn Heap.complaint_both(mut h: Heap, before: str, v: Val, after: str) -> Val {
+    let m = std.bytes.Bytes.new()
+    m.push_str(before)
+    h.describe(v, mut m)
+    m.push_str(after)
+    h.text_of(m)
+}
+
+fn Heap.complaint_after(mut h: Heap, v: Val, after: str) -> Val { h.complaint_both("", v, after) }
+
+fn Heap.complaint_after_words(mut h: Heap, before: str, v: Val) -> Val { h.complaint_both(before, v, "") }
+
+fn Heap.complaint_two(mut h: Heap, x: Val, y: Val, after: str) -> Val {
+    let m = std.bytes.Bytes.new()
+    h.describe(x, mut m)
+    m.push_str(" and ")
+    h.describe(y, mut m)
+    m.push_str(after)
+    h.text_of(m)
+}
+
+fn Heap.path_complaint(mut h: Heap, v: Val, key: Val, what: u32) -> Val {
+    let m = std.bytes.Bytes.new()
+    m.push_str("Invalid path expression ")
+    if what == 0 { m.push_str("with result ") } else if what == 2 { m.push_str("near attempt to iterate through ") } else {
+        m.push_str("near attempt to access element ")
+        h.brief(key, mut m)
+        m.push_str(" of ")
+    }
+    h.brief(v, mut m)
+    h.text_of(m)
+}
+
+fn good(v: Val) -> Answer { Answer.Good { v } }
+
+fn Heap.bad_text(mut h: Heap, why: str) -> Answer {
+    let v = h.text_of(std.bytes.of_str(why))
+    Answer.Bad { v }
+}
+
+@inline
+fn is_number(v: Val) -> bool { v.kind == NUMBER || v.kind == PLAIN }
+
+/// `v[key]`.
+fn Heap.look_up(mut h: Heap, v: Val, key: Val) -> Answer {
+    if v.kind == OBJECT && key.kind == TEXT { return good(h.get(v, key)) }
+    if v.kind == LIST && is_number(key) {
+        let x = h.float(key)
+        if std.f64.is_nan(x) { return good(NOTHING) }
+        let k = std.f64.floor(x)
+        if k < 0.0 { k += v.size.to_f64() }
+        if k < 0.0 || k >= v.size.to_f64() { return good(NOTHING) }
+        return good(h.item(v, k.to_u64()))
+    }
+    if v.kind == NULL && (key.kind == TEXT || is_number(key) || key.kind == OBJECT) { return good(NOTHING) }
+    if (v.kind == LIST || v.kind == TEXT) && key.kind == OBJECT {
+        let (a, b) = h.ends_in(key)
+        return h.cut(v, a, b)
+    }
+    if v.kind == LIST && key.kind == LIST { return good(h.places(v, key)) }
+    let m = std.bytes.Bytes.new()
+    m.push_str("Cannot index ")
+    m.push_str(kind_name(v))
+    m.push_str(" with ")
+    h.describe(key, mut m)
+    let e = h.text_of(m)
+    Answer.Bad { v: e }
+}
+
+/// `start` and `end` of an object that stands for a slice. Something else in their place makes it fail later.
+fn Heap.ends_in(mut h: Heap, key: Val) -> (Val, Val) {
+    let s = h.text_of(b"start")
+    let e = h.text_of(b"end")
+    let a = if h.find(key, s) is .Some(k) { h.value(key, k) } else { YES }
+    let b = if h.find(key, e) is .Some(k) { h.value(key, k) } else { YES }
+    (a, b)
+}
+
+/// Where the list `key` occurs in `v`.
+fn Heap.places(mut h: Heap, v: Val, key: Val) -> Val {
+    let found: Vec<u64> = []
+    let n = key.size.to_u64()
+    if n > 0 { for k in 0..v.size.to_u64() {
+        if k + n > v.size.to_u64() { break }
+        let i: u64 = 0
+        while i < n && h.equal(h.item(v, k + i), h.item(key, i)) { i += 1 }
+        if i == n { found.push(k) }
+    } }
+    let from = h.open()
+    for k in found { h.cells.push(count(k)) }
+    h.list_since(from)
+}
+
+/// The ends of a slice of something with `n` parts. None if they aren't numbers or null.
+fn Heap.bounds(h: Heap, a: Val, b: Val, n: u64) -> Option<(u64, u64)> {
+    if !(a.kind == NULL || is_number(a)) || !(b.kind == NULL || is_number(b)) { return .None }
+    let x = if a.kind == NULL { 0.0 } else { h.float(a) }
+    let y = if b.kind == NULL { n.to_f64() } else { h.float(b) }
+    let size = n.to_f64()
+    if x < 0.0 { x += size }
+    if y < 0.0 { y += size }
+    if x < 0.0 || std.f64.is_nan(x) { x = 0.0 }
+    if x > size { x = size }
+    if y > size || std.f64.is_nan(y) { y = size }
+    if y < x { y = x }
+    .Some((std.f64.floor(x).to_u64(), std.f64.ceil(y).to_u64()))
+}
+
+/// Where character `k` starts in `d`.
+fn offset_of(d: [u8], k: u64) -> u64 {
+    let left = k
+    let at: u64 = 0
+    while left > 0 && at < d.len() {
+        at += 1
+        while at < d.len() && d[at] & 0xC0 == 0x80 { at += 1 }
+        left -= 1
+    }
+    at
+}
+
+fn characters(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in d { if c & 0xC0 != 0x80 { n += 1 } }
+    n
+}
+
+/// `v[a:b]`.
+fn Heap.cut(mut h: Heap, v: Val, a: Val, b: Val) -> Answer {
+    if v.kind == NULL { return good(NOTHING) }
+    if v.kind != LIST && v.kind != TEXT {
+        let key = slice_key(mut h, a, b)
+        let m = std.bytes.Bytes.new()
+        m.push_str("Cannot index ")
+        m.push_str(kind_name(v))
+        m.push_str(" with ")
+        h.describe(key, mut m)
+        let e = h.text_of(m)
+        return Answer.Bad { v: e }
+    }
+    let n = if v.kind == LIST { v.size.to_u64() } else { characters(h.bytes(v)) }
+    let .Some((from, to)) = h.bounds(a, b, n) else { return h.bad_text("Array/string slice indices must be integers") }
+    if v.kind == LIST { return good(h.slice(v, from, to)) }
+    let d = h.bytes(v)
+    let start = if n == d.len() { from } else { offset_of(d, from) }
+    let end = if n == d.len() { to } else { start + offset_of(d[start..], to - from) }
+    good(Val { kind: TEXT, size: (end - start).to_u32(), at: v.at + start })
+}
+
+/// `-v` of a number that is kept as it was written.
+fn Heap.negate(mut h: Heap, v: Val) -> Val {
+    let own = std.bytes.Bytes.new()
+    let d = h.bytes(v)
+    let zero = true
+    for c in d {
+        if c == 'E' { break }
+        if c >= '1' && c <= '9' { zero = false }
+    }
+    if d[0] == '-' { own.push_bytes(d[1..]) } else {
+        if !zero { own.push_byte('-') }
+        own.push_bytes(d)
+    }
+    let w = h.text_of(own)
+    w.kind = PLAIN
+    w
+}
+
+fn whole(x: f64) -> i64 {
+    if x >= 9223372036854775807.0 { return 9223372036854775807 }
+    if x <= -9223372036854775808.0 { return -9223372036854775808 }
+    x.to_i64()
+}
+
+/// `x op y`.
+fn Heap.compute(mut h: Heap, x: Val, y: Val, op: u8) -> Answer {
+    match op {
+        S_SAME => return good(truth(h.equal(x, y))),
+        S_OTHER => return good(truth(!h.equal(x, y))),
+        S_LESS => return good(truth(h.order(x, y) < 0)),
+        S_MORE => return good(truth(h.order(x, y) > 0)),
+        S_AT_MOST => return good(truth(h.order(x, y) <= 0)),
+        S_AT_LEAST => return good(truth(h.order(x, y) >= 0)),
+        _ => (),
+    }
+    let numbers = is_number(x) && is_number(y)
+    match op {
+        S_PLUS => {
+            if numbers { return good(number(h.float(x) + h.float(y))) }
+            if x.kind == NULL { return good(y) }
+            if y.kind == NULL { return good(x) }
+            if x.kind == TEXT && y.kind == TEXT { return good(h.append(x, y)) }
+            if x.kind == LIST && y.kind == LIST {
+                if y.size == 0 { return good(x) }
+                let v = x
+                for k in 0..y.size.to_u64() {
+                    let i = h.item(y, k)
+                    h.share(i)
+                    v = h.push(v, i)
+                }
+                return good(v)
+            }
+            if x.kind == OBJECT && y.kind == OBJECT {
+                let v = x
+                for k in 0..h.entries(y) {
+                    let i = h.value(y, k)
+                    h.share(i)
+                    let name = h.key(y, k)
+                    v = h.set(v, name, i)
+                }
+                return good(v)
+            }
+            Answer.Bad { v: h.complaint_two(x, y, " cannot be added") }
+        }
+        S_MINUS => {
+            if numbers { return good(number(h.float(x) - h.float(y))) }
+            if x.kind == LIST && y.kind == LIST {
+                let from = h.open()
+                for k in 0..x.size.to_u64() {
+                    let i = h.item(x, k)
+                    let there = false
+                    for j in 0..y.size.to_u64() { if h.equal(i, h.item(y, j)) {
+                        there = true
+                        break
+                    } }
+                    if !there {
+                        h.share(i)
+                        h.cells.push(i)
+                    }
+                }
+                return good(h.list_since(from))
+            }
+            Answer.Bad { v: h.complaint_two(x, y, " cannot be subtracted") }
+        }
+        S_TIMES => {
+            if numbers { return good(number(h.float(x) * h.float(y))) }
+            if (x.kind == TEXT && is_number(y)) || (is_number(x) && y.kind == TEXT) {
+                let (s, n) = if x.kind == TEXT { (x, h.float(y)) } else { (y, h.float(x)) }
+                if std.f64.is_nan(n) || n < 0.0 { return good(NOTHING) }
+                if n * s.size.to_f64() >= 2147483647.0 { return h.bad_text("Repeat string result too long") }
+                let many = std.f64.floor(n).to_u64()
+                let own = std.bytes.Bytes.new()
+                own.push_bytes(h.bytes(s))
+                let from = h.text.len()
+                for _ in 0..many { h.text.push_bytes(own) }
+                return good(h.text_since(from))
+            }
+            if x.kind == OBJECT && y.kind == OBJECT { return good(h.merge(x, y)) }
+            Answer.Bad { v: h.complaint_two(x, y, " cannot be multiplied") }
+        }
+        S_DIVIDE => {
+            if numbers {
+                let d = h.float(y)
+                if d == 0.0 { return Answer.Bad { v: h.complaint_two(x, y, " cannot be divided because the divisor is zero") } }
+                return good(number(h.float(x) / d))
+            }
+            if x.kind == TEXT && y.kind == TEXT { return good(h.split(x, y)) }
+            Answer.Bad { v: h.complaint_two(x, y, " cannot be divided") }
+        }
+        _ => {
+            if numbers {
+                let (a, b) = (h.float(x), h.float(y))
+                if std.f64.is_nan(a) || std.f64.is_nan(b) { return good(number(std.f64.NAN)) }
+                let (i, j) = (whole(a), whole(b))
+                if j == 0 { return Answer.Bad { v: h.complaint_two(x, y, " cannot be divided (remainder) because the divisor is zero") } }
+                // Only the size of the divisor counts.
+                if j == -1 || j == 1 { return good(number(if a < 0.0 && i != 0 { 0.0 - 0.0 } else { 0.0 })) }
+                return good(number((i % j).to_f64()))
+            }
+            Answer.Bad { v: h.complaint_two(x, y, " cannot be divided (remainder)") }
+        }
+    }
+}
+
+/// `x` followed by `y`. The last text of the block simply grows.
+fn Heap.append(mut h: Heap, x: Val, y: Val) -> Val {
+    if y.size == 0 { return x }
+    if x.size == 0 { return y }
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(h.bytes(y))
+    if x.at & IN_INPUT == 0 && x.at + x.size.to_u64() == h.text.len() {
+        h.text.push_bytes(own)
+        return Val { kind: TEXT, size: x.size + y.size, at: x.at }
+    }
+    let from = h.text.len()
+    if x.at & IN_INPUT != 0 { h.text.push_bytes(h.input.view_range(x.at & 0xffffffffffff, (x.at & 0xffffffffffff) + x.size.to_u64())) } else {
+        let first = std.bytes.Bytes.new()
+        first.push_bytes(h.bytes(x))
+        h.text.push_bytes(first)
+    }
+    h.text.push_bytes(own)
+    h.text_since(from)
+}
+
+fn Heap.merge(mut h: Heap, x: Val, y: Val) -> Val {
+    let v = x
+    for k in 0..h.entries(y) {
+        let name = h.key(y, k)
+        let i = h.value(y, k)
+        let old = h.get(v, name)
+        if old.kind == OBJECT && i.kind == OBJECT {
+            h.share(old)
+            i = h.merge(old, i)
+        } else { h.share(i) }
+        v = h.set(v, name, i)
+    }
+    v
+}
+
+fn part_of(x: Val, from: u64, to: u64) -> Val { Val { kind: TEXT, size: (to - from).to_u32(), at: x.at + from } }
+
+/// The parts of a text between occurrences of another. Between every two characters, if that is empty.
+fn Heap.split(mut h: Heap, x: Val, y: Val) -> Val {
+    let parts: Vec<Val> = []
+    let d = h.bytes(x)
+    let s = h.bytes(y)
+    if d.len() > 0 {
+        let from: u64 = 0
+        let at: u64 = 0
+        while at < d.len() {
+            if s.is_empty() {
+                let next = at + 1
+                while next < d.len() && d[next] & 0xC0 == 0x80 { next += 1 }
+                parts.push(part_of(x, at, next))
+                at = next
+                from = at
+            } else if std.bytes.starts_with(d[at..], s) {
+                parts.push(part_of(x, from, at))
+                at += s.len()
+                from = at
+            } else { at += 1 }
+        }
+        if !s.is_empty() { parts.push(part_of(x, from, d.len())) }
+    }
+    let home = h.open()
+    for v in parts { h.cells.push(v) }
+    h.list_since(home)
+}
+
+// Order
+
+fn rank(v: Val) -> u32 { if v.kind <= NUMBER { v.kind } else if v.kind == PLAIN { NUMBER } else { v.kind } }
+
+/// Below, equal to or above 0, as `x` comes before `y`, with it or after it.
+fn Heap.order(h: Heap, x: Val, y: Val) -> i32 {
+    let (a, b) = (rank(x), rank(y))
+    if a != b { return if a < b { -1 } else { 1 } }
+    match a {
+        NUMBER => h.order_numbers(x, y),
+        TEXT => match compare_texts(h.bytes(x), h.bytes(y)) {
+            .Less => -1,
+            .Equal => 0,
+            .Greater => 1,
+        },
+        LIST => {
+            let n = std.num.min(x.size, y.size).to_u64()
+            for k in 0..n {
+                let c = h.order(h.item(x, k), h.item(y, k))
+                if c != 0 { return c }
+            }
+            if x.size == y.size { 0 } else if x.size < y.size { -1 } else { 1 }
+        }
+        OBJECT => {
+            // The keys are compared first, as sorted lists.
+            let (p, q) = (h.sorted(x), h.sorted(y))
+            let n = std.num.min(p.len(), q.len())
+            for k in 0..n { match compare_texts(h.bytes(h.key(x, p[k])), h.bytes(h.key(y, q[k]))) {
+                .Less => return -1,
+                .Equal => (),
+                .Greater => return 1,
+            } }
+            if p.len() != q.len() { return if p.len() < q.len() { -1 } else { 1 } }
+            for k in 0..n {
+                let c = h.order(h.value(x, p[k]), h.value(y, q[k]))
+                if c != 0 { return c }
+            }
+            0
+        }
+        _ => 0,
+    }
+}
+
+fn Heap.order_numbers(h: Heap, x: Val, y: Val) -> i32 {
+    let (a, b) = (h.float(x), h.float(y))
+    // What isn't a number comes before everything, even itself.
+    if std.f64.is_nan(a) { return -1 }
+    if a < b { return -1 }
+    if a > b || std.f64.is_nan(b) { return 1 }
+    if x.kind == PLAIN && y.kind == PLAIN && (x.size > 16 || y.size > 16) { return compare_written(h.bytes(x), h.bytes(y)) }
+    0
+}
+
+/// Compares numbers that are the same as doubles digit by digit.
+fn compare_written(x: [u8], y: [u8]) -> i32 {
+    let (p, a) = plain_digits(x)
+    let (q, b) = plain_digits(y)
+    if a.is_empty() || b.is_empty() || p != q { return 0 }
+    let below = x[0] == '-'
+    let n = std.num.max(a.len(), b.len())
+    for k in 0..n {
+        let c = if k < a.len() { a.byte(k) } else { '0' }
+        let d = if k < b.len() { b.byte(k) } else { '0' }
+        if c != d { return if (c < d) != below { -1 } else { 1 } }
+    }
+    0
+}
+
+/// The digits of a number without zeros in front, and the power of ten of the first one.
+fn plain_digits(d: [u8]) -> (i64, std.bytes.Bytes) {
+    let digits = std.bytes.Bytes.new()
+    let power: i64 = 0
+    let point = false
+    let e: i64 = 0
+    let k: u64 = 0
+    while k < d.len() {
+        let c = d[k]
+        if c == '.' { point = true } else if c >= '0' && c <= '9' {
+            if c != '0' || !digits.is_empty() { digits.push_byte(c) }
+            if !digits.is_empty() && !point { power += 1 }
+            if digits.is_empty() && point { power -= 1 }
+        } else if c == 'E' {
+            let down = d[k + 1] == '-'
+            for i in d[k + 2..] { e = e * 10 + (i - '0').to_i64() }
+            if down { e = 0 - e }
+            break
+        }
+        k += 1
+    }
+    (power + e, digits)
+}
+
+fn Heap.equal(h: Heap, x: Val, y: Val) -> bool {
+    let a = rank(x)
+    if a != rank(y) { return false }
+    match a {
+        NUMBER => {
+            if x.kind == NUMBER && y.kind == NUMBER { return f64.from_bits(x.at) == f64.from_bits(y.at) }
+            h.order_numbers(x, y) == 0
+        }
+        TEXT => x.size == y.size && h.bytes(x) == h.bytes(y),
+        LIST => {
+            if x.size != y.size { return false }
+            for k in 0..x.size.to_u64() { if !h.equal(h.item(x, k), h.item(y, k)) { return false } }
+            true
+        }
+        OBJECT => {
+            if h.entries(x) != h.entries(y) { return false }
+            h.order(x, y) == 0
+        }
+        _ => true,
+    }
+}
+
+/// The places of the items of a list in order.
+fn Heap.sorted_items(h: Heap, v: Val) -> Vec<u32> {
+    let order: Vec<u32> = []
+    for k in 0..v.size { order.push(k) }
+    std.slice.sort_by(mut order, |a, b| {
+        let c = h.order(h.item(v, a.to_u64()), h.item(v, b.to_u64()))
+        if c != 0 { c.cmp(0) } else { a.cmp(b) }
+    })
+    order
+}
+
+/// Whether `x` has all that is in `y`. None if they can't be compared.
+fn Heap.contains(mut h: Heap, x: Val, y: Val) -> Option<bool> {
+    if x.kind == OBJECT && y.kind == OBJECT {
+        for k in 0..h.entries(y) {
+            let name = h.key(y, k)
+            let .Some(i) = h.find(x, name) else { return .Some(false) }
+            let (a, b) = (h.value(x, i), h.value(y, k))
+            if rank(a) != rank(b) && !(a.kind <= TRUE && b.kind <= TRUE && a.kind != NULL && b.kind != NULL) { return .Some(false) }
+            if h.contains(a, b) != .Some(true) { return .Some(false) }
+        }
+        return .Some(true)
+    }
+    if x.kind == LIST && y.kind == LIST {
+        for k in 0..y.size.to_u64() {
+            let there = false
+            let b = h.item(y, k)
+            for i in 0..x.size.to_u64() {
+                let a = h.item(x, i)
+                if rank(a) == rank(b) && h.contains(a, b) == .Some(true) {
+                    there = true
+                    break
+                }
+            }
+            if !there { return .Some(false) }
+        }
+        return .Some(true)
+    }
+    if x.kind == TEXT && y.kind == TEXT { return .Some(find_text(h.bytes(x), h.bytes(y), 0) is .Some(_)) }
+    if rank(x) == rank(y) || (x.kind >= FALSE && x.kind <= TRUE && y.kind >= FALSE && y.kind <= TRUE) { return .Some(h.equal(x, y)) }
+    .None
+}
+
+fn find_text(d: [u8], s: [u8], from: u64) -> Option<u64> {
+    if s.is_empty() { return if from <= d.len() { .Some(from) } else { .None } }
+    let at = from
+    while at + s.len() <= d.len() {
+        at = std.bytes.find_byte(d, at, d.len(), s[0])
+        if at + s.len() > d.len() { return .None }
+        if d[at..at + s.len()] == s { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+// Paths
+
+fn Heap.get_path(mut h: Heap, v: Val, keys: [Val]) -> Answer {
+    let x = v
+    for k in keys {
+        if x.kind == NULL {
+            // Everything in nothing is nothing.
+            return good(NOTHING)
+        }
+        match h.look_up(x, k) {
+            .Good { v: w } => { x = w }
+            .Bad { v: e } => return Answer.Bad { v: e }
+        }
+    }
+    good(x)
+}
+
+/// `v` with `x` at the end of the path.
+fn Heap.set_path(mut h: Heap, v: Val, keys: [Val], x: Val) -> Answer {
+    if keys.is_empty() { return good(x) }
+    let old = NOTHING
+    if v.kind != NULL { match h.look_up(v, keys[0]) {
+        .Good { v: w } => { old = w }
+        .Bad { v: e } => return Answer.Bad { v: e }
+    } }
+    let new = x
+    if keys.len() > 1 { match h.set_path(old, keys[1..], x) {
+        .Good { v: w } => { new = w }
+        .Bad { v: e } => return Answer.Bad { v: e }
+    } }
+    h.set_one(v, keys[0], new)
+}
+
+const LARGEST: f64 = 536870911.0
+
+fn Heap.set_one(mut h: Heap, v: Val, key: Val, x: Val) -> Answer {
+    if key.kind == TEXT && (v.kind == OBJECT || v.kind == NULL) {
+        let o = if v.kind == NULL { h.empty_object() } else { v }
+        return good(h.set(o, key, x))
+    }
+    if is_number(key) && (v.kind == LIST || v.kind == NULL) {
+        let l = if v.kind == NULL { h.empty_list() } else { v }
+        let k = std.f64.floor(h.float(key))
+        if std.f64.is_nan(k) { return good(l) }
+        if k < 0.0 {
+            k += l.size.to_f64()
+            if k < 0.0 { return h.bad_text("Out of bounds negative array index") }
+        }
+        if k > LARGEST { return h.bad_text("Array index too large") }
+        return good(h.put(l, k.to_u64(), x))
+    }
+    if key.kind == OBJECT && (v.kind == LIST || v.kind == NULL) {
+        let l = if v.kind == NULL { h.empty_list() } else { v }
+        let (a, b) = h.ends_in(key)
+        let .Some((from, to)) = h.bounds(a, b, l.size.to_u64()) else { return h.bad_text("Array/string slice indices must be integers") }
+        if x.kind != LIST { return h.bad_text("A slice of an array can only be assigned another array") }
+        let home = h.open()
+        for k in 0..from {
+            let i = h.item(l, k)
+            h.share(i)
+            h.cells.push(i)
+        }
+        for k in 0..x.size.to_u64() {
+            let i = h.item(x, k)
+            h.share(i)
+            h.cells.push(i)
+        }
+        for k in to..l.size.to_u64() {
+            let i = h.item(l, k)
+            h.share(i)
+            h.cells.push(i)
+        }
+        return good(h.list_since(home))
+    }
+    if v.kind == TEXT && key.kind == OBJECT { return h.bad_text("Cannot update string slices") }
+    match h.look_up(v, key) {
+        .Good { .. } => h.bad_text("Cannot update field at array index of array"),
+        .Bad { v: e } => Answer.Bad { v: e }
+    }
+}
+
+/// `v` without what is at the paths, which are lists of keys.
+fn Heap.delete_paths(mut h: Heap, v: Val, paths: Val) -> Answer {
+    if paths.kind != LIST { return h.bad_text("Paths must be specified as an array") }
+    // The last one goes first, so that the others stay where they are.
+    let order = h.sorted_items(paths)
+    for k in 0..paths.size.to_u64() {
+        let p = h.item(paths, k)
+        if p.kind != LIST {
+            let m = joined([b"Path must be specified as array, not ", std.bytes.of_str(kind_name(p))])
+            let e = h.text_of(m)
+            return Answer.Bad { v: e }
+        }
+    }
+    let r = v
+    let i = order.len()
+    while i > 0 {
+        i -= 1
+        let p = h.item(paths, order[i].to_u64())
+        if h.covered(paths, order, i) { continue }
+        if p.size == 0 { return good(NOTHING) }
+        let keys: Vec<Val> = []
+        for k in 0..p.size.to_u64() { keys.push(h.item(p, k)) }
+        // Others in the same place go at the same time, as they were counted together.
+        let also: Vec<Val> = []
+        while i > 0 {
+            let q = h.item(paths, order[i - 1].to_u64())
+            if q.size != p.size { break }
+            let same = true
+            for k in 0..p.size.to_u64() - 1 { if !h.equal(h.item(q, k), h.item(p, k)) {
+                same = false
+                break
+            } }
+            if !same { break }
+            also.push(h.item(q, p.size.to_u64() - 1))
+            i -= 1
+        }
+        match h.delete_path(r, keys, also) {
+            .Good { v: w } => { r = w }
+            .Bad { v: e } => return Answer.Bad { v: e }
+        }
+    }
+    good(r)
+}
+
+/// Whether an earlier path leads to something around what path `i` leads to.
+fn Heap.covered(h: Heap, paths: Val, order: [u32], i: u64) -> bool {
+    let p = h.item(paths, order[i].to_u64())
+    let k = i
+    while k > 0 {
+        k -= 1
+        let q = h.item(paths, order[k].to_u64())
+        if q.size >= p.size { continue }
+        let same = true
+        for j in 0..q.size.to_u64() { if !h.equal(h.item(q, j), h.item(p, j)) {
+            same = false
+            break
+        } }
+        if same { return true }
+        // Only paths that begin alike can lie in between.
+        if q.size > 0 && !h.equal(h.item(q, 0), h.item(p, 0)) { return false }
+    }
+    false
+}
+
+fn Heap.delete_path(mut h: Heap, v: Val, keys: [Val], also: [Val]) -> Answer {
+    if v.kind == NULL { return good(v) }
+    let key = keys[0]
+    if keys.len() > 1 {
+        let old = NOTHING
+        match h.look_up(v, key) {
+            .Good { v: w } => { old = w }
+            .Bad { v: e } => return Answer.Bad { v: e }
+        }
+        if old.kind == NULL { return good(v) }
+        match h.delete_path(old, keys[1..], also) {
+            .Good { v: w } => return h.set_one(v, key, w),
+            .Bad { v: e } => return Answer.Bad { v: e }
+        }
+    }
+    if v.kind != OBJECT && v.kind != LIST { return h.bad_text("Cannot delete fields from ${kind_name(v)}") }
+    let all: Vec<Val> = []
+    all.push(key)
+    for k in also { all.push(k) }
+    for k in all { if !(if v.kind == OBJECT { k.kind == TEXT } else { is_number(k) || k.kind == OBJECT }) {
+        let part = if v.kind == OBJECT { "field of object" } else { "element of array" }
+        return h.bad_text("Cannot delete ${kind_name(k)} $part")
+    } }
+    if v.kind == OBJECT {
+        let w = v
+        for k in all { if h.find(w, k) is .Some(i) { w = h.drop_entry(w, i) } }
+        return good(w)
+    }
+    let n = v.size.to_u64()
+    let gone: Vec<(u64, u64)> = []
+    for x in all {
+        if x.kind == OBJECT {
+            let (a, b) = h.ends_in(x)
+            let .Some(ends) = h.bounds(a, b, n) else { return h.bad_text("Array/string slice indices must be integers") }
+            gone.push(ends)
+        } else {
+            let k = std.f64.floor(h.float(x))
+            if k < 0.0 { k += n.to_f64() }
+            if k >= 0.0 && k < n.to_f64() { gone.push((k.to_u64(), k.to_u64() + 1)) }
+        }
+    }
+    let home = h.open()
+    for k in 0..n {
+        let there = true
+        for (a, b) in gone { if k >= a && k < b {
+            there = false
+            break
+        } }
+        if there {
+            let i = h.item(v, k)
+            h.share(i)
+            h.cells.push(i)
+        }
+    }
+    good(h.list_since(home))
+}
+
+/// `v` as text: strings as they are, everything else as JSON.
+fn Heap.plain_text(mut h: Heap, v: Val) -> Val {
+    if v.kind == TEXT { return v }
+    let out = std.bytes.Bytes.new()
+    h.print(v, FLAT, 0, mut out)
+    h.text_of(out)
+}
+
+test "numbers are read and written" {
+    assert read_number(b"0.1") == 0.1
+    assert read_number(b"-12") == -12.0
+    assert read_number(b"123456789012345678901") == 123456789012345680000.0
+    let shown: Vec<(f64, str)> = [(1e17, "1e+17"), (0.00001, "1e-05"), (100000.5, "100000.5"), (0.30000000000000004, "0.30000000000000004"), (3.0, "3"), (1.5e300, "1.5e+300")]
+    for (x, t) in shown {
+        let out = std.bytes.Bytes.new()
+        push_float(mut out, x)
+        assert out.view_of() == std.bytes.of_str(t).view_of()
+    }
+}
+
+test "lists change in place only for one owner" {
+    let h = Heap {}
+    let l = h.empty_list()
+    for k in 0..100u64 { l = h.push(l, count(k)) }
+    h.share(l)
+    let m = h.put(l, 3, YES)
+    assert h.item(l, 3).kind == NUMBER
+    assert h.item(m, 3).kind == TRUE
+    assert h.equal(h.slice(l, 0, 3), h.slice(m, 0, 3))
+}
+
+test "objects find their keys" {
+    let h = Heap {}
+    let o = h.empty_object()
+    for k in 0..50u64 {
+        let name = h.text_of(std.bytes.of_str("k$k"))
+        o = h.set(o, name, count(k))
+    }
+    let name = h.text_of(b"k37")
+    assert h.float(h.get(o, name)) == 37.0
+    assert h.entries(o) == 50
+}
