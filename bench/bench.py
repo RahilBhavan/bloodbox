@@ -159,7 +159,7 @@ def main():
     def sample(rounds, commands, size):
         if name == 'rm':
             return measure(rounds, commands, source=files[size]['text'])
-        if name in ('timeout', 'find', 'ps'):
+        if name in ('timeout', 'find', 'awk', 'ps'):
             with tempfile.TemporaryDirectory(dir='/dev/shm') as folder:
                 return measure(rounds, commands, box=isolated(folder), sink=os.path.join(folder, 'out'))
         return measure(rounds, commands)
@@ -179,7 +179,7 @@ def main():
         cases.append(entry)
     worst = {goal: min(case['times_better'][goal] for case in cases) for goal in GOALS}
     with tempfile.TemporaryDirectory() as folder:
-        box = isolated(folder) if name in ('rm', 'timeout', 'find', 'ps') else []
+        box = isolated(folder) if name in ('rm', 'timeout', 'find', 'awk', 'ps') else []
         version = subprocess.run([*box, *original, '--version'], capture_output=True, text=True).stdout.splitlines() if name != 'logs' else ['oracles/logs.py']
     cpu = next((line.split(':')[1].strip() for line in open('/proc/cpuinfo') if line.startswith('model name')), 'unknown')
     result = {'tool': name, 'date': datetime.date.today().isoformat(), 'original': version[0] if version else 'unknown',
