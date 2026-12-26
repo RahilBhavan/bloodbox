@@ -81,7 +81,7 @@ priv fn Zone.file(path: [u8]) -> Option<Zone> needs { Io } {
             if got == 0 { break }
             size += got
         }
-    } catch { _ => return .None }
+    } catch { std.os.Errno { .. } => return .None }
     if size < 44 || !d.view_range(0, 4).starts_with(b"TZif") { return .None }
     let z = Zone.empty()
     let at: u64 = 0

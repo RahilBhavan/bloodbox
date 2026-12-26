@@ -396,6 +396,7 @@ test "check sums" {
         if k < 200 || k % 997 == 0 { assert adler32(d) == std.compress.deflate.adler32(d) }
         d.push(if k > 9000 { 255 } else { ((k.wrapping_mul(2654435761) >> 13) & 255).to_u8() })
     }
+    assert adler32(d) == std.compress.deflate.adler32(d)
 }
 
 test "stored, fixed and dynamic blocks" {
@@ -429,7 +430,7 @@ test "stored, fixed and dynamic blocks" {
         // A stream that was cut off is an error, never a wrong result.
         if packed.len() > 4 {
             let bad = false
-            try { let _ = z.run(packed[..packed.len() - 4], mut out.slice_mut(0, text.len() + 40), false)? } catch { _ => { bad = true } }
+            try { let _ = z.run(packed[..packed.len() - 4], mut out.slice_mut(0, text.len() + 40), false)? } catch { BadStream { .. } => { bad = true } }
             assert bad
         }
     } } }
