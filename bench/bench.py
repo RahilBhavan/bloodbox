@@ -8,7 +8,7 @@ WORK = f'{ROOT}/.bench'
 SINK = f'/dev/shm/bloodbox-{os.getpid()}'
 GOALS = {'speed': 10.0, 'startup': 2.0, 'memory': 2.0}   # times better than the original
 ROUNDS = {'big': 15, 'small': 200}
-SIZES = {'ps': 'isolated process namespace', 'find': '20,000 names or 10,000 files', 'rm': '64 MB file or directory of 1,000 files in memory', 'printf': 'one format and its arguments', 'echo': 'a few words', 'mkdir': 'a few folders', 'git': '10,000 commits or 10,000 files', 'rg': '64 MB or 10,000 files', 'cp': '64 MB or 10,000 files', 'ls': '20,000 names or 10,000 files'}
+SIZES = {'sleep': 'zero or 10 ms requested delay', 'ps': 'isolated process namespace', 'find': '20,000 names or 10,000 files', 'rm': '64 MB file or directory of 1,000 files in memory', 'printf': 'one format and its arguments', 'echo': 'a few words', 'mkdir': 'a few folders', 'git': '10,000 commits or 10,000 files', 'rg': '64 MB or 10,000 files', 'cp': '64 MB or 10,000 files', 'ls': '20,000 names or 10,000 files'}
 QUIET = max(1, os.cpu_count() / 8)   # other work slows the threaded tools far more than the originals
 
 def inputs():
