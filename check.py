@@ -147,7 +147,10 @@ def main():
                 for label, (code, out, err) in (('want', want), ('got ', got)):
                     print(f'  {label} exit {code} {out[-300:]!r} {err[:300]!r}')
 
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory() as parent:
+        # A folder further down, because others change the shared one that `..` would be.
+        folder = os.path.join(parent, 'here')
+        os.mkdir(folder)
         box = sandbox(folder)
         contained = os.environ.get('BLOODBOX_CONTAINED') == '1'   # already in a throwaway container
         if name in RISKY and not box and not contained:
