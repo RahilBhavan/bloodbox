@@ -1,0 +1,199 @@
+/// `mkdir [OPTION]... DIRECTORY...`: makes folders.
+///
+/// Supports every option of the original except `--help` and `--version`: `-m -p -v -Z` and their long names. Security labels are left
+/// to the system.
+namespace mkdir
+
+const LABEL: u8 = 1
+
+fn next_item(mut walk: kit.Walk, text: [u8]) -> kit.Item needs { kit.Io } {
+    walk.next(text, b"pm:vZ", [
+        kit.Long { name: "context", takes: .Maybe, code: LABEL },
+        kit.Long { name: "mode", takes: .Value, code: 'm' },
+        kit.Long { name: "parents", takes: .Nothing, code: 'p' },
+        kit.Long { name: "verbose", takes: .Nothing, code: 'v' },
+        kit.Long { name: "help", takes: .Nothing, code: 2 },
+        kit.Long { name: "version", takes: .Nothing, code: 3 },
+    ], 1)
+}
+
+struct Job { parents: bool = false, told: bool = false, mask: u32 = 0, mode: Option<kit.Mode> = .None }
+
+const ALREADY: i32 = 17
+const DENIED: i32 = 13
+const NO_FOLDER: i32 = 20
+
+fn ended(path: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(path.len() + 1)
+    b.push_bytes(path)
+    b.push_byte(0)
+    b
+}
+
+fn refused(path: [u8], code: i32) -> bool needs { kit.Io } {
+    let why = std.bytes.Bytes.new()
+    why.push_str(kit.reason(code))
+    kit.complain(kit.phrase_value("cannot create directory ", path, ": ", why))
+    false
+}
+
+fn Job.tell(j: Job, path: [u8], mut out: kit.Out) needs { kit.Io } {
+    if !j.told { return }
+    let line = std.bytes.Bytes.new()
+    line.push_bytes(std.os.argv0_bytes() ?? std.bytes.Bytes.new())
+    line.push_str(": created directory ")
+    line.push_bytes(kit.quote(path, true))
+    line.push_byte('\n')
+    out.push(line)
+}
+
+/// Makes one folder with mode `mode`. 0 or the reason why not.
+fn make(path: [u8], mode: u32) -> i32 needs { kit.Io } {
+    try {
+        kit.mkdir(path, mode)?
+        return 0
+    } catch { std.os.Errno { code } => return code }
+}
+
+/// Makes the last folder of `path`, with the mode that was asked for. 0 or the reason why not.
+fn Job.make_last(j: Job, path: [u8]) -> i32 needs { kit.Io } {
+    let .Some(m) = j.mode else { return make(path, 0o777) }
+    let (mode, meant) = m.apply(0o777, true, j.mask)
+    // While the mode isn't settled, nobody else may write there. That stays so if nothing that was asked for is missing.
+    let first = if meant & 0o6000 != 0 || mode & 0o1000 != 0 { mode & (0o7777 ^ 0o022) } else { mode }
+    let mask = kit.Sys.umask(0)
+    let code = make(path, first)
+    let _ = kit.Sys.umask(mask)
+    if code != 0 { return code }
+    settle(path, mode, meant)
+}
+
+/// Gives a new folder `mode` if it lacks any of the bits that are `meant`. It keeps what it inherits. 0 or the reason why not.
+fn settle(path: [u8], mode: u32, meant: u32) -> i32 needs { kit.Io } {
+    let st = std.sys.CStat { words: [0; 18] }
+    if !kit.stat(path, mut st) { return 2 }
+    try {
+        let now = std.sys.stat_mode(st).to_u32() & 0o7777
+        if (mode ^ now) & meant != 0 { kit.chmod(path, mode | (now & 0o2000 & (0o7777 ^ meant)))? }
+        0
+    } catch { std.os.Errno { code } => code }
+}
+
+fn is_folder(path: [u8]) -> bool needs { kit.Io } {
+    let st = std.sys.CStat { words: [0; 18] }
+    kit.stat(path, mut st) && std.sys.stat_mode(st).to_u32() & 0xF000 == 0x4000
+}
+
+/// Makes `path` and the folders above it that aren't there yet.
+fn Job.make_all(j: Job, path: [u8], mut out: kit.Out) -> bool needs { kit.Io } {
+    let at: u64 = 0
+    let last: u64 = 0
+    loop {
+        while at < path.len() && path[at] == '/' { at += 1 }
+        if at == path.len() { return true }
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        let part = path[at..end]
+        let rest = end
+        while rest < path.len() && path[rest] == '/' { rest += 1 }
+        let final = rest == path.len()
+        // Slashes at the end belong to the last name.
+        let here = path[..if final { rest } else { end }]
+        at = end
+        if part == b"."[..] || part == b".."[..] {
+            if last > 0 && (try kit.Sys.access(ended(path[..last]), 1)).is_err() { return refused(path[..last], DENIED) }
+            continue
+        }
+        // Folders on the way can be written to and entered by their owner, whatever the mask says.
+        let code = if final { j.make_last(here) } else { make(here, 0o777) }
+        if code == 0 {
+            if !final && j.mask & 0o300 != 0 { let _ = settle(here, (0o777 & (0o777 ^ j.mask)) | 0o300, 0o777) }
+            j.tell(here, mut out)
+            last = end
+            continue
+        }
+        if is_folder(here) {
+            last = end
+            continue
+        }
+        // If the folder above can't be entered, that is the one to blame.
+        if code == DENIED && last > 0 && (try kit.Sys.access(ended(path[..last]), 1)).is_err() { return refused(path[..last], code) }
+        let st = std.sys.CStat { words: [0; 18] }
+        if code == ALREADY && final { try { let _ = kit.Sys.stat(ended(here), mut st)? } catch { std.os.Errno { code: c } => { if c != 2 && c != NO_FOLDER {
+            let why = std.bytes.Bytes.new()
+            why.push_str(kit.reason(c))
+            kit.complain(kit.phrase("cannot stat ", here, ": ", why))
+            return false
+        } } } }
+        if code == ALREADY && !final { code = try {
+            let _ = kit.Sys.stat(ended(here), mut st)?
+            NO_FOLDER
+        } catch { std.os.Errno { code: c } => { if c == 2 { ALREADY } else { c } } } }
+        return refused(here, code)
+    }
+    true
+}
+
+fn run(args: kit.Args) -> i32 needs { kit.Io } {
+    let text = args.text()
+    let j = Job {}
+    let given: Option<kit.Span> = .None
+    let count: u64 = 0
+    let walk = kit.Walk.start(text)
+    loop {
+        match next_item(mut walk, text) {
+            .End => break,
+            .Operand { .. } => { count += 1 }
+            .Opt { code, value } => match code {
+                'p' => { j.parents = true }
+                'v' => { j.told = true }
+                'm' => { given = value }
+                LABEL => { if value.is_some() { kit.complain(b"warning: ignoring --context; it requires an SELinux/SMACK-enabled kernel") } }
+                _ => (),
+            },
+        }
+    }
+    if count == 0 { kit.usage(b"missing operand", 1) }
+    if j.parents || given.is_some() {
+        j.mask = kit.Sys.umask(0)
+        if given is .Some(s) {
+            j.mode = kit.Mode.read(s.of(text))
+            if j.mode.is_none() {
+                kit.complain(kit.phrase_value("invalid mode ", s.of(text), "", b""))
+                return 1
+            }
+        }
+        let _ = kit.Sys.umask(j.mask)
+    }
+    let status = 0i32
+    let out = kit.Out.new()
+    let again = kit.Walk.start(text)
+    loop {
+        match next_item(mut again, text) {
+            .End => {
+                out.flush()
+                return status
+            }
+            .Operand { at } => {
+                let path = at.of(text)
+                let good = false
+                if j.parents && !path.is_empty() { good = j.make_all(path, mut out) } else {
+                    let code = j.make_last(path)
+                    if code == 0 {
+                        j.tell(path, mut out)
+                        good = true
+                    } else { good = refused(path, code) }
+                }
+                if !good { status = 1 }
+            }
+            _ => (),
+        }
+    }
+    status
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys } {
+        kit.finish(run(kit.Args.load()).to_u8())
+        0
+    }
+}
