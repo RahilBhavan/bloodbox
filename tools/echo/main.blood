@@ -1,0 +1,118 @@
+/// `echo [-neE] [STRING]...`: prints its arguments with spaces between them.
+///
+/// Supports every option of the original except `--help` and `--version`, which it only knows as the one argument. With
+/// `POSIXLY_CORRECT` set, options count only after a first `-n`, and escapes are always read.
+namespace echo
+
+/// Whether `arg` is a dash and then only letters that are options.
+fn is_option(arg: [u8]) -> bool {
+    if arg.len() < 2 || arg[0] != '-' { return false }
+    for c in arg[1..] { if c != 'n' && c != 'e' && c != 'E' { return false } }
+    true
+}
+
+/// The value of a hexadecimal digit, 16 for anything else.
+fn digit(c: u8) -> u8 { if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 16 } }
+
+/// Prints `t` with its escapes undone. False if `\c` said to stop.
+fn undo(t: [u8], mut out: kit.Out) -> bool needs { kit.Io } {
+    let at: u64 = 0
+    while at < t.len() {
+        let next = std.bytes.find_byte(t, at, t.len(), '\\')
+        out.push(t[at..next])
+        if next + 1 >= t.len() {
+            out.push(t[next..])
+            return true
+        }
+        let c = t[next + 1]
+        at = next + 2
+        match c {
+            'a' => out.push_byte(7),
+            'b' => out.push_byte(8),
+            'c' => return false,
+            'e' => out.push_byte(27),
+            'f' => out.push_byte(12),
+            'n' => out.push_byte(10),
+            'r' => out.push_byte(13),
+            't' => out.push_byte(9),
+            'v' => out.push_byte(11),
+            '\\' => out.push_byte('\\'),
+            'x' => {
+                if at >= t.len() || digit(t[at]) == 16 {
+                    out.push(t[next..at])
+                    continue
+                }
+                let n = digit(t[at])
+                at += 1
+                if at < t.len() && digit(t[at]) < 16 {
+                    n = n * 16 + digit(t[at])
+                    at += 1
+                }
+                out.push_byte(n)
+            }
+            '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+                // Up to three digits, and a zero in front of them.
+                let n: u32 = 0
+                let most = at + 2
+                if c == '0' { most = at + 3 } else { n = (c - '0').to_u32() }
+                while at < t.len() && at < most && t[at] >= '0' && t[at] <= '7' {
+                    n = n * 8 + (t[at] - '0').to_u32()
+                    at += 1
+                }
+                out.push_byte((n & 255).to_u8())
+            }
+            _ => out.push(t[next..at]),
+        }
+    }
+    true
+}
+
+fn run(args: kit.Args) needs { kit.Io } {
+    let text = args.text()
+    let at = std.bytes.find_byte(text, 0, text.len(), 0) + 1
+    let posix = kit.has_env(b"POSIXLY_CORRECT\0")
+    let line = true
+    let escapes = posix
+    if at < text.len() {
+        let first = text[at..std.bytes.find_byte(text, at, text.len(), 0)]
+        if !posix && at + first.len() + 1 >= text.len() && (first == b"--help"[..] || first == b"--version"[..]) {
+            kit.complain(kit.phrase_plain("this rebuild has no ", first))
+            kit.Sys.exit(1)
+        }
+        if !posix || first == b"-n"[..] {
+            while at < text.len() {
+                let end = std.bytes.find_byte(text, at, text.len(), 0)
+                if !is_option(text[at..end]) { break }
+                for c in text[at + 1..end] { if c == 'n' { line = false } else { escapes = c == 'e' || posix } }
+                at = end + 1
+            }
+        }
+    }
+    let out = kit.Out.new()
+    let from = at
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), 0)
+        if at > from { out.push_byte(' ') }
+        if !escapes { out.push(text[at..end]) } else if !undo(text[at..end], mut out) {
+            line = false
+            break
+        }
+        at = end + 1
+    }
+    if line { out.push_byte('\n') }
+    out.flush()
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys } {
+        run(kit.Args.load())
+        kit.finish(0)
+        0
+    }
+}
+
+test "options are letters after a dash" {
+    assert is_option(b"-neE")
+    assert !is_option(b"-")
+    assert !is_option(b"-nx")
+}
