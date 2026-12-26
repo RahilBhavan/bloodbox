@@ -62,3 +62,140 @@ test "counts with suffixes" {
     assert parse_count(b"99999999999999999999") == .Some(std.u64.MAX)
     for bad in ["", "x", "5x", "1Ki", "1bb", "1 ", "0x1", "-1", "1KiBB"] { assert parse_count(bad).is_none() }
 }
+
+/// Reads a length of time: a number as in C, hexadecimal or `inf` too, and `s`, `m`, `h` or `d`. `None` if it is anything else.
+pub fn read_seconds(text: [u8]) -> Option<f64> {
+    let at: u64 = 0
+    while at < text.len() && (text[at] == ' ' || (text[at] >= 9 && text[at] <= 13)) { at += 1 }
+    if at < text.len() && text[at] == '+' { at += 1 }
+    let d = text[at..]
+    let end: u64 = 0
+    let x: f64 = 0.0
+    if d.len() >= 3 && folded(d[..3], b"inf") {
+        end = if d.len() >= 8 && folded(d[..8], b"infinity") { 8 } else { 3 }
+        x = std.f64.INFINITY
+    } else if d.len() >= 2 && d[0] == '0' && (d[1] | 32) == 'x' {
+        end = 2
+        let any = false
+        let point = false
+        let scale: i64 = 0
+        while end < d.len() {
+            let c = d[end] | 32
+            let v = if d[end] >= '0' && d[end] <= '9' { d[end] - '0' } else if c >= 'a' && c <= 'f' && d[end] > '9' { c - 'a' + 10 } else if d[end] == '.' && !point {
+                point = true
+                end += 1
+                continue
+            } else { break }
+            x = x * 16.0 + v.to_f64()
+            if point { scale -= 4 }
+            any = true
+            end += 1
+        }
+        if !any { return .None }
+        if end < d.len() && (d[end] | 32) == 'p' {
+            let (power, after) = exponent(d, end + 1)
+            if after > 0 {
+                scale += power
+                end = after
+            }
+        }
+        while scale > 0 && x > 0.0 && !std.f64.is_infinite(x) {
+            x = x * 2.0
+            scale -= 1
+        }
+        while scale < 0 && x > 0.0 {
+            x = x / 2.0
+            if x == 0.0 {
+                x = std.f64.MIN_POSITIVE
+                break
+            }
+            scale += 1
+        }
+    } else {
+        let digits: u64 = 0
+        while end < d.len() && d[end] >= '0' && d[end] <= '9' {
+            end += 1
+            digits += 1
+        }
+        if end < d.len() && d[end] == '.' {
+            end += 1
+            while end < d.len() && d[end] >= '0' && d[end] <= '9' {
+                end += 1
+                digits += 1
+            }
+        }
+        if digits == 0 { return .None }
+        if end < d.len() && (d[end] | 32) == 'e' {
+            let (_, after) = exponent(d, end + 1)
+            if after > 0 { end = after }
+        }
+        x = decimal(d[..end])
+    }
+    if end < d.len() {
+        if end + 1 != d.len() { return .None }
+        x = x * (match d[end] {
+            's' => 1.0,
+            'm' => 60.0,
+            'h' => 3600.0,
+            'd' => 86400.0,
+            _ => return .None,
+        })
+    }
+    .Some(x)
+}
+
+priv fn folded(d: [u8], word: [u8]) -> bool {
+    for k in 0..word.len() { if d[k] | 32 != word[k] { return false } }
+    true
+}
+
+/// A power and where it ends, or 0 if there is none.
+priv fn exponent(d: [u8], from: u64) -> (i64, u64) {
+    let at = from
+    let below = at < d.len() && d[at] == '-'
+    if at < d.len() && (d[at] == '-' || d[at] == '+') { at += 1 }
+    let x: i64 = 0
+    let start = at
+    while at < d.len() && d[at] >= '0' && d[at] <= '9' {
+        if x < 100000 { x = x * 10 + (d[at] - '0').to_i64() }
+        at += 1
+    }
+    if at == start { return (0, 0) }
+    (if below { 0 - x } else { x }, at)
+}
+
+/// A number in decimal digits. Whole ones, as most are, don't need the library.
+priv fn decimal(d: [u8]) -> f64 {
+    let n: u64 = 0
+    let plain = d.len() <= 15
+    for c in d { if c < '0' || c > '9' { plain = false } else if plain { n = n * 10 + (c - '0').to_u64() } }
+    if plain { return n.to_f64() }
+    // A positive duration must not round down to the sentinel for no timeout.
+    let e = std.bytes.find_byte2(d, 0, d.len(), 'e', 'E')
+    if e < d.len() {
+        let (power, _) = exponent(d, e + 1)
+        let zero = true
+        for c in d[..e] { if c >= '1' && c <= '9' { zero = false } }
+        if zero { return 0.0 }
+        if power > 5000 { return std.f64.INFINITY }
+        if power < -5000 { return std.f64.MIN_POSITIVE }
+    }
+    let value = (try std.num.parse_f64_bytes(d)).unwrap_or(std.f64.INFINITY)
+    if value == 0.0 {
+        for c in d[..e] { if c >= '1' && c <= '9' { return std.f64.MIN_POSITIVE } }
+    }
+    value
+}
+
+test "lengths of time" {
+    assert read_seconds(b"1") == Option<f64>.Some(1.0)
+    assert read_seconds(b" .5m") == Option<f64>.Some(30.0)
+    assert read_seconds(b"0x1p-3") == Option<f64>.Some(0.125)
+    assert read_seconds(b"2e1") == Option<f64>.Some(20.0)
+    assert (read_seconds(b"1e-400") ?? 0.0) > 0.0
+    assert read_seconds(b"0e-400") == Option<f64>.Some(0.0)
+    assert read_seconds(b"1w").is_none()
+    assert read_seconds(b"1 ").is_none()
+    assert read_seconds(b".").is_none()
+    assert read_seconds(b"0x").is_none()
+}

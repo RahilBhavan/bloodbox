@@ -1,0 +1,211 @@
+/// `timeout [OPTION]... DURATION COMMAND [ARG]...`: runs a command and ends it if it takes too long.
+///
+/// Supports every option of the original except `--help` and `--version`: `-f -k -p -s -v` and their long names.
+namespace timeout
+
+const HELP: u8 = 1
+const VERSION: u8 = 2
+
+fn next_item(mut walk: kit.Walk, text: [u8]) -> kit.Item needs { kit.Io } {
+    walk.next(text, b"fk:ps:v", [
+        kit.Long { name: "foreground", takes: .Nothing, code: 'f' },
+        kit.Long { name: "kill-after", takes: .Value, code: 'k' },
+        kit.Long { name: "preserve-status", takes: .Nothing, code: 'p' },
+        kit.Long { name: "signal", takes: .Value, code: 's' },
+        kit.Long { name: "verbose", takes: .Nothing, code: 'v' },
+        kit.Long { name: "help", takes: .Nothing, code: HELP },
+        kit.Long { name: "version", takes: .Nothing, code: VERSION },
+    ], FAILED)
+}
+
+const TIMED_OUT: i32 = 124
+const FAILED: i32 = 125
+
+const KILL: u64 = 9
+const ALARM: u64 = 14
+const TERM: u64 = 15
+const CHILD: u64 = 17
+const CONTINUE: u64 = 18
+/// Signals that a program is stopped with when it uses a terminal it doesn't own.
+const READS: u64 = 21
+const WRITES: u64 = 22
+
+fn bit(signal: u64) -> u64 { if signal == 0 { 0 } else { 1u64 << (signal - 1) } }
+
+struct Job {
+    foreground: bool = false
+    keeps_status: bool = false
+    told: bool = false
+    signal: u64 = TERM
+    /// Nanoseconds after which the command is killed for good, or 0.
+    patience: u64 = 0
+    /// What is waited for, and when it is time to act, or 0.
+    awaited: u64 = 0
+    due: u64 = 0
+    late: bool = false
+    child: i32 = 0
+}
+
+fn now() -> u64 needs { kit.Sys } {
+    let t: [i64; 2] = [0; 2]
+    let _ = kit.Sys.clock_gettime(1, mut t)
+    t[0].to_u64() * 1000000000 + t[1].to_u64()
+}
+
+/// A length of time in nanoseconds. 0 stands for no limit, as do times that nobody lives to see.
+fn duration(text: [u8]) -> u64 needs { kit.Io } {
+    let .Some(x) = kit.read_seconds(text) else {
+        kit.usage(kit.phrase_value("invalid time interval ", text, "", b""), FAILED)
+        return 0
+    }
+    if x > 9000000000.0 { return 0 }
+    std.f64.ceil(x * 1000000000.0).to_u64()
+}
+
+/// Sends a signal to the command, or to the whole group if `pid` is 0. This program is in it, and isn't to notice.
+fn Job.send(mut j: Job, pid: i32, signal: u64) needs { kit.Io } {
+    if pid == 0 && signal != CHILD && signal != 0 {
+        kit.set_ignored(signal, true)
+        j.awaited &= 0xffffffffffffffff ^ bit(signal)
+    }
+    let _ = try kit.Sys.kill(pid, signal.to_i32())
+}
+
+/// Time is up, or something wants this program to end: that is passed on.
+fn Job.act(mut j: Job, got: u64, name: [u8]) needs { kit.Io } {
+    let signal = got
+    if got == ALARM {
+        j.late = true
+        signal = j.signal
+    }
+    j.due = 0
+    if j.patience > 0 {
+        // Next time, there is no mercy.
+        j.due = now() + j.patience
+        j.patience = 0
+        j.signal = KILL
+    }
+    if j.told {
+        let m = std.bytes.Bytes.new()
+        m.push_str("sending signal ")
+        kit.push_signal(mut m, signal)
+        m.push_str(" to command ")
+        m.push_bytes(kit.quote_value(name))
+        kit.complain(m)
+    }
+    j.send(j.child, signal)
+    if j.foreground { return }
+    j.send(0, signal)
+    if signal != KILL && signal != CONTINUE {
+        // Something that was stopped has to go on to end.
+        j.send(j.child, CONTINUE)
+        j.send(0, CONTINUE)
+    }
+}
+
+fn run(text: [u8]) -> i32 needs { kit.Io } {
+    let j = Job {}
+    let walk = kit.Walk.start(text)
+    let limit: Option<kit.Span> = .None
+    loop {
+        match next_item(mut walk, text) {
+            .End => break,
+            .Operand { at } => {
+                limit = .Some(at)
+                break
+            }
+            .Opt { code, value } => match code {
+                'f' => { j.foreground = true }
+                'p' => { j.keeps_status = true }
+                'v' => { j.told = true }
+                'k' => { if value is .Some(v) { j.patience = duration(v.of(text)) } }
+                's' => { if value is .Some(v) { if kit.read_signal(v.of(text)) is .Some(n) { j.signal = n } else { kit.usage(kit.phrase_value("", v.of(text), ": invalid signal", b""), FAILED) } } }
+                _ => {
+                    kit.complain(b"this rebuild has no '--help' and '--version'")
+                    return FAILED
+                }
+            },
+        }
+    }
+    let .Some(first) = limit else {
+        kit.advise(FAILED)
+        return FAILED
+    }
+    let from = first.to + 1
+    if from >= text.len() { kit.advise(FAILED) }
+    let time = duration(first.of(text))
+    let name = text[from..std.bytes.find_byte(text, from, text.len(), 0)]
+    // The command gets a group of its own, so that all it starts can be ended with it.
+    if !j.foreground {
+        let _ = try kit.Sys.setpgid(0, 0)
+        if kit.Sys.getpgrp() != kit.Sys.getpid() {
+            kit.complain(b"cannot create a separate process group")
+            return FAILED
+        }
+    }
+
+    // Signals wait until they are asked for. Those that were ignored or blocked from the start stay so.
+    let caught: u64 = 0
+    for n in 1..65u64 { if n != KILL && !(n >= CHILD && n <= 23) && n != 28 && n != 32 && n != 33 && (n == ALARM || n == j.signal || !kit.is_ignored(n)) { caught |= bit(n) } }
+    caught |= bit(j.signal) & (0xffffffffffffffff ^ (bit(KILL) | bit(CHILD + 2) | bit(32) | bit(33)))
+    for n in [CHILD, ALARM, j.signal] { if n != 0 { kit.set_ignored(n, false) } }
+    kit.set_ignored(READS, true)
+    kit.set_ignored(WRITES, true)
+    let old = kit.block_signals(0)
+    let mask = old & (0xffffffffffffffff ^ (bit(CHILD) | bit(ALARM)))
+    j.awaited = (caught | bit(CHILD)) & (0xffffffffffffffff ^ mask)
+    let _ = kit.block_signals(mask | j.awaited)
+
+    let parent = kit.Sys.getpid()
+    try { j.child = kit.Sys.fork()? } catch { std.os.Errno { code } => {
+        kit.complain(kit.phrase_plain("fork system call failed: ", std.bytes.of_str(kit.reason(code))))
+        return FAILED
+    } }
+    if j.child == 0 {
+        kit.set_ignored(READS, false)
+        kit.set_ignored(WRITES, false)
+        // If this program is killed, the command is told.
+        let _ = try kit.Sys.prctl(1, j.signal)
+        if kit.Sys.getppid() != parent { let _ = try kit.Sys.kill(kit.Sys.getpid(), j.signal.to_i32()) }
+        let _ = kit.block_signals(mask)
+        let code = kit.become(text, from)
+        kit.complain(kit.phrase_value("failed to run command ", name, ": ", std.bytes.of_str(kit.reason(code))))
+        return if code == 2 { 127 } else { 126 }
+    }
+    if time > 0 { j.due = now() + time }
+    let status: [i32; 1] = [0]
+    loop {
+        try { if kit.Sys.waitpid(j.child, mut status, 1)? != 0 { break } } catch { std.os.Errno { .. } => {
+            kit.complain(b"error waiting for command")
+            return FAILED
+        } }
+        let got: u64 = 0
+        let left: [i64; 2] = [0; 2]
+        let here = if j.due > 0 { now() } else { 0 }
+        if j.due > here {
+            left[0] = ((j.due - here) / 1000000000).to_i64()
+            left[1] = ((j.due - here) % 1000000000).to_i64()
+        }
+        try { got = kit.Sys.sigtimedwait(128, [j.awaited], 0, if j.due > 0 { .Some(left) } else { .None }, 8)?.to_u64() } catch { std.os.Errno { code } => { if code == 11 { got = ALARM } } }
+        if got != 0 && got != CHILD { j.act(got, name) }
+    }
+    let ended = (status[0] & 127).to_u64()
+    if ended == 0 { return if j.late && !j.keeps_status { TIMED_OUT } else { (status[0] >> 8) & 255 } }
+    if status[0] & 128 != 0 { kit.complain(b"the monitored command dumped core") }
+    if !j.late {
+        // Ends the same way, but without a file about it.
+        let _ = try kit.Sys.prctl(4, 0)
+        kit.set_ignored(ended, false)
+        let _ = kit.block_signals(0)
+        let _ = try kit.Sys.kill(parent, ended.to_i32())
+    }
+    if j.late && !j.keeps_status && ended != KILL { TIMED_OUT } else { 128 + ended.to_i32() }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys } {
+        let args = kit.Args.load()
+        kit.finish(run(args.text()).to_u8())
+        0
+    }
+}

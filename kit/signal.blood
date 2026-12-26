@@ -1,0 +1,99 @@
+/// Signals and their names.
+namespace kit
+
+const SIGNAL_NAMES: [str; 32] = ["0", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "POLL", "PWR", "SYS"]
+/// The first signal that programs can use as they like, and the last one. The two before it belong to the C library.
+const FIRST_FREE: u64 = 34
+const LAST: u64 = 64
+
+/// The signal that `text` names or numbers: `TERM`, `sigterm`, `15`, `RTMIN+2`, or the exit status of something that it ended.
+pub fn read_signal(text: [u8]) -> Option<u64> {
+    let word: [u8; 16] = [0; 16]
+    if text.is_empty() || text.len() > 15 { return .None }
+    for k in 0..text.len() { word[k] = if text[k] >= 'a' && text[k] <= 'z' { text[k] - 32 } else { text[k] } }
+    let d = word[..text.len()]
+    if d.len() > 3 && d[0] == 'S' && d[1] == 'I' && d[2] == 'G' { d = d[3..] }
+    if d[0] >= '0' && d[0] <= '9' {
+        let n: u64 = 0
+        for c in d {
+            if c < '0' || c > '9' || n > 200000000 { return .None }
+            n = n * 10 + (c - '0').to_u64()
+        }
+        n &= 127
+        return if n <= LAST { .Some(n) } else { .None }
+    }
+    for k in 1..32u64 { if std.bytes.of_str(SIGNAL_NAMES[k]).view_of() == d { return .Some(k) } }
+    if d == b"EXIT"[..] { return .Some(0) }
+    if d == b"IOT"[..] { return .Some(6) }
+    if d == b"CLD"[..] { return .Some(17) }
+    if d == b"IO"[..] { return .Some(29) }
+    let up = std.bytes.starts_with(d, b"RTMIN")
+    if !up && !std.bytes.starts_with(d, b"RTMAX") { return .None }
+    // How far it is from there, as C reads a number.
+    let at: u64 = 5
+    while at < d.len() && d[at] == ' ' { at += 1 }
+    let below = at < d.len() && d[at] == '-'
+    if at < d.len() && (d[at] == '-' || d[at] == '+') { at += 1 }
+    if at == d.len() && d.len() > 5 { return .None }
+    let n: u64 = 0
+    for c in d[at..] {
+        if c < '0' || c > '9' || n > 1000 { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n > LAST - FIRST_FREE || (n > 0 && below == up) { return .None }
+    .Some(if up { FIRST_FREE + n } else { LAST - n })
+}
+
+/// Writes the name of signal `n`, or its number if it has none.
+pub fn push_signal(mut out: std.bytes.Bytes, n: u64) {
+    if n < 32 { return out.push_str(SIGNAL_NAMES[n]) }
+    if n < FIRST_FREE || n > LAST { return out.push_u64(n) }
+    let up = n < FIRST_FREE + 16
+    out.push_str(if up { "RTMIN" } else { "RTMAX" })
+    let far = if up { n - FIRST_FREE } else { LAST - n }
+    if far > 0 {
+        out.push_byte(if up { '+' } else { '-' })
+        out.push_u64(far)
+    }
+}
+
+/// Whether signal `n` is ignored.
+pub fn is_ignored(n: u64) -> bool needs { Sys } {
+    let old: [u64; 4] = [0; 4]
+    let _ = try Sys.sigaction(13, n.to_i64(), .None, mut old, 8)
+    old[0] == 1
+}
+
+/// Lets signal `n` be ignored, or do what it usually does.
+pub fn set_ignored(n: u64, ignored: bool) needs { Sys } {
+    let new: [u64; 4] = [0; 4]
+    if ignored { new[0] = 1 }
+    let old: [u64; 4] = [0; 4]
+    let _ = try Sys.sigaction(13, n.to_i64(), .Some(new), mut old, 8)
+}
+
+/// Blocks the signals in `set`, one bit each from signal 1 on, and no others. Returns those that were.
+pub fn block_signals(set: u64) -> u64 needs { Sys } {
+    let old: [u64; 1] = [0]
+    let new: [u64; 1] = [set]
+    let _ = try Sys.sigprocmask(14, 2, .Some(new), mut old, 8)
+    old[0]
+}
+
+test "signals by name" {
+    assert read_signal(b"TERM") == Option<u64>.Some(15)
+    assert read_signal(b"sigkill") == Option<u64>.Some(9)
+    assert read_signal(b"SIG9") == Option<u64>.Some(9)
+    assert read_signal(b"137") == Option<u64>.Some(9)
+    assert read_signal(b"RTMIN+30") == Option<u64>.Some(64)
+    assert read_signal(b"RTMAX-1") == Option<u64>.Some(63)
+    assert read_signal(b"RTMIN-1").is_none()
+    assert read_signal(b"RTMIN+").is_none()
+    assert read_signal(b"65").is_none()
+    assert read_signal(b"SIG").is_none()
+    let out = std.bytes.Bytes.new()
+    push_signal(mut out, 50)
+    push_signal(mut out, 34)
+    push_signal(mut out, 32)
+    assert out.view_of() == b"RTMAX-14RTMIN32"[..]
+}

@@ -50,6 +50,24 @@ pub shareable extern service Sys {
     fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
     fn fchown(fd: i32, user: u32, group: u32) -> i32 fails { std.os.Errno } = "fchown";
     fn geteuid() -> u32 = "geteuid";
+    /// Copies a text of the C library, cut off at `size` bytes with its NUL. Returns its whole length.
+    fn strlcpy(@ptr mut into: [u8], from: std.ffi.Ptr<u8>, size: u64) -> u64 = "strlcpy";
+    fn getppid() -> i32 = "getppid";
+    fn getpgrp() -> i32 = "getpgrp";
+    fn setpgid(pid: i32, group: i32) -> i32 fails { std.os.Errno } = "setpgid";
+    fn fork() -> i32 fails { std.os.Errno } = "fork";
+    /// `words` are the addresses of the arguments, with 0 at the end.
+    fn execv(@ptr path: [u8], @ptr words: [u64]) -> i32 fails { std.os.Errno } = "execv";
+    fn waitpid(pid: i32, @ptr mut status: [i32], flags: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn prctl(what: i32, value: u64) -> i32 fails { std.os.Errno } = "prctl";
+    /// Where the first `c` in `text` is: with the first character of a text, its address.
+    fn strchr(@ptr text: [u8], c: i32) -> Option<std.ffi.Ptr<u8>> = "strchr";
+    /// `struct sigaction` of the kernel: the handler (0 the usual, 1 ignore), flags, restorer and mask. System call 13.
+    fn sigaction(number: i64, signal: i64, @ptr new: Option<[u64]>, @ptr mut old: [u64], size: i64) -> i64 fails { std.os.Errno } = "syscall";
+    /// Replaces the set of blocked signals if `how` is 2. System call 14.
+    fn sigprocmask(number: i64, how: i64, @ptr set: Option<[u64]>, @ptr mut old: [u64], size: i64) -> i64 fails { std.os.Errno } = "syscall";
+    /// Waits for one of the signals in `set`, no longer than `limit` in seconds and nanoseconds. System call 128.
+    fn sigtimedwait(number: i64, @ptr set: [u64], info: i64, @ptr limit: Option<[i64]>, size: i64) -> i64 fails { std.os.Errno } = "syscall";
     fn getpid() -> i32 = "getpid";
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
     /// Fills `into`, of 4096 bytes, with the path that `path` leads to once all links are followed.
@@ -82,6 +100,13 @@ priv fn terminated(path: [u8], mut into: [u8]) -> bool {
     let _ = std.slice.copy_bytes(mut into[0..path.len()], path)
     into[path.len()] = 0
     true
+}
+
+/// The value of the variable `name`, which has a NUL at its end, without touching the heap. Its length, or None if there is no such
+/// variable. What doesn't fit is missing.
+pub fn env_into(name: [u8], mut into: [u8]) -> Option<u64> needs { Sys } {
+    let .Some(p) = Sys.getenv(name) else { return .None }
+    .Some(Sys.strlcpy(mut into, p, into.len()))
 }
 
 /// Makes the folder `path`, without touching the heap.

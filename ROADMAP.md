@@ -24,6 +24,7 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 | `date` | correct, all options but `--debug`; not measured yet | | `--debug` |
 | `cp` | correct, not measured yet | | copy several folders at once |
 | `jq` | correct, not measured yet | | `NOTES.md` lists the few known differences; speed |
+| `timeout` | checks pass, not measured yet | | check core dump races and measure signal setup |
 
 ## What every tool can reuse
 

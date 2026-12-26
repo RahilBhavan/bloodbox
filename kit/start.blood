@@ -1,0 +1,86 @@
+/// Starting other programs.
+namespace kit
+
+const NOT_A_PROGRAM: i32 = 8
+const SHELL: str = "/bin/sh\0"
+
+/// Where `text` starts in memory. It has a NUL at its end.
+priv fn address(text: [u8]) -> u64 needs { Sys } { if Sys.strchr(text, text[0].to_i32()) is .Some(p) { p.raw() } else { 0 } }
+
+/// Goes on as another program, whose name and arguments are the words of `text` from `from` on, with a NUL after each. It is looked for
+/// in `PATH` if its name has no slash. Returns only if that fails, with the reason.
+pub fn become(text: [u8], from: u64) -> i32 needs { Sys } {
+    // One place is left free in front, for a shell.
+    let words: Few<u64> = Few.new(0)
+    words.push(0)
+    let at = from
+    while at < text.len() {
+        words.push(address(text[at..]))
+        at = std.bytes.find_byte(text, at, text.len(), 0) + 1
+    }
+    words.push(0)
+    let end = std.bytes.find_byte(text, from, text.len(), 0)
+    let name = text[from..end]
+    if name.is_empty() { return 2 }
+    if std.bytes.find_byte(name, 0, name.len(), '/') < name.len() { return become_file(text[from..end + 1], mut words) }
+    // Without `PATH`, there are two usual places.
+    let list: [u8; 16384] = [0; 16384]
+    let length = env_into(b"PATH\0", mut list) ?? 0
+    if length == 0 && !has_env(b"PATH\0") {
+        let usual = b"/bin:/usr/bin"
+        length = usual.len()
+        let _ = std.slice.copy_bytes(mut list[0..length], usual)
+    }
+    if length < list.len() { return search(list[..length], name, mut words) }
+    let long = std.bytes.Bytes.new()
+    long.resize(length + 1, 0)
+    let _ = env_into(b"PATH\0", mut long.slice_mut(0, length + 1))
+    search(long.view_of()[..length], name, mut words)
+}
+
+/// Never search a truncated directory when PATH exceeds the stack buffer.
+priv fn search(list: [u8], name: [u8], mut words: Few<u64>) -> i32 needs { Sys } {
+    let length = list.len()
+    let path: [u8; 4096] = [0; 4096]
+    let place: u64 = 0
+    let size: u64 = 0
+    let denied = false
+    loop {
+        // One folder of the list, or the current one if it is empty.
+        size = 0
+        let c: u8 = 0
+        loop {
+            c = if place < length { list[place] } else { 0 }
+            place += 1
+            if c == ':' || c == 0 { break }
+            if size < 4095 { path[size] = c }
+            size += 1
+        }
+        if size > 0 {
+            if size < 4095 { path[size] = '/' }
+            size += 1
+        }
+        if size + name.len() < 4096 {
+            let _ = std.slice.copy_bytes(mut path[size..size + name.len()], name)
+            path[size + name.len()] = 0
+            let code = become_file(path[..size + name.len() + 1], mut words)
+            if code == 13 { denied = true } else if code != 2 && code != 20 { return code }
+        }
+        if c == 0 { return if denied { 13 } else { 2 } }
+    }
+    2
+}
+
+/// Goes on as the program in the file `path`, which has a NUL at its end. A file without a sign of what it is, is for the shell.
+priv fn become_file(path: [u8], mut words: Few<u64>) -> i32 needs { Sys } {
+    let code = 0i32
+    try { let _ = Sys.execv(path, words.all()[1..])? } catch { std.os.Errno { code: c } => { code = c } }
+    if code != NOT_A_PROGRAM { return code }
+    let old = words.at(1)
+    let shell = std.bytes.of_str(SHELL)
+    words.put(0, address(shell))
+    words.put(1, address(path))
+    try { let _ = Sys.execv(shell, words.all())? } catch { std.os.Errno { code: c } => { code = c } }
+    words.put(1, old)
+    code
+}
