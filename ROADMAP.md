@@ -32,7 +32,7 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 | `sha256sum` | checksum and verification checks pass, unmeasured | | measure digest and input time separately |
 | `ps` | isolated checks pass, coverage open, unmeasured | | compare busy processes and defer account lookups |
 | `sleep` | duration and elapsed-time checks pass, unmeasured | | measure zero waits against the launch floor |
-| `awk` | interpreter checks pass, coverage open, unmeasured | | cover array parameters and measure field splitting |
+| `awk` | interpreter checks pass, coverage open, unmeasured | | check separator edge cases and measure field splitting |
 
 ## What every tool can reuse
 

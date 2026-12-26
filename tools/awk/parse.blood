@@ -71,6 +71,7 @@ struct Program {
     values: Vec<Value> = []
     rules: Vec<Rule> = []
     functions: Vec<Function> = []
+    locals: Vec<u64> = []
     op: u8 = 0
     line: u64 = 1
     printing: bool = false
@@ -267,6 +268,9 @@ fn Program.prefix(mut p: Program, src: [u8]) -> u64 needs { kit.Io } {
             return p.node(Node { op: GETLINE, a: dest, b: file })
         }
         let name = p.intern(word)
+        for id in p.locals {
+            if p.names[id].view_of()[1..] == word { name = id }
+        }
         if p.eat(src, '[') {
             let key = p.list(src)
             p.expect(src, ']')
@@ -439,13 +443,18 @@ fn Program.compile(mut p: Program, src: [u8]) needs { kit.Io } {
             p.expect(src, '(')
             let params: Vec<u64> = []
             while p.op == ID {
-                params.push(p.intern(src[p.start..p.at]))
+                // A leading space keeps parameter slots out of the global name lookup.
+                let id = p.names.len()
+                params.push(id)
+                p.locals.push(id)
+                p.names.push(kit.phrase_plain(" ", src[p.start..p.at]))
                 p.scan(src)
                 if !p.eat(src, ',') { break }
             }
             p.expect(src, ')')
             p.lines(src)
             let body = p.block(src)
+            p.locals.clear()
             p.functions.push(Function { name, params, body })
             p.sep(src)
             continue

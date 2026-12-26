@@ -31,8 +31,9 @@ fn Run.place(mut r: Run, p: Program, k: u64) -> Place needs { Effects } {
     if n.op == ID { return Place { kind: ID, index: n.a } }
     if n.op == ARRAY {
         let key = r.key(p, n.b)
-        let item = r.arrays[n.a].enter(key)
-        return Place { kind: ARRAY, index: n.a, item }
+        let array = r.array_ids[n.a]
+        let item = r.arrays[array].enter(key)
+        return Place { kind: ARRAY, index: array, item }
     }
     if n.op == '$' {
         let field = r.eval(p, n.a).number().to_i64()
@@ -125,7 +126,7 @@ fn Run.eval(mut r: Run, p: Program, k: u64) -> Value needs { Effects } {
         }
         IN => {
             let key = r.eval(p, n.a).text()
-            boolean(r.arrays[p.nodes[n.b].a].lookup(key).is_some())
+            boolean(r.arrays[r.array_ids[p.nodes[n.b].a]].lookup(key).is_some())
         }
         ',' => Value { kind: STRING, data: r.key(p, n.a) },
         CAT => {
@@ -197,7 +198,7 @@ fn Run.exec(mut r: Run, p: Program, k: u64) -> u8 needs { Effects } {
             }
         }
         EACH => {
-            let array = p.nodes[n.b].a
+            let array = r.array_ids[p.nodes[n.b].a]
             let keys: Vec<Value> = []
             for entry in r.arrays[array].entries { if entry.present { keys.push(input(entry.key)) } }
             let loc = r.place(p, n.a)
@@ -219,14 +220,16 @@ fn Run.exec(mut r: Run, p: Program, k: u64) -> u8 needs { Effects } {
         }
         DELETE => {
             let item = p.nodes[n.a]
-            if item.op == ID { r.arrays[item.a] = Array {} }
+            if item.op != ID && item.op != ARRAY { stop(b"invalid delete target", 1) }
+            let array = r.array_ids[item.a]
+            if item.op == ID { r.arrays[array] = Array {} }
             else if item.op == ARRAY {
                 let key = r.key(p, item.b)
-                if r.arrays[item.a].lookup(key) is .Some(i) {
-                    r.arrays[item.a].entries[i].present = false
-                    r.arrays[item.a].count -= 1
+                if r.arrays[array].lookup(key) is .Some(i) {
+                    r.arrays[array].entries[i].present = false
+                    r.arrays[array].count -= 1
                 }
-            } else { stop(b"invalid delete target", 1) }
+            }
         }
         PRINT | FORMAT => {
             let output = std.bytes.Bytes.new()

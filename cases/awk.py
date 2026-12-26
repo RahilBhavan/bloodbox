@@ -171,3 +171,17 @@ CHECKS += [
     ['-k','BEGIN{getline < "quoted.csv";print NF,$2}'],
     ['-b','--csv','-v','OFS=:', '-e','{print FNR,NF,$1}', 'empty.txt','quoted.csv','rows'],
 ]
+
+CHECKS += [
+    ['function add(a,k){a[k]++} {add(count,$1)} END{print count["pear"],length(count)}','sales'],
+    ['function fill(a){split("a b c",a)} BEGIN{fill(t);print length(t),t[2]}'],
+    ['function drop(a,k){delete a[k];return k in a} BEGIN{z[1]=5;print drop(z,1),length(z)}'],
+    ['function clear(a){delete a} BEGIN{z[1]=5;clear(z);print length(z)}'],
+    ['function copy(a,b){for(k in a)b[k]=a[k]} BEGIN{x[3]=7;x[2]=4;copy(x,y);print y[2],y[3]}'],
+    ['function inc(a,b){a[1]++;b[1]++;return a[1]} BEGIN{print inc(z,z),z[1]}'],
+    ['function f(a,n){if(n>0)f(a,n-1);a[n]=n*2} BEGIN{f(t,5);print length(t),t[3]}'],
+    ['function g(){return x} function f(x){return g()+x} BEGIN{x=9;print f(2),x}'],
+    ['function f(n, a){a[n]=n;if(n>0)f(n-1);print n,length(a),a[n]} BEGIN{f(4)}'],
+    ['function f(x,y){x=4;y=5} BEGIN{x=8;y=9;f(x,y);print x,y}'],
+    ['function f(x,y){print x,y} BEGIN{i=1;f(i,i++);print i}'],
+]

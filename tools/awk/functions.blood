@@ -48,17 +48,35 @@ fn Run.user_call(mut r: Run, p: Program, n: Node) -> Value needs { Effects } {
         if r.depth > 128 { stop(b"fatal: function call nesting too deep", 2) }
         let args: Vec<Value> = []
         let saved: Vec<Value> = []
+        let refs: Vec<u64> = []
+        let previous: Vec<u64> = []
+        let base = r.arrays.len()
         let k = n.b
-        for id in f.params {
+        // Resolve all arguments in the caller before binding any parameters.
+        for _ in f.params {
             args.push(r.eval(p, k))
+            if p.nodes[k].op == ID { refs.push(r.array_ids[p.nodes[k].a]) }
+            else {
+                refs.push(r.arrays.len())
+                r.arrays.push(Array {})
+            }
             k = p.nodes[k].next
-            saved.push(r.vars[id].clone())
         }
-        for i in 0..f.params.len() { r.vars[f.params[i]] = args[i].clone() }
+        for i in 0..f.params.len() {
+            let id = f.params[i]
+            saved.push(r.vars[id].clone())
+            previous.push(r.array_ids[id])
+            r.vars[id] = args[i].clone()
+            r.array_ids[id] = refs[i]
+        }
         r.depth += 1
         let flow = r.exec(p, f.body)
         r.depth -= 1
-        for i in 0..f.params.len() { r.vars[f.params[i]] = saved[i].clone() }
+        for i in 0..f.params.len() {
+            r.vars[f.params[i]] = saved[i].clone()
+            r.array_ids[f.params[i]] = previous[i]
+        }
+        r.arrays.truncate(base)
         if flow == RETURN { return r.result.clone() }
         r.flow = flow
         return Value {}
@@ -91,8 +109,8 @@ fn Run.call(mut r: Run, p: Program, n: Node) -> Value needs { Effects } {
         return num(-1.0)
     }
     if word == b"length"[..] {
-        if p.nodes[a].op == ID && !r.arrays[p.nodes[a].a].slots.is_empty() {
-            return num(r.arrays[p.nodes[a].a].count.to_f64())
+        if p.nodes[a].op == ID && !r.arrays[r.array_ids[p.nodes[a].a]].slots.is_empty() {
+            return num(r.arrays[r.array_ids[p.nodes[a].a]].count.to_f64())
         }
         return num(v.text().len().to_f64())
     }
@@ -143,7 +161,7 @@ fn Run.call(mut r: Run, p: Program, n: Node) -> Value needs { Effects } {
     }
     if word == b"split"[..] {
         if p.nodes[b].op != ID { stop(b"split requires an array", 1) }
-        let array = p.nodes[b].a
+        let array = r.array_ids[p.nodes[b].a]
         let regex = p.nodes[c].op == REGEX
         let fs = if c == 0 { r.vars[FS].text() } else if regex { p.values[p.nodes[c].a].text() } else { r.eval(p, c).text() }
         let fields: Vec<Value> = []

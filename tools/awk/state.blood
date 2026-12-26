@@ -100,6 +100,7 @@ struct Run {
     warned_rs: bool = false
     vars: Vec<Value> = []
     arrays: Vec<Array> = []
+    array_ids: Vec<u64> = []
     fields: Vec<Value> = []
     ranges: Vec<bool> = []
     patterns: Vec<Pattern> = []
@@ -121,6 +122,7 @@ fn Run.new(p: Program) -> Run {
     let r = Run { out: Output {} }
     for _ in p.names {
         r.vars.push(Value {})
+        r.array_ids.push(r.arrays.len())
         r.arrays.push(Array {})
     }
     for _ in p.rules { r.ranges.push(false) }
