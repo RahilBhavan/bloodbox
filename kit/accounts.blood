@@ -1,0 +1,57 @@
+namespace kit
+
+pub fn natural(d: [u8]) -> Option<u64> {
+    if d.is_empty() { return .None }
+    let n: u64 = 0
+    for c in d {
+        if c < '0' || c > '9' { return .None }
+        let v = (c - '0').to_u64()
+        if n > (std.u64.MAX - v) / 10 { return .None }
+        n = n * 10 + v
+    }
+    .Some(n)
+}
+
+pub fn read_table(path: [u8]) -> std.bytes.Bytes needs { Io } {
+    let b = std.bytes.Bytes.new()
+    try {
+        let fd = open(path, 0x80000)?
+        defer { Sys.close(fd) }
+        loop {
+            let old = b.len()
+            b.resize(old + 8192, 0)
+            let got = read(fd, mut b.slice_mut(old, old + 8192))?
+            b.truncate(old + got)
+            if got == 0 { break }
+        }
+    } catch { std.os.Errno { .. } => { b.clear() } }
+    b
+}
+
+/// Read the name and numeric ID fields of a local account or group entry.
+pub fn account(table: [u8], name: [u8], id: u64) -> Option<(Span, u64)> {
+    let at: u64 = 0
+    while at < table.len() {
+        let end = std.bytes.find_byte(table, at, table.len(), 10)
+        let a = std.bytes.find_byte(table, at, end, ':')
+        let b = std.bytes.find_byte(table, std.num.min(a + 1, end), end, ':')
+        if b < end {
+            let c = std.bytes.find_byte(table, b + 1, end, ':')
+            if natural(table[b + 1..c]) is .Some(value) {
+                if id == value || (!name.is_empty() && table[at..a] == name) {
+                    return .Some((Span { from: at, to: a }, value))
+                }
+            }
+        }
+        at = end + 1
+    }
+    .None
+}
+
+test "match a complete account name or numeric ID" {
+    let table = b"first:x:12:0:\nsecond:x:123:0:\n"
+    assert account(table, b"fir", std.u64.MAX).is_none()
+    assert account(table, b"first", std.u64.MAX).is_some()
+    assert account(table, b"", 123).is_some()
+    assert account(table, b"", 1).is_none()
+}

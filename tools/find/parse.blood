@@ -1,17 +1,5 @@
 namespace find
 
-fn natural(d: [u8]) -> Option<u64> {
-    if d.is_empty() { return .None }
-    let n: u64 = 0
-    for c in d {
-        if c < '0' || c > '9' { return .None }
-        let v = (c - '0').to_u64()
-        if n > (std.u64.MAX - v) / 10 { return .None }
-        n = n * 10 + v
-    }
-    .Some(n)
-}
-
 fn types(word: [u8], d: [u8]) -> u64 needs { kit.Io } {
     if d.is_empty() { die(message("Arguments to ", word, " should contain at least one letter")) }
     let bits: u64 = 0
@@ -74,7 +62,7 @@ fn Node.number(mut n: Node, word: [u8], d: [u8]) needs { kit.Io } {
             }
         }
     }
-    let .Some(value) = natural(d[from..end]) else {
+    let .Some(value) = kit.natural(d[from..end]) else {
         if n.kind == SIZE { die(message("Invalid argument `", d, "' to -size")) }
         if n.kind == AGE {
             let m = message("invalid argument `", d, "' to `")
@@ -171,11 +159,11 @@ fn Plan.primary(mut p: Plan, text: [u8], token: kit.Span) -> u64 needs { kit.Io 
         let user = d[1] == 'u'
         n.kind = if user { UID } else { GID }
         let arg = p.argument(d).of(text)
-        let table = if user { read_table(b"/etc/passwd") } else { read_table(b"/etc/group") }
-        if account(table, arg, std.u64.MAX) is .Some(pair) {
+        let table = if user { kit.read_table(b"/etc/passwd") } else { kit.read_table(b"/etc/group") }
+        if kit.account(table, arg, std.u64.MAX) is .Some(pair) {
             let (_, id) = pair
             n.left = id
-        } else if natural(arg) is .Some(id) { n.left = id }
+        } else if kit.natural(arg) is .Some(id) { n.left = id }
         else { die(kit.phrase_value(if user { "invalid user name or UID argument to -user: " } else { "invalid group name or GID argument to -group: " }, arg, "", b"")) }
     } else if d == b"-context"[..] { die(b"invalid predicate -context: SELinux is not enabled.") }
     else if d == b"-false"[..] { n.kind = NEVER }
@@ -232,7 +220,7 @@ fn Plan.primary(mut p: Plan, text: [u8], token: kit.Span) -> u64 needs { kit.Io 
                     else if arg == b"posix-basic"[..] || arg == b"emacs"[..] || arg == b"grep"[..] || arg == b"ed"[..] || arg == b"sed"[..] || arg == b"findutils-default"[..] { p.extended = false }
                     else { die(kit.phrase_value("Unknown regular expression type ", arg, "; valid types are 'findutils-default', 'awk', 'ed', 'egrep', 'emacs', 'gnu-awk', 'grep', 'posix-awk', 'posix-basic', 'posix-egrep', 'posix-extended', 'posix-minimal-basic', 'sed'.", b"")) }
                 } else {
-                    let .Some(level) = natural(arg) else {
+                    let .Some(level) = kit.natural(arg) else {
                         let m = message("Expected a positive decimal integer argument to ", d, ", but got ")
                         m.push_bytes(kit.quote_value(arg))
                         die(m)

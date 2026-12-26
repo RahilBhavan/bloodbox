@@ -223,7 +223,7 @@ fn run(text: [u8]) -> u8 needs { kit.Io } {
         } else if d.starts_with(b"-O") {
             if d.len() == 2 { die(b"The -O option must be immediately followed by a decimal integer") }
             if d[2] < '0' || d[2] > '9' { die(b"Please specify a decimal number immediately after -O") }
-            if natural(d[2..]).is_none() { die(message("Invalid optimisation level ", d[2..], "")) }
+            if kit.natural(d[2..]).is_none() { die(message("Invalid optimisation level ", d[2..], "")) }
         } else { break }
         p.at += 1
     }

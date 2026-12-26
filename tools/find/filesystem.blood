@@ -30,7 +30,7 @@ fn filesystem(table: [u8], dev: u64, mut out: std.bytes.Bytes) {
 
 fn Walk.fs(mut w: Walk, dev: u64, mut out: std.bytes.Bytes) needs { kit.Io } {
     if dev != w.device {
-        if w.mounts.is_empty() { w.mounts = read_table(b"/proc/self/mountinfo") }
+        if w.mounts.is_empty() { w.mounts = kit.read_table(b"/proc/self/mountinfo") }
         w.device = dev
         w.fsname.clear()
         filesystem(w.mounts, dev, mut w.fsname)

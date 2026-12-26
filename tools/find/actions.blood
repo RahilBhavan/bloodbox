@@ -170,13 +170,13 @@ fn Walk.show(mut w: Walk, n: Node, d: [u8], parent: i32, name: [u8], path: [u8],
         }
         let start = at
         while at < d.len() && d[at] >= '0' && d[at] <= '9' { at += 1 }
-        let width = natural(d[start..at]) ?? 0
+        let width = kit.natural(d[start..at]) ?? 0
         let limit = std.u64.MAX
         if at < d.len() && d[at] == '.' {
             at += 1
             let k = at
             while at < d.len() && d[at] >= '0' && d[at] <= '9' { at += 1 }
-            limit = natural(d[k..at]) ?? 0
+            limit = kit.natural(d[k..at]) ?? 0
         }
         if at >= d.len() || width > 2147483647 { die(b"invalid format width") }
         let code = d[at]
