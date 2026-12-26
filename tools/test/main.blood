@@ -1,0 +1,306 @@
+/// test [EXPRESSION] in the C locale. Supports string, integer, length, file, descriptor,
+/// identity and time comparisons, parentheses, !, -a and -o. All operands including --help
+/// and --version are expressions. The separate bracket command is not an alias here.
+namespace r#test
+
+struct Parser {
+    words: kit.Few<kit.Span>
+    at: u64 = 0
+}
+
+fn Parser.word(p: Parser, text: [u8], k: u64) -> [u8] from { text } {
+    if k < p.words.len() { p.words.at(k).of(text) } else { text[..0] }
+}
+
+fn error(before: str, value: [u8], after: str) -> bool needs { kit.Io } {
+    kit.complain(kit.phrase_value(before, value, after, b""))
+    kit.Sys.exit(2)
+    false
+}
+
+fn Parser.missing(p: Parser, text: [u8]) -> bool needs { kit.Io } {
+    error("missing argument after ", p.word(text, p.words.len() - 1), "")
+}
+
+fn short(d: [u8]) -> bool { d.len() == 2 && d[0] == '-' }
+
+fn op(d: [u8]) -> u8 {
+    let all = ["=", "==", "!=", "<", ">", "-eq", "-ne", "-lt", "-gt", "-le", "-ge", "-ef", "-nt", "-ot"]
+    for k in 0..all.len() { if d == std.bytes.of_str(all[k]).view_of() { return k.to_u8() + 1 } }
+    0
+}
+
+fn order(a: [u8], b: [u8]) -> i32 {
+    for k in 0..std.num.min(a.len(), b.len()) {
+        if a[k] != b[k] { return if a[k] < b[k] { -1 } else { 1 } }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+fn space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+/// Compare decimal strings directly. Leading zeroes and either sign are permitted.
+fn integer(d: [u8]) -> Option<(bool, kit.Span)> {
+    let k: u64 = 0
+    while k < d.len() && space(d[k]) { k += 1 }
+    let negative = k < d.len() && d[k] == '-'
+    if negative || (k < d.len() && d[k] == '+') { k += 1 }
+    let start = k
+    while k < d.len() && d[k] == '0' { k += 1 }
+    let from = k
+    while k < d.len() && d[k] >= '0' && d[k] <= '9' { k += 1 }
+    let to = k
+    while k < d.len() && space(d[k]) { k += 1 }
+    if k != d.len() || start == to { return .None }
+    .Some((negative && from < to, kit.Span { from, to }))
+}
+
+fn parsed(d: [u8]) -> (bool, kit.Span) needs { kit.Io } {
+    if integer(d) is .Some(v) { return v }
+    let _ = error("invalid integer ", d, "")
+    (false, kit.Span { from: 0, to: 0 })
+}
+
+fn numeric(a: [u8], b: [u8]) -> i32 needs { kit.Io } {
+    let x = parsed(a)
+    let y = parsed(b)
+    compare_digits(a, x, b, y)
+}
+
+fn compare_digits(a: [u8], first: (bool, kit.Span), b: [u8], second: (bool, kit.Span)) -> i32 {
+    let (left, x) = first
+    let (right, y) = second
+    if left != right { return if left { -1 } else { 1 } }
+    let m = x.to - x.from
+    let n = y.to - y.from
+    let cmp = if m < n { -1i32 } else if m > n { 1i32 } else { order(x.of(a), y.of(b)) }
+    if left { 0 - cmp } else { cmp }
+}
+
+fn Parser.compare(mut p: Parser, text: [u8], code: u8, length: bool) -> bool needs { kit.Io } {
+    if length { p.at += 1 }
+    let a = p.word(text, p.at)
+    let operator = p.word(text, p.at + 1)
+    let b = p.word(text, p.at + 2)
+    p.at += 3
+    let other = b == b"-l"[..] && p.at < p.words.len()
+    if other { p.at += 1 }
+    if code <= 5 {
+        let cmp = order(a, b)
+        return match code {
+            1 | 2 => cmp == 0,
+            3 => cmp != 0,
+            4 => cmp < 0,
+            _ => cmp > 0,
+        }
+    }
+    if code <= 11 {
+        let x = std.bytes.Bytes.new()
+        let y = std.bytes.Bytes.new()
+        if length { x.push_u64(a.len()) }
+        if other { y.push_u64(p.word(text, p.at - 1).len()) }
+        let cmp = numeric(if length { x.view_of() } else { a }, if other { y.view_of() } else { b })
+        return match code {
+            6 => cmp == 0,
+            7 => cmp != 0,
+            8 => cmp < 0,
+            9 => cmp > 0,
+            10 => cmp <= 0,
+            _ => cmp >= 0,
+        }
+    }
+    if length || other {
+        let msg = std.bytes.Bytes.new()
+        msg.push_bytes(operator)
+        msg.push_str(" does not accept -l")
+        kit.complain(msg)
+        kit.Sys.exit(2)
+        return false
+    }
+    let x = std.sys.CStat { words: [0; 18] }
+    let y = std.sys.CStat { words: [0; 18] }
+    let first = kit.stat(a, mut x)
+    let second = kit.stat(b, mut y)
+    if code == 12 { return first && second && x.words[0] == y.words[0] && x.words[1] == y.words[1] }
+    let m = (x.words[11], x.words[12])
+    let n = (y.words[11], y.words[12])
+    if code == 13 { first && (!second || m > n) } else { second && (!first || m < n) }
+}
+
+fn Parser.unary(mut p: Parser, text: [u8]) -> bool needs { kit.Io } {
+    let arg = p.word(text, p.at)
+    let letters = b"bcdefgGhkLNOprstSuwxnz"
+    if !short(arg) || std.bytes.find_byte(letters, 0, letters.len(), arg[1]) == letters.len() {
+        return error("", arg, ": unary operator expected")
+    }
+    if p.at + 1 >= p.words.len() { return p.missing(text) }
+    let code = arg[1]
+    let span = p.words.at(p.at + 1)
+    let value = span.of(text)
+    p.at += 2
+    if code == 'n' { return !value.is_empty() }
+    if code == 'z' { return value.is_empty() }
+    if code == 't' {
+        let (neg, digits) = parsed(value)
+        if neg || digits.to - digits.from > 10 { return false }
+        let fd: u64 = 0
+        for c in digits.of(value) { fd = fd * 10 + (c - '0').to_u64() }
+        return fd <= 2147483647 && kit.Sys.isatty(fd.to_i32()) == 1
+    }
+    let path = text[span.from..span.to + 1]
+    if code == 'r' || code == 'w' || code == 'x' {
+        let mode = if code == 'r' { 4i32 } else if code == 'w' { 2i32 } else { 1i32 }
+        return (try kit.Sys.faccessat(-100, path, mode, 512)).is_ok()
+    }
+    let st = std.sys.CStat { words: [0; 18] }
+    let link = code == 'h' || code == 'L'
+    if (try kit.Sys.fstatat(-100, path, mut st, if link { 256 } else { 0 })).is_err() { return false }
+    let mode = std.sys.stat_mode(st).to_u32()
+    let kind = mode & 0xf000
+    match code {
+        'e' => true,
+        'b' => kind == 0x6000,
+        'c' => kind == 0x2000,
+        'd' => kind == 0x4000,
+        'f' => kind == 0x8000,
+        'p' => kind == 0x1000,
+        'S' => kind == 0xc000,
+        'h' | 'L' => kind == 0xa000,
+        's' => std.sys.stat_size(st) > 0,
+        'g' => mode & 0o2000 != 0,
+        'u' => mode & 0o4000 != 0,
+        'k' => mode & 0o1000 != 0,
+        'O' => std.sys.stat_uid(st) == kit.Sys.geteuid(),
+        'G' => std.sys.stat_gid(st) == kit.Sys.getegid(),
+        'N' => (st.words[11], st.words[12]) > (st.words[9], st.words[10]),
+        _ => false,
+    }
+}
+
+fn Parser.term(mut p: Parser, text: [u8]) -> bool needs { kit.Io } {
+    let invert = false
+    while p.word(text, p.at) == b"!"[..] {
+        p.at += 1
+        invert = !invert
+    }
+    if p.at == p.words.len() { return p.missing(text) }
+    let first = p.word(text, p.at)
+    if first == b"("[..] {
+        p.at += 1
+        if p.at == p.words.len() { return p.missing(text) }
+        let count = p.words.len() - p.at
+        for n in 1..5u64 {
+            if p.word(text, p.at + n) == b")"[..] {
+                count = n
+                break
+            }
+        }
+        let result = p.expression(text, count)
+        if p.at == p.words.len() {
+            kit.complain(b"')' expected")
+            kit.Sys.exit(2)
+            return false
+        }
+        if p.word(text, p.at) != b")"[..] { return error("')' expected, found ", p.word(text, p.at), "") }
+        p.at += 1
+        return result != invert
+    }
+    if p.at + 2 < p.words.len() {
+        let code = op(p.word(text, p.at + 1))
+        if first == b"-l"[..] && p.at + 3 < p.words.len() {
+            let next = op(p.word(text, p.at + 2))
+            if next != 0 { return p.compare(text, next, true) != invert }
+        }
+        if code != 0 { return p.compare(text, code, false) != invert }
+    }
+    if short(first) && first != b"-a"[..] && first != b"-o"[..] { return p.unary(text) != invert }
+    p.at += 1
+    !first.is_empty() != invert
+}
+
+/// A short expression is disambiguated by its argument count before normal precedence applies.
+fn Parser.expression(mut p: Parser, text: [u8], count: u64) -> bool needs { kit.Io } {
+    let first = p.word(text, p.at)
+    if count == 0 { return false }
+    if count == 1 {
+        p.at += 1
+        return !first.is_empty()
+    }
+    let second = p.word(text, p.at + 1)
+    if count == 3 {
+        let code = op(second)
+        if code != 0 { return p.compare(text, code, false) }
+    }
+    if count <= 4 && first == b"!"[..] {
+        p.at += 1
+        return !p.expression(text, count - 1)
+    }
+    if count == 4 && first == b"("[..] && p.word(text, p.at + 3) == b")"[..] {
+        p.at += 1
+        let value = p.expression(text, 2)
+        p.at += 1
+        return value
+    }
+    if count == 2 {
+        if short(first) { return p.unary(text) }
+        return p.missing(text)
+    }
+    if count == 3 {
+        if first == b"("[..] && p.word(text, p.at + 2) == b")"[..] {
+            p.at += 3
+            return !second.is_empty()
+        }
+        if second != b"-a"[..] && second != b"-o"[..] { return error("", second, ": binary operator expected") }
+    }
+    let any = false
+    let group = p.term(text)
+    loop {
+        let next = p.word(text, p.at)
+        if next != b"-a"[..] && next != b"-o"[..] { break }
+        p.at += 1
+        // Parse both sides even when the first already determines the answer.
+        let right = p.term(text)
+        if next == b"-a"[..] { group = group && right }
+        else {
+            any = any || group
+            group = right
+        }
+    }
+    any || group
+}
+
+fn run(text: [u8]) -> u8 needs { kit.Io } {
+    let p = Parser { words: kit.Few.new(kit.Span { from: 0, to: 0 }) }
+    let at = std.bytes.find_byte(text, 0, text.len(), 0) + 1
+    while at < text.len() {
+        let to = std.bytes.find_byte(text, at, text.len(), 0)
+        p.words.push(kit.Span { from: at, to })
+        at = to + 1
+    }
+    let count = p.words.len()
+    let yes = p.expression(text, count)
+    if p.at < count { let _ = error("extra argument ", p.word(text, p.at), "") }
+    if yes { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys } {
+        let args = kit.Args.load()
+        kit.finish(run(args.text()))
+        0
+    }
+}
+
+test "integer comparisons ignore redundant signs and zeroes" {
+    assert integer(b"+").is_none()
+    assert integer(b"1 2").is_none()
+    for (a, b, want) in [("-000", "+0", 0i32), ("  +0012\t", "11", 1), ("-999999999999999999999", "-999999999999999999998", -1)] {
+        let .Some(x) = integer(a) else { assert false
+            return
+        }
+        let .Some(y) = integer(b) else { assert false
+            return
+        }
+        assert compare_digits(a, x, b, y) == want
+    }
+}

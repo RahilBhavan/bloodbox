@@ -53,6 +53,7 @@ pub shareable extern service Sys {
     fn clone(number: i64, fd: i64, request: i64, from: i64) -> i64 fails { std.os.Errno } = "syscall";
     fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
     fn fchown(fd: i32, user: u32, group: u32) -> i32 fails { std.os.Errno } = "fchown";
+    fn getegid() -> u32 = "getegid";
     fn geteuid() -> u32 = "geteuid";
     /// Copies a text of the C library, cut off at `size` bytes with its NUL. Returns its whole length.
     fn strlcpy(@ptr mut into: [u8], from: std.ffi.Ptr<u8>, size: u64) -> u64 = "strlcpy";

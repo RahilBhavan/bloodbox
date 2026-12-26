@@ -27,6 +27,7 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 | `timeout` | checks pass, not measured yet | | check core dump races and measure signal setup |
 | `printf` | C locale checks pass, not measured yet | | measure decimal conversion and small allocations |
 | `rm` | sandbox checks pass, not measured yet | | measure per-file metadata cost and check deep trees |
+| `test` | C locale checks pass, not measured yet | | separate expression parsing from file metadata costs |
 
 ## What every tool can reuse
 
