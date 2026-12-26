@@ -1,0 +1,207 @@
+namespace awk
+
+// Unset values compare as both zero and the empty string. A numeric input
+// field keeps its original spelling until an arithmetic operation uses it.
+const UNSET: u8 = 0
+const NUMBER: u8 = 1
+const STRING: u8 = 2
+const NUMSTR: u8 = 3
+
+struct Value {
+    kind: u8 = UNSET
+    n: f64 = 0.0
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn num(n: f64) -> Value { Value { kind: NUMBER, n } }
+fn boolean(x: bool) -> Value { num(if x { 1.0 } else { 0.0 }) }
+fn string(d: [u8]) -> Value { Value { kind: STRING, data: kit.phrase_plain("", d) } }
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn letter(c: u8) -> bool { c == '_' || ((c | 32) >= 'a' && (c | 32) <= 'z') }
+fn space(c: u8) -> bool { c == 32 || c == 9 || c == 10 }
+fn white(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+fn decimal_end(d: [u8], start: u64) -> u64 {
+    let k = start
+    while k < d.len() && digit(d[k]) { k += 1 }
+    if k < d.len() && d[k] == '.' {
+        k += 1
+        while k < d.len() && digit(d[k]) { k += 1 }
+        if k == start + 1 { return start }
+    }
+    if k == start { return start }
+    if k < d.len() && (d[k] | 32) == 'e' {
+        let e = k
+        k += 1
+        if k < d.len() && (d[k] == '+' || d[k] == '-') { k += 1 }
+        if k == d.len() || !digit(d[k]) { return e }
+        while k < d.len() && digit(d[k]) { k += 1 }
+    }
+    k
+}
+
+fn parse_num(d: [u8]) -> (f64, bool) {
+    let k: u64 = 0
+    while k < d.len() && white(d[k]) { k += 1 }
+    let minus = k < d.len() && d[k] == '-'
+    if minus || (k < d.len() && d[k] == '+') { k += 1 }
+    let end = decimal_end(d, k)
+    if end == k { return (0.0, false) }
+    let x = if kit.natural(d[k..end]) is .Some(v) { v.to_f64() } else { (try std.num.parse_f64_bytes(d[k..end])).unwrap_or(0.0) }
+    k = end
+    while k < d.len() && white(d[k]) { k += 1 }
+    (if minus { 0.0 - x } else { x }, k == d.len())
+}
+
+fn input(d: [u8]) -> Value {
+    let (n, numeric) = parse_num(d)
+    Value { kind: if numeric { NUMSTR } else { STRING }, n, data: kit.phrase_plain("", d) }
+}
+
+fn Value.number(v: Value) -> f64 {
+    if v.kind != STRING { return v.n }
+    let (n, _) = parse_num(v.data)
+    n
+}
+
+fn Value.yes(v: Value) -> bool { if v.kind == STRING { !v.data.is_empty() } else { v.n != 0.0 } }
+
+fn decimal(mut b: std.bytes.Bytes, x: f64, kind: u8, precision: u64, alternate: bool) {
+    let bits = x.to_bits()
+    let exponent = ((bits >> 52) & 2047).to_i64()
+    if exponent == 2047 {
+        if std.f64.is_nan(x) { b.push_str("nan") } else { b.push_str("inf") }
+        return
+    }
+    let fraction = bits & 0xfffffffffffff
+    let mantissa = if exponent == 0 { fraction } else { fraction | 0x10000000000000 }
+    kit.decimal_text(mut b, kind, precision, alternate, mantissa, std.num.max(1i64, exponent) - 1075)
+}
+
+fn Value.text(v: Value) -> std.bytes.Bytes {
+    if v.kind != NUMBER { return v.data.clone() }
+    let b = std.bytes.Bytes.new()
+    if v.n.abs() < 9223372036854775808.0 && v.n.to_i64().to_f64() == v.n { b.push_i64(v.n.to_i64()) }
+    else {
+        if v.n < 0.0 { b.push_byte('-') }
+        let whole = v.n.abs() >= 9223372036854775808.0
+        decimal(mut b, v.n.abs(), if whole { 'f' } else { 'g' }, if whole { 0 } else { 6 }, false)
+    }
+    b
+}
+
+fn bytes_order(a: [u8], b: [u8]) -> i32 {
+    for k in 0..std.num.min(a.len(), b.len()) {
+        if a[k] != b[k] { return if a[k] < b[k] { -1 } else { 1 } }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+fn compare(a: Value, b: Value) -> i32 {
+    if a.kind == STRING || b.kind == STRING { return bytes_order(a.text(), b.text()) }
+    if a.n < b.n { -1 } else if a.n > b.n { 1 } else { 0 }
+}
+
+fn unescape(d: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        i += 1
+        if c != 92 || i == d.len() { b.push_byte(c)
+            continue
+        }
+        c = d[i]
+        i += 1
+        if c == 10 { continue }
+        if (c >= '0' && c <= '7') || c == 'x' {
+            let hex = c == 'x'
+            if !hex { i -= 1 }
+            let limit = std.num.min(d.len(), i + (if hex { 2 } else { 3 }))
+            let n: u64 = 0
+            while i < limit {
+                let v = if digit(d[i]) { d[i] - '0' } else if (d[i] | 32) >= 'a' && (d[i] | 32) <= 'f' { (d[i] | 32) - 'a' + 10 } else { break }
+                if !hex && v >= 8 { break }
+                n = n * (if hex { 16 } else { 8 }) + v.to_u64()
+                i += 1
+            }
+            b.push_byte((n & 255).to_u8())
+        } else {
+            b.push_byte(match c {
+                't' => 9, 'n' => 10, 'r' => 13, 'b' => 8, 'a' => 7, 'f' => 12, 'v' => 11, _ => c,
+            })
+        }
+    }
+    b
+}
+
+test "numeric strings preserve spelling and compare numerically" {
+    let v = input(b"001.50")
+    assert compare(v, num(1.5)) == 0
+    assert v.text().view_of() == b"001.50"[..]
+    assert !input(b"0").yes() && string(b"0").yes()
+    assert input(b"01xy").kind != NUMSTR
+}
+
+fn hex_value(c: u8) -> u8 {
+    if digit(c) { return c - '0' }
+    if (c | 32) >= 'a' && (c | 32) <= 'f' { return (c | 32) - 'a' + 10 }
+    16
+}
+
+fn constant(d: [u8]) -> f64 {
+    if d.len() > 1 && d[0] == '0' {
+        let hex = (d[1] | 32) == 'x'
+        let radix: u8 = if hex { 16 } else { 8 }
+        let start: u64 = if hex { 2 } else { 1 }
+        let n: f64 = 0.0
+        let valid = true
+        for c in d[start..] {
+            let v = hex_value(c)
+            if v >= radix { valid = false
+                break
+            }
+            n = n * radix.to_f64() + v.to_f64()
+        }
+        if valid { return n }
+    }
+    let (v, _) = parse_num(d)
+    v
+}
+
+fn location(line: u64) -> std.bytes.Bytes {
+    let msg = std.bytes.Bytes.new()
+    if line != 0 {
+        msg.push_str("cmd. line:")
+        msg.push_u64(line)
+        msg.push_str(": ")
+    }
+    msg
+}
+
+fn Run.fatal(mut r: Run, why: [u8]) needs { kit.Io } {
+    r.out.flush()
+    let m = location(r.line)
+    if r.vars[FNR].number() > 0.0 {
+        m.push_str("(FILENAME=")
+        m.push_bytes(r.vars[FILENAME].text())
+        m.push_str(" FNR=")
+        m.push_bytes(r.vars[FNR].text())
+        m.push_str(") ")
+    }
+    m.push_str("fatal: ")
+    m.push_bytes(why)
+    stop(m, 2)
+}
+
+fn Run.convert(r: Run, v: Value, mode: u64) -> std.bytes.Bytes {
+    if v.kind != NUMBER || std.f64.floor(v.n) == v.n { return v.text() }
+    let d = r.vars[mode].data.view_of()
+    if d.len() < 2 || d[0] != '%' || d == b"%.6g"[..] { return v.text() }
+    let code = d[d.len() - 1]
+    let precision = if d.len() > 2 && d[1] == '.' { kit.natural(d[2..d.len() - 1]) ?? 6 } else { 6u64 }
+    let b = std.bytes.Bytes.new()
+    if v.n < 0.0 { b.push_byte('-') }
+    decimal(mut b, v.n.abs(), code, std.num.min(precision, 1000000u64), false)
+    b
+}

@@ -1,0 +1,260 @@
+namespace awk
+
+pub shareable extern service Math {
+    fn pow(x: f64, y: f64) -> f64 = "pow";
+    fn fmod(x: f64, y: f64) -> f64 = "fmod";
+    fn sin(x: f64) -> f64 = "sin";
+    fn cos(x: f64) -> f64 = "cos";
+    fn atan2(x: f64, y: f64) -> f64 = "atan2";
+    fn log(x: f64) -> f64 = "log";
+    fn exp(x: f64) -> f64 = "exp";
+}
+
+bundle Effects = { kit.Io, Math }
+
+@derive(Copy)
+struct Place { kind: u8, index: u64, item: u64 = 0 }
+
+fn Run.key(mut r: Run, p: Program, first: u64) -> std.bytes.Bytes needs { Effects } {
+    let k = first
+    let key = std.bytes.Bytes.new()
+    while k != 0 {
+        if k != first { key.push_bytes(r.vars[SUBSEP].text()) }
+        key.push_bytes(r.eval(p, k).text())
+        k = p.nodes[k].next
+    }
+    key
+}
+
+fn Run.place(mut r: Run, p: Program, k: u64) -> Place needs { Effects } {
+    let n = p.nodes[k]
+    if n.op == ID { return Place { kind: ID, index: n.a } }
+    if n.op == ARRAY {
+        let key = r.key(p, n.b)
+        let item = r.arrays[n.a].enter(key)
+        return Place { kind: ARRAY, index: n.a, item }
+    }
+    if n.op == '$' {
+        let field = r.eval(p, n.a).number().to_i64()
+        if field < 0 {
+            let m = kit.phrase_plain("attempt to access field ", b"")
+            m.push_i64(field)
+            r.fatal(m)
+        }
+        return Place { kind: '$', index: field.to_u64() }
+    }
+    stop(b"invalid assignment target", 1)
+    Place { kind: ID, index: 0 }
+}
+
+fn Run.get(r: Run, loc: Place) -> Value {
+    if loc.kind == ID { return r.vars[loc.index].clone() }
+    if loc.kind == ARRAY { return r.arrays[loc.index].entries[loc.item].value.clone() }
+    if loc.index < r.fields.len() { return r.fields[loc.index].clone() }
+    string(b"")
+}
+
+fn Run.set(mut r: Run, loc: Place, move v: Value) needs { kit.Io } {
+    if loc.kind == ID {
+        if loc.index == NF {
+            let count = v.number().to_i64()
+            if count < 0 { r.fatal(b"NF set to negative value") }
+            r.resize(count.to_u64())
+            r.rebuild()
+        } else { r.vars[loc.index] = v }
+    } else if loc.kind == ARRAY {
+        r.arrays[loc.index].entries[loc.item].value = v
+    } else if loc.index == 0 { r.record(v.text()) }
+    else {
+        if loc.index >= r.fields.len() { r.resize(loc.index) }
+        r.fields[loc.index] = v
+        r.rebuild()
+    }
+}
+
+fn Run.arithmetic(mut r: Run, op: u8, a: f64, b: f64) -> Value needs { Effects } {
+    if b == 0.0 && (op == '/' || op == DIV || op == '%' || op == MOD) {
+        r.out.flush()
+        if op == '%' || op == MOD { r.fatal(b"division by zero attempted in `%'") }
+        r.fatal(b"division by zero attempted")
+    }
+    num(match op {
+        '+' | ADD => a + b,
+        '-' | SUB => a - b,
+        '*' | MUL => a * b,
+        '/' | DIV => a / b,
+        '%' | MOD => Math.fmod(a, b),
+        _ => Math.pow(a, b),
+    })
+}
+
+fn Run.regex(mut r: Run, p: Program, k: u64) -> u64 needs { Effects } {
+    let n = p.nodes[k]
+    if n.op == REGEX { return r.pattern(p.values[n.a].data) }
+    let d = r.eval(p, k).text()
+    r.pattern(d)
+}
+
+fn Run.eval(mut r: Run, p: Program, k: u64) -> Value needs { Effects } {
+    let n = p.nodes[k]
+    let op = n.op
+    match op {
+        0 => Value {},
+        LITERAL => p.values[n.a].clone(),
+        ID | ARRAY | '$' => {
+            let loc = r.place(p, k)
+            r.get(loc)
+        }
+        REGEX => {
+            let index = r.regex(p, k)
+            boolean(r.patterns[index].find(r.fields[0].data, 0).is_some())
+        }
+        CALL => r.call(p, n),
+        '!' => boolean(!r.eval(p, n.a).yes()),
+        NEG => num(0.0 - r.eval(p, n.a).number()),
+        POS => num(r.eval(p, n.a).number()),
+        AND => boolean(r.eval(p, n.a).yes() && r.eval(p, n.b).yes()),
+        OR => boolean(r.eval(p, n.a).yes() || r.eval(p, n.b).yes()),
+        '?' => if r.eval(p, n.a).yes() { r.eval(p, n.b) } else { r.eval(p, n.c) },
+        '~' | UNMATCH => {
+            let text = r.eval(p, n.a).text()
+            let index = r.regex(p, n.b)
+            boolean(r.patterns[index].find(text, 0).is_some() != (op == UNMATCH))
+        }
+        IN => {
+            let key = r.eval(p, n.a).text()
+            boolean(r.arrays[p.nodes[n.b].a].lookup(key).is_some())
+        }
+        ',' => Value { kind: STRING, data: r.key(p, n.a) },
+        CAT => {
+            let left = r.eval(p, n.a)
+            let right = r.eval(p, n.b)
+            let b = r.convert(left, CONVFMT)
+            b.push_bytes(r.convert(right, CONVFMT))
+            Value { kind: STRING, data: b }
+        }
+        INC | DEC | POST_INC | POST_DEC => {
+            let loc = r.place(p, n.a)
+            let old = r.get(loc).number()
+            let x = if op == INC || op == POST_INC { old + 1.0 } else { old - 1.0 }
+            r.set(loc, num(x))
+            num(if op == INC || op == DEC { x } else { old })
+        }
+        '=' | ADD | SUB | MUL | DIV | MOD | POWER => {
+            let value = r.eval(p, n.b)
+            let loc = r.place(p, n.a)
+            if op != '=' {
+                let left = r.get(loc).number()
+                value = r.arithmetic(op, left, value.number())
+            }
+            r.set(loc, value.clone())
+            value
+        }
+        '<' | '>' | EQ | NE | LE | GE => {
+            let left = r.eval(p, n.a)
+            let right = r.eval(p, n.b)
+            let order = compare(left, right)
+            boolean(match op {
+                '<' => order < 0, '>' => order > 0, EQ => order == 0, NE => order != 0,
+                LE => order <= 0, _ => order >= 0,
+            })
+        }
+        _ => {
+            let a = r.eval(p, n.a).number()
+            let b = r.eval(p, n.b).number()
+            r.arithmetic(op, a, b)
+        }
+    }
+}
+
+fn Run.exec(mut r: Run, p: Program, k: u64) -> u8 needs { Effects } {
+    let n = p.nodes[k]
+    r.line = n.line
+    match n.op {
+        BLOCK => {
+            let i = n.a
+            while i != 0 {
+                let flow = r.exec(p, i)
+                if flow != 0 { return flow }
+                i = p.nodes[i].next
+            }
+        }
+        BRANCH => {
+            if r.eval(p, n.a).yes() { return r.exec(p, n.b) }
+            if n.c != 0 { return r.exec(p, n.c) }
+        }
+        LOOP | DO => {
+            if n.a != 0 { let _ = r.eval(p, n.a) }
+            let first = true
+            while (first && n.op == DO) || n.b == 0 || r.eval(p, n.b).yes() {
+                first = false
+                let flow = r.exec(p, n.d)
+                if flow == BREAK { break }
+                if flow != 0 && flow != CONTINUE { return flow }
+                if n.c != 0 { let _ = r.eval(p, n.c) }
+            }
+        }
+        EACH => {
+            let array = p.nodes[n.b].a
+            let keys: Vec<Value> = []
+            for entry in r.arrays[array].entries { if entry.present { keys.push(input(entry.key)) } }
+            let loc = r.place(p, n.a)
+            for key in keys {
+                r.set(loc, key.clone())
+                let flow = r.exec(p, n.d)
+                if flow == BREAK { break }
+                if flow != 0 && flow != CONTINUE { return flow }
+            }
+        }
+        NEXT | NEXT_FILE | BREAK | CONTINUE => return n.op,
+        RETURN => {
+            r.result = r.eval(p, n.a)
+            return RETURN
+        }
+        EXIT => {
+            if n.a != 0 { r.status = (r.eval(p, n.a).number().to_i64() & 255).to_u8() }
+            return EXIT
+        }
+        DELETE => {
+            let item = p.nodes[n.a]
+            if item.op == ID { r.arrays[item.a] = Array {} }
+            else if item.op == ARRAY {
+                let key = r.key(p, item.b)
+                if r.arrays[item.a].lookup(key) is .Some(i) {
+                    r.arrays[item.a].entries[i].present = false
+                    r.arrays[item.a].count -= 1
+                }
+            } else { stop(b"invalid delete target", 1) }
+        }
+        PRINT => {
+            let i = n.a
+            if i == 0 { r.out.push(r.fields[0].data) }
+            while i != 0 {
+                let v = r.eval(p, i)
+                if i != n.a { r.out.push(r.vars[OFS].text()) }
+                let shown = r.convert(v, OFMT)
+                r.out.push(shown)
+                i = p.nodes[i].next
+            }
+            r.out.push(r.vars[ORS].text())
+        }
+        FORMAT => {
+            let b = r.format(p, n.a)
+            r.out.push(b)
+        }
+        _ => { let _ = r.eval(p, k) }
+    }
+    r.flow
+}
+
+fn Run.phase(mut r: Run, p: Program, phase: u8) -> u8 needs { Effects } {
+    for k in 0..p.rules.len() {
+        let rule = p.rules[k]
+        if rule.phase != phase { continue }
+        if rule.first != 0 && !r.ranges[k] && !r.eval(p, rule.first).yes() { continue }
+        if rule.last != 0 { r.ranges[k] = !r.eval(p, rule.last).yes() }
+        let flow = r.exec(p, rule.body)
+        if flow != 0 { return flow }
+    }
+    0
+}

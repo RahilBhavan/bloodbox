@@ -1,0 +1,119 @@
+namespace awk
+
+fn unsigned_digits(mut b: std.bytes.Bytes, x: u64, radix: u64, upper: bool) {
+    let digits = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" }
+    if x >= radix { unsigned_digits(mut b, x / radix, radix, upper) }
+    b.push_byte(digits[x % radix])
+}
+
+fn Run.format(mut r: Run, p: Program, first: u64) -> std.bytes.Bytes needs { Effects } {
+    let fmt = r.eval(p, first).text()
+    let d = fmt.view_of()
+    let k = p.nodes[first].next
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len() {
+        let ch = d[at]
+        at += 1
+        if ch != '%' || at == d.len() { out.push_byte(ch)
+            continue
+        }
+        if d[at] == '%' { out.push_byte('%')
+            at += 1
+            continue
+        }
+        let marker = at
+        let left = false
+        let zero = false
+        let plus = false
+        let blank = false
+        let alternate = false
+        while at < d.len() {
+            if d[at] == '-' { left = true }
+            else if d[at] == '0' { zero = true }
+            else if d[at] == '+' { plus = true }
+            else if d[at] == ' ' { blank = true }
+            else if d[at] == '#' { alternate = true }
+            else { break }
+            at += 1
+        }
+        let start = at
+        while at < d.len() && digit(d[at]) { at += 1 }
+        let width = kit.natural(d[start..at]) ?? 0
+        if at < d.len() && d[at] == '*' {
+            let amount = r.eval(p, k).number().to_i64()
+            if amount < 0 { left = true }
+            width = amount.to_f64().abs().to_u64()
+            k = p.nodes[k].next
+            at += 1
+        }
+        let precise = at < d.len() && d[at] == '.'
+        let precision: u64 = 6
+        if precise {
+            at += 1
+            start = at
+            while at < d.len() && digit(d[at]) { at += 1 }
+            precision = kit.natural(d[start..at]) ?? 0
+            if at < d.len() && d[at] == '*' {
+                precision = std.num.max(0i64, r.eval(p, k).number().to_i64()).to_u64()
+                at += 1
+                k = p.nodes[k].next
+            }
+        }
+        if at == d.len() || width > 10000000 || precision > 10000000 { stop(b"invalid printf format", 2) }
+        let code = d[at]
+        at += 1
+        if k == 0 {
+            let msg = kit.phrase_plain("not enough arguments to satisfy format string\n\t`", d)
+            msg.push_str("'\n\t")
+            for _ in 0..marker { msg.push_byte(' ') }
+            msg.push_str("^ ran out for this one")
+            r.fatal(msg)
+        }
+        let v = r.eval(p, k)
+        k = p.nodes[k].next
+        let field = std.bytes.Bytes.new()
+        let prefix = std.bytes.Bytes.new()
+        let pad: u64 = 0
+        if code == 's' {
+            let text = v.text()
+            field.push_bytes(text.view_range(0, if precise { std.num.min(precision, text.len()) } else { text.len() }))
+            zero = false
+        } else if code == 'c' {
+            if v.kind == STRING { field.push_byte(if v.data.is_empty() { 0 } else { v.data.byte(0) }) }
+            else { field.push_byte((v.number().to_i64() & 255).to_u8()) }
+            zero = false
+        } else {
+            let x = v.number()
+            let unsigned = code == 'o' || code == 'u' || (code | 32) == 'x'
+            if !unsigned {
+                if x < 0.0 { prefix.push_byte('-') }
+                else if plus { prefix.push_byte('+') }
+                else if blank { prefix.push_byte(' ') }
+            }
+            if unsigned || code == 'd' || code == 'i' {
+                let value = if unsigned { x.to_i64().to_u64() } else { x.abs().to_u64() }
+                let base: u64 = if code == 'o' { 8 } else if (code | 32) == 'x' { 16 } else { 10 }
+                if alternate && base != 10 && value != 0 {
+                    prefix.push_byte('0')
+                    if base == 16 { prefix.push_byte(code) }
+                }
+                if !precise || precision != 0 || value != 0 { unsigned_digits(mut field, value, base, code == 'X') }
+                if precise { zero = false
+                    pad = std.num.max(precision, field.len()) - field.len()
+                }
+            } else if (code | 32) == 'g' || (code | 32) == 'e' || (code | 32) == 'f' {
+                decimal(mut field, x.abs(), code, precision, alternate)
+            } else { stop(b"unsupported printf conversion", 2) }
+        }
+        let len = prefix.len() + field.len() + pad
+        let extra = std.num.max(len, width) - len
+        if !left && !zero { for _ in 0..extra { out.push_byte(32) } }
+        out.push_bytes(prefix)
+        if zero && !left { pad += extra }
+        for _ in 0..pad { out.push_byte('0') }
+        out.push_bytes(field)
+        if left { for _ in 0..extra { out.push_byte(32) } }
+    }
+    out
+}

@@ -1,0 +1,230 @@
+namespace awk
+
+const FS: u64 = 0
+const OFS: u64 = 1
+const RS: u64 = 2
+const ORS: u64 = 3
+const NF: u64 = 4
+const NR: u64 = 5
+const FNR: u64 = 6
+const FILENAME: u64 = 7
+const ARGIND: u64 = 8
+const ARGC: u64 = 9
+const ARGV: u64 = 10
+const RSTART: u64 = 11
+const RLENGTH: u64 = 12
+const SUBSEP: u64 = 13
+const RT: u64 = 14
+const IGNORECASE: u64 = 15
+const OFMT: u64 = 16
+const CONVFMT: u64 = 17
+
+fn Program.special(mut p: Program) {
+    for word in ["FS","OFS","RS","ORS","NF","NR","FNR","FILENAME","ARGIND","ARGC","ARGV","RSTART","RLENGTH","SUBSEP","RT","IGNORECASE","OFMT","CONVFMT"] {
+        let _ = p.intern(word)
+    }
+}
+
+struct Entry { key: std.bytes.Bytes, value: Value, present: bool = true }
+struct Array { entries: Vec<Entry> = [], slots: Vec<u64> = [], count: u64 = 0 }
+
+@overflow(wrap)
+fn hash(key: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for c in key { h = (h ^ c.to_u64()) * 1099511628211 }
+    h
+}
+
+fn Array.slot(a: Array, key: [u8]) -> u64 {
+    let mask = a.slots.len() - 1
+    let k = hash(key) & mask
+    while a.slots[k] != 0 && a.entries[a.slots[k] - 1].key.view_of() != key { k = (k + 1) & mask }
+    k
+}
+
+fn Array.lookup(a: Array, key: [u8]) -> Option<u64> {
+    if a.slots.is_empty() { return .None }
+    let index = a.slots[a.slot(key)]
+    if index == 0 || !a.entries[index - 1].present { .None } else { .Some(index - 1) }
+}
+
+fn Array.enter(mut a: Array, key: [u8]) -> u64 {
+    if a.slots.len() <= 2 * a.entries.len() {
+        let size = std.num.max(16u64, 2 * a.slots.len())
+        a.slots.clear()
+        for _ in 0..size { a.slots.push(0) }
+        for i in 0..a.entries.len() {
+            let k = a.slot(a.entries[i].key)
+            a.slots[k] = i + 1
+        }
+    }
+    let k = a.slot(key)
+    if a.slots[k] == 0 {
+        a.entries.push(Entry { key: kit.phrase_plain("", key), value: Value {} })
+        a.slots[k] = a.entries.len()
+        a.count += 1
+    }
+    let index = a.slots[k] - 1
+    if !a.entries[index].present {
+        a.entries[index].present = true
+        a.entries[index].value = Value {}
+        a.count += 1
+    }
+    index
+}
+
+fn Array.put(mut a: Array, key: [u8], move v: Value) {
+    let i = a.enter(key)
+    a.entries[i].value = v
+}
+
+struct Pattern {
+    text: std.bytes.Bytes
+    fold: bool
+    re: kit.Regex
+    matcher: kit.Matcher
+    fixed: kit.Matcher
+}
+
+fn Pattern.find(mut pat: Pattern, d: [u8], at: u64) -> Option<kit.Span> {
+    pat.matcher.find(mut pat.fixed, pat.re, d, at)
+}
+
+struct Run {
+    vars: Vec<Value> = []
+    arrays: Vec<Array> = []
+    fields: Vec<Value> = []
+    ranges: Vec<bool> = []
+    patterns: Vec<Pattern> = []
+    out: Output
+    line: u64 = 0
+    flow: u8 = 0
+    status: u8 = 0
+    result: Value = Value {}
+    depth: u64 = 0
+}
+
+fn Run.new(p: Program) -> Run {
+    let r = Run { out: Output {} }
+    for _ in p.names {
+        r.vars.push(Value {})
+        r.arrays.push(Array {})
+    }
+    for _ in p.rules { r.ranges.push(false) }
+    r.vars[FS] = string(b" ")
+    r.vars[OFS] = string(b" ")
+    r.vars[RS] = string(b"\n")
+    r.vars[ORS] = string(b"\n")
+    r.vars[OFMT] = string(b"%.6g")
+    r.vars[CONVFMT] = string(b"%.6g")
+    r.vars[SUBSEP] = string([28])
+    for k in [NF,NR,FNR,ARGIND,ARGC,RSTART,IGNORECASE] { r.vars[k] = num(0.0) }
+    r.vars[RLENGTH] = num(0.0)
+    r.fields.push(string(b""))
+    r
+}
+
+fn Run.pattern(mut r: Run, d: [u8]) -> u64 needs { kit.Io } {
+    let fold = r.vars[IGNORECASE].yes()
+    for k in 0..r.patterns.len() {
+        if r.patterns[k].text.view_of() == d && r.patterns[k].fold == fold { return k }
+    }
+    let patterns = kit.Patterns.new(kit.Style { extended: true, whole: true, grep: true, fold })
+    try {
+        patterns.add(d)?
+        let pat = Pattern {
+            text: kit.phrase_plain("", d), fold, re: patterns.finish(.Anything)?,
+            matcher: kit.Matcher.new(), fixed: kit.Matcher.fixed(),
+        }
+        if r.patterns.len() >= 64 { r.patterns.clear() }
+        r.patterns.push(pat)
+    } catch { kit.BadPattern { why } => stop(kit.phrase_plain("fatal: invalid regexp: ", why), 2) }
+    r.patterns.len() - 1
+}
+
+fn Run.split(mut r: Run, d: [u8], fs: [u8], regex: bool, mut fields: Vec<Value>) needs { kit.Io } {
+    if d.is_empty() { return }
+    if fs.is_empty() {
+        for i in 0..d.len() { fields.push(input(d[i..i + 1])) }
+    } else if !regex && fs == b" "[..] {
+        let i: u64 = 0
+        while i < d.len() {
+            while i < d.len() && space(d[i]) { i += 1 }
+            let start = i
+            while i < d.len() && !space(d[i]) { i += 1 }
+            if i > start { fields.push(input(d[start..i])) }
+        }
+    } else if !regex && fs.len() == 1 {
+        let i: u64 = 0
+        while i <= d.len() {
+            let end = std.bytes.find_byte(d, i, d.len(), fs[0])
+            fields.push(input(d[i..end]))
+            i = end + 1
+        }
+    } else {
+        let k = r.pattern(fs)
+        let start: u64 = 0
+        let i: u64 = 0
+        while i < d.len() {
+            let .Some(m) = r.patterns[k].find(d, i) else { break }
+            if m.from == m.to { i = m.to + 1
+                continue
+            }
+            fields.push(input(d[start..m.from]))
+            start = m.to
+            i = start
+        }
+        fields.push(input(d[start..]))
+    }
+}
+
+fn Run.record(mut r: Run, d: [u8]) needs { kit.Io } {
+    let fields: Vec<Value> = []
+    fields.push(input(d))
+    let fs = r.vars[FS].text()
+    r.split(d, fs, false, mut fields)
+    r.vars[NF] = num((fields.len() - 1).to_f64())
+    r.fields = fields
+}
+
+fn Run.resize(mut r: Run, size: u64) needs { kit.Io } {
+    if size > 10000000 { stop(b"fatal: field index out of range", 2) }
+    while r.fields.len() <= size { r.fields.push(Value {}) }
+    r.fields.truncate(size + 1)
+    r.vars[NF] = num(size.to_f64())
+}
+
+fn Run.rebuild(mut r: Run) {
+    let d = std.bytes.Bytes.new()
+    let ofs = r.vars[OFS].text()
+    for i in 1..r.fields.len() {
+        if i != 1 { d.push_bytes(ofs) }
+        d.push_bytes(r.fields[i].text())
+    }
+    r.fields[0] = string(d)
+}
+
+test "array deletion and reinsertion preserve other keys" {
+    let a = Array {}
+    for i in 0..120u64 { a.put([i.to_u8()], num(i.to_f64())) }
+    let index = a.enter(b"A")
+    a.entries[index].present = false
+    a.count -= 1
+    assert a.lookup(b"A").is_none()
+    assert a.enter(b"A") == index
+    assert a.count == 120
+}
+
+struct Output { bytes: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+fn Output.flush(mut out: Output) needs { kit.Io } {
+    if out.bytes.is_empty() { return }
+    try { kit.write_all(1, out.bytes)? }
+    catch { std.os.Errno { code } => stop(kit.phrase_plain("warning: error writing standard output: ", kit.reason(code)), 1) }
+    out.bytes.clear()
+}
+
+fn Output.push(mut out: Output, data: [u8]) needs { kit.Io } {
+    out.bytes.push_bytes(data)
+    if out.bytes.len() >= 8192 { out.flush() }
+}

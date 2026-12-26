@@ -1,0 +1,444 @@
+namespace awk
+
+const ID: u8 = 128
+const LITERAL: u8 = 129
+const QUOTED: u8 = 130
+const REGEX: u8 = 131
+const ARRAY: u8 = 132
+const CALL: u8 = 133
+const CAT: u8 = 134
+const OR: u8 = 135
+const AND: u8 = 136
+const EQ: u8 = 137
+const NE: u8 = 138
+const LE: u8 = 139
+const GE: u8 = 140
+const UNMATCH: u8 = 141
+const ADD: u8 = 142
+const SUB: u8 = 143
+const MUL: u8 = 144
+const DIV: u8 = 145
+const MOD: u8 = 146
+const POWER: u8 = 147
+const INC: u8 = 148
+const DEC: u8 = 149
+const POST_INC: u8 = 150
+const POST_DEC: u8 = 151
+const NEG: u8 = 152
+const POS: u8 = 153
+const IN: u8 = 154
+const PRINT: u8 = 155
+const FORMAT: u8 = 156
+const NEXT: u8 = 157
+const NEXT_FILE: u8 = 158
+const EXIT: u8 = 159
+const BRANCH: u8 = 160
+const LOOP: u8 = 161
+const BREAK: u8 = 162
+const CONTINUE: u8 = 163
+const DELETE: u8 = 164
+const EACH: u8 = 165
+const BLOCK: u8 = 166
+const DO: u8 = 167
+const BEGIN: u8 = 168
+const END: u8 = 169
+const RECORD: u8 = 170
+const BEGINFILE: u8 = 171
+const ENDFILE: u8 = 172
+const RETURN: u8 = 173
+
+@derive(Copy)
+struct Node {
+    op: u8 = 0
+    a: u64 = 0
+    b: u64 = 0
+    c: u64 = 0
+    d: u64 = 0
+    next: u64 = 0
+    line: u64 = 1
+}
+
+@derive(Copy)
+struct Rule { phase: u8, first: u64, last: u64, body: u64 }
+
+struct Function { name: u64, params: Vec<u64>, body: u64 }
+
+struct Program {
+    nodes: Vec<Node> = []
+    names: Vec<std.bytes.Bytes> = []
+    values: Vec<Value> = []
+    rules: Vec<Rule> = []
+    functions: Vec<Function> = []
+    op: u8 = 0
+    line: u64 = 1
+    phase: u8 = RECORD
+    start: u64 = 0
+    at: u64 = 0
+}
+
+fn Program.node(mut p: Program, move n: Node) -> u64 {
+    let k = p.nodes.len()
+    n.line = p.line
+    p.nodes.push(n)
+    k
+}
+
+fn Program.intern(mut p: Program, word: [u8]) -> u64 {
+    for k in 0..p.names.len() { if p.names[k].view_of() == word { return k } }
+    let k = p.names.len()
+    p.names.push(kit.phrase_plain("", word))
+    k
+}
+
+fn Program.literal(mut p: Program, move v: Value, op: u8) -> u64 {
+    let k = p.values.len()
+    p.values.push(v)
+    p.node(Node { op, a: k })
+}
+
+fn stop(msg: [u8], code: i32) needs { kit.Io } {
+    kit.complain(msg)
+    kit.Sys.exit(code)
+}
+
+fn Program.syntax(p: Program, src: [u8]) needs { kit.Io } {
+    let line: u64 = 1
+    let begin: u64 = 0
+    for i in 0..p.start {
+        if src[i] == 10 { line += 1
+            begin = i + 1
+        }
+    }
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_str("cmd. line:")
+    prefix.push_u64(line)
+    prefix.push_str(": ")
+    let msg = kit.phrase_plain("", prefix)
+    msg.push_bytes(src[begin..std.bytes.find_byte(src, begin, src.len(), 10)])
+    kit.complain(msg)
+    for i in begin..p.start { prefix.push_byte(if src[i] == 9 { 9 } else { 32 }) }
+    prefix.push_str(if p.op == 0 { "^ unexpected newline or end of string" } else if p.op == QUOTED { "^ unterminated string" } else { "^ syntax error" })
+    stop(prefix, 1)
+}
+
+fn Program.token(p: Program, src: [u8]) -> [u8] from { src } { src[p.start..p.at] }
+
+fn Program.scan(mut p: Program, src: [u8]) needs { kit.Io } {
+    if p.op == 10 { p.line += 1 }
+    let k = p.at
+    while k < src.len() {
+        if src[k] == '#' { k = std.bytes.find_byte(src, k, src.len(), 10) }
+        else if src[k] == 92 && k + 1 < src.len() && src[k + 1] == 10 { k += 2 }
+        else if src[k] == 32 || src[k] == 9 || src[k] == 13 { k += 1 }
+        else { break }
+    }
+    p.start = k
+    p.at = k
+    p.op = 0
+    if k == src.len() { return }
+    let c = src[k]
+    k += 1
+    p.op = c
+    if letter(c) {
+        while k < src.len() && (letter(src[k]) || digit(src[k])) { k += 1 }
+        p.op = if src[p.start..k] == b"in"[..] { IN } else { ID }
+    } else if digit(c) || (c == '.' && k < src.len() && digit(src[k])) {
+        p.op = LITERAL
+        if c == '0' && k + 1 < src.len() && (src[k] | 32) == 'x' && hex_value(src[k + 1]) < 16 {
+            k += 1
+            while k < src.len() && hex_value(src[k]) < 16 { k += 1 }
+        } else { k = decimal_end(src, p.start) }
+    } else if c == 34 {
+        p.op = QUOTED
+        while k < src.len() && src[k] != 34 {
+            if src[k] == 92 { k += 1 }
+            k += 1
+        }
+        if k >= src.len() { p.syntax(src) }
+        k += 1
+    } else if k < src.len() {
+        let pair = src[k - 1..k + 1]
+        let pairs = ["||","&&","==","!=","<=",">=","!~","+=","-=","*=","/=","%=","^=","++","--","**"]
+        let codes = [OR,AND,EQ,NE,LE,GE,UNMATCH,ADD,SUB,MUL,DIV,MOD,POWER,INC,DEC,'^']
+        for i in 0..pairs.len() {
+            if pair == std.bytes.of_str(pairs[i]).view_of() {
+                p.op = codes[i]
+                k += 1
+                break
+            }
+        }
+    }
+    p.at = k
+}
+
+fn Program.eat(mut p: Program, src: [u8], c: u8) -> bool needs { kit.Io } {
+    if p.op != c { return false }
+    p.scan(src)
+    true
+}
+
+fn Program.expect(mut p: Program, src: [u8], c: u8) needs { kit.Io } {
+    if !p.eat(src, c) { p.syntax(src) }
+}
+
+fn Program.lines(mut p: Program, src: [u8]) needs { kit.Io } {
+    while p.op == 10 { p.scan(src) }
+}
+
+fn Program.sep(mut p: Program, src: [u8]) needs { kit.Io } {
+    while p.op == 10 || p.op == ';' { p.scan(src) }
+}
+
+fn boundary(c: u8) -> bool { c == 0 || c == 10 || c == ';' || c == '}' }
+
+fn precedence(op: u8) -> u8 {
+    match op {
+        '=' | ADD | SUB | MUL | DIV | MOD | POWER => 1,
+        '?' => 2,
+        OR => 3,
+        AND => 4,
+        IN => 5,
+        '~' | UNMATCH => 6,
+        EQ | NE | '<' | '>' | LE | GE => 7,
+        CAT => 8,
+        '+' | '-' => 9,
+        '*' | '/' | '%' => 10,
+        '^' => 12,
+        INC | DEC => 13,
+        _ => 0,
+    }
+}
+
+fn Program.list(mut p: Program, src: [u8]) -> u64 needs { kit.Io } {
+    let first: u64 = 0
+    let tail: u64 = 0
+    loop {
+        let item = p.expr(src, 1)
+        if first == 0 { first = item } else { p.nodes[tail].next = item }
+        tail = item
+        if !p.eat(src, ',') { break }
+        p.lines(src)
+    }
+    first
+}
+
+fn Program.prefix(mut p: Program, src: [u8]) -> u64 needs { kit.Io } {
+    let op = p.op
+    let start = p.start
+    let end = p.at
+    if op == '/' {
+        let k = end
+        let bracket = false
+        while k < src.len() {
+            if src[k] == '/' && !bracket { break }
+            if src[k] == 92 { k += 1 }
+            else if src[k] == '[' { bracket = true }
+            else if src[k] == ']' { bracket = false }
+            k += 1
+        }
+        if k >= src.len() { p.syntax(src) }
+        p.at = k + 1
+        p.scan(src)
+        return p.literal(string(src[end..k]), REGEX)
+    }
+    if op != '(' && op != QUOTED && op != LITERAL && op != ID && op != '$' && op != '+' && op != '-' && op != '!' && op != INC && op != DEC { p.syntax(src) }
+    p.scan(src)
+    if op == '(' {
+        let first = p.list(src)
+        p.expect(src, ')')
+        if p.nodes[first].next != 0 { return p.node(Node { op: ',', a: first }) }
+        return first
+    }
+    if op == QUOTED { return p.literal(Value { kind: STRING, data: unescape(src[start + 1..end - 1]) }, LITERAL) }
+    if op == LITERAL {
+        return p.literal(num(constant(src[start..end])), LITERAL)
+    }
+    if op == ID {
+        let word = src[start..end]
+        let name = p.intern(word)
+        if p.eat(src, '[') {
+            let key = p.list(src)
+            p.expect(src, ']')
+            return p.node(Node { op: ARRAY, a: name, b: key })
+        }
+        if p.op == '(' && (p.start == end || builtin(word)) {
+            p.scan(src)
+            let args = if p.op == ')' { 0u64 } else { p.list(src) }
+            p.expect(src, ')')
+            return p.node(Node { op: CALL, a: name, b: args })
+        }
+        if word == b"length"[..] { return p.node(Node { op: CALL, a: name }) }
+        return p.node(Node { op: ID, a: name })
+    }
+    if op == '$' || op == '+' || op == '-' || op == '!' || op == INC || op == DEC {
+        let a = p.expr(src, if op == '$' { 14 } else if op == INC || op == DEC { 13 } else { 11 })
+        return p.node(Node { op: if op == '+' { POS } else if op == '-' { NEG } else { op }, a })
+    }
+    p.syntax(src)
+    0
+}
+
+fn Program.expr(mut p: Program, src: [u8], min: u8) -> u64 needs { kit.Io } {
+    let left = p.prefix(src)
+    loop {
+        let op = p.op
+        if op == ID || op == LITERAL || op == QUOTED || op == '$' || op == '(' || op == '!' { op = CAT }
+        let power = precedence(op)
+        if power < min { break }
+        if op != CAT { p.scan(src) }
+        if op == INC || op == DEC {
+            left = p.node(Node { op: if op == INC { POST_INC } else { POST_DEC }, a: left })
+            continue
+        }
+        if op == AND || op == OR || op == '?' { p.lines(src) }
+        let right = p.expr(src, if power == 1 || op == '?' { 1u8 } else if op == '^' { power } else { power + 1 })
+        let other: u64 = 0
+        if op == '?' {
+            p.expect(src, ':')
+            p.lines(src)
+            other = p.expr(src, 1)
+        }
+        left = p.node(Node { op, a: left, b: right, c: other })
+    }
+    left
+}
+
+fn Program.block(mut p: Program, src: [u8]) -> u64 needs { kit.Io } {
+    p.expect(src, '{')
+    let first: u64 = 0
+    let tail: u64 = 0
+    p.sep(src)
+    while p.op != '}' {
+        if p.op == 0 { p.syntax(src) }
+        let item = p.statement(src)
+        if first == 0 { first = item } else { p.nodes[tail].next = item }
+        tail = item
+        p.sep(src)
+    }
+    p.scan(src)
+    p.node(Node { op: BLOCK, a: first })
+}
+
+fn Program.condition(mut p: Program, src: [u8]) -> u64 needs { kit.Io } {
+    p.expect(src, '(')
+    let condition = p.expr(src, 1)
+    p.expect(src, ')')
+    p.lines(src)
+    condition
+}
+
+fn Program.statement(mut p: Program, src: [u8]) -> u64 needs { kit.Io } {
+    p.lines(src)
+    if p.op == '{' { return p.block(src) }
+    if p.eat(src, ';') { return p.node(Node { op: BLOCK }) }
+    let word = src[p.start..p.at]
+    if word == b"if"[..] {
+        p.scan(src)
+        let condition = p.condition(src)
+        let yes = p.statement(src)
+        p.sep(src)
+        let no: u64 = 0
+        if p.token(src) == b"else"[..] {
+            p.scan(src)
+            no = p.statement(src)
+        }
+        return p.node(Node { op: BRANCH, a: condition, b: yes, c: no })
+    }
+    if word == b"while"[..] {
+        p.scan(src)
+        let condition = p.condition(src)
+        let body = p.statement(src)
+        return p.node(Node { op: LOOP, b: condition, d: body })
+    }
+    if word == b"do"[..] {
+        p.scan(src)
+        let body = p.statement(src)
+        p.sep(src)
+        if p.token(src) != b"while"[..] { p.syntax(src) }
+        p.scan(src)
+        let condition = p.condition(src)
+        return p.node(Node { op: DO, b: condition, d: body })
+    }
+    if word == b"for"[..] {
+        p.scan(src)
+        p.expect(src, '(')
+        let init = if p.op == ';' { 0u64 } else { p.expr(src, 1) }
+        if p.nodes[init].op == IN && p.eat(src, ')') {
+            let body = p.statement(src)
+            let pair = p.nodes[init]
+            return p.node(Node { op: EACH, a: pair.a, b: pair.b, d: body })
+        }
+        p.expect(src, ';')
+        let condition = if p.op == ';' { 0u64 } else { p.expr(src, 1) }
+        p.expect(src, ';')
+        let step = if p.op == ')' { 0u64 } else { p.expr(src, 1) }
+        p.expect(src, ')')
+        let body = p.statement(src)
+        return p.node(Node { op: LOOP, a: init, b: condition, c: step, d: body })
+    }
+    let words = ["print","printf","next","nextfile","exit","break","continue","delete","return"]
+    let codes = [PRINT,FORMAT,NEXT,NEXT_FILE,EXIT,BREAK,CONTINUE,DELETE,RETURN]
+    for i in 0..words.len() {
+        if word != std.bytes.of_str(words[i]).view_of() { continue }
+        p.scan(src)
+        let op = codes[i]
+        if (op == NEXT || op == NEXT_FILE) && (p.phase == BEGIN || p.phase == END) {
+            let message = location(p.line)
+            message.push_str("error: `")
+            message.push_bytes(word)
+            message.push_str("' used in ")
+            message.push_str(if p.phase == BEGIN { "BEGIN" } else { "END" })
+            message.push_str(" action")
+            stop(message, 1)
+        }
+        let a: u64 = 0
+        if !boundary(p.op) {
+            if op == PRINT || op == FORMAT {
+                a = p.list(src)
+                if p.nodes[a].op == ',' { a = p.nodes[a].a }
+            } else if op == DELETE || op == RETURN || op == EXIT { a = p.expr(src, 1) }
+        }
+        return p.node(Node { op, a })
+    }
+    p.expr(src, 1)
+}
+
+fn Program.compile(mut p: Program, src: [u8]) needs { kit.Io } {
+    let _ = p.node(Node {})
+    p.scan(src)
+    p.sep(src)
+    while p.op != 0 {
+        let word = src[p.start..p.at]
+        if word == b"function"[..] || word == b"func"[..] {
+            p.scan(src)
+            let name = p.intern(src[p.start..p.at])
+            p.expect(src, ID)
+            p.expect(src, '(')
+            let params: Vec<u64> = []
+            while p.op == ID {
+                params.push(p.intern(src[p.start..p.at]))
+                p.scan(src)
+                if !p.eat(src, ',') { break }
+            }
+            p.expect(src, ')')
+            p.lines(src)
+            let body = p.block(src)
+            p.functions.push(Function { name, params, body })
+            p.sep(src)
+            continue
+        }
+        let phase = if word == b"BEGIN"[..] { BEGIN } else if word == b"END"[..] { END } else if word == b"BEGINFILE"[..] { BEGINFILE } else if word == b"ENDFILE"[..] { ENDFILE } else { RECORD }
+        p.phase = phase
+        let first: u64 = 0
+        let last: u64 = 0
+        if phase != RECORD { p.scan(src)
+            p.lines(src)
+        } else if p.op != '{' {
+            first = p.expr(src, 1)
+            if p.eat(src, ',') { last = p.expr(src, 1) }
+        }
+        let body = if p.op == '{' { p.block(src) } else { p.node(Node { op: PRINT }) }
+        p.rules.push(Rule { phase, first, last, body })
+        p.sep(src)
+    }
+}

@@ -1,0 +1,158 @@
+/// awk [-b] [-F separator] [-v name=value] [-f file | -e source] [program] [file ...]
+/// C locale, byte records, field and record separators, patterns, expressions,
+/// arrays, functions, control flow, print and printf. No external commands or redirection.
+namespace awk
+
+fn builtin(word: [u8]) -> bool {
+    for name in ["length","substr","index","split","match","sub","gsub","toupper","tolower","int","sqrt","sin","cos","log","exp","atan2","sprintf"] {
+        if word == std.bytes.of_str(name).view_of() { return true }
+    }
+    false
+}
+
+struct Assignment { id: u64, value: Value }
+struct Arguments {
+    initial: Vec<Assignment> = []
+    files: Vec<kit.Span> = []
+    ids: Vec<Option<u64>> = []
+    source: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn assignment(d: [u8]) -> Option<u64> {
+    let end = std.bytes.find_byte(d, 0, d.len(), '=')
+    if end == 0 || end == d.len() || !letter(d[0]) { return .None }
+    for c in d[..end] { if !letter(c) && !digit(c) { return .None } }
+    .Some(end)
+}
+
+fn file_error(name: [u8], source: bool, code: i32, line: u64) needs { kit.Io } {
+    let m = location(line)
+    m.push_str(if source { "fatal: cannot open source file `" } else { "fatal: cannot open file `" })
+    m.push_bytes(name)
+    m.push_str("' for reading: ")
+    m.push_str(kit.reason(code))
+    stop(m, 2)
+}
+
+fn Arguments.source_file(mut args: Arguments, name: [u8]) needs { kit.Io } {
+    try {
+        let fd = if name == b"-"[..] { 0i32 } else { kit.open(name, 0)? }
+        defer { if fd != 0 { let _ = kit.Sys.close(fd) } }
+        let buf: [u8; 4096] = [0; 4096]
+        loop {
+            let n = kit.read(fd, mut buf)?
+            if n == 0 { break }
+            args.source.push_bytes(buf[..n])
+        }
+    } catch { std.os.Errno { code } => file_error(name, true, code, 0) }
+}
+
+fn arguments(mut p: Program, text: [u8]) -> Arguments needs { kit.Io } {
+    let args = Arguments {}
+    let at = std.bytes.find_byte(text, 0, text.len(), 0) + 1
+    let options = true
+    let given = false
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), 0)
+        let span = kit.Span { from: at, to: end }
+        let word = span.of(text)
+        at = end + 1
+        if options && word == b"--"[..] { options = false
+            continue
+        }
+        if options && word.len() > 1 && word[0] == '-' {
+            if word == b"-b"[..] || word == b"--characters-as-bytes"[..] { continue }
+            let op = word[1]
+            let start: u64 = 2
+            if op == '-' {
+                let equal = std.bytes.find_byte(word, 0, word.len(), '=')
+                let key = word[2..equal]
+                if key == b"file"[..] { op = 'f' }
+                else if key == b"source"[..] { op = 'e' }
+                else if key == b"field-separator"[..] { op = 'F' }
+                else if key == b"assign"[..] { op = 'v' }
+                start = std.num.min(equal + 1, word.len())
+            }
+            if op != 'f' && op != 'e' && op != 'F' && op != 'v' { stop(kit.phrase_plain("unsupported option: ", word), 1) }
+            let arg = word[start..]
+            if start == word.len() && word[word.len() - 1] != '=' {
+                if at == text.len() { stop(b"option requires an argument", 1) }
+                let stop_at = std.bytes.find_byte(text, at, text.len(), 0)
+                arg = text[at..stop_at]
+                at = stop_at + 1
+            }
+            if op == 'f' || op == 'e' {
+                if given { args.source.push_byte(10) }
+                if op == 'f' { args.source_file(arg) } else { args.source.push_bytes(arg) }
+                given = true
+            } else if op == 'F' {
+                args.initial.push(Assignment { id: FS, value: string(unescape(arg)) })
+            } else {
+                let .Some(eq) = assignment(arg) else {
+                    stop(b"invalid variable assignment", 1)
+                    return args
+                }
+                let id = p.intern(arg[..eq])
+                args.initial.push(Assignment { id, value: input(unescape(arg[eq + 1..])) })
+            }
+            continue
+        }
+        options = false
+        if !given { args.source.push_bytes(word)
+            given = true
+        } else {
+            args.files.push(span)
+            if assignment(word) is .Some(eq) { args.ids.push(.Some(p.intern(word[..eq]))) }
+            else { args.ids.push(.None) }
+        }
+    }
+    if !given { stop(b"missing program", 1) }
+    args
+}
+
+fn run(text: [u8]) -> u8 needs { Effects } {
+    let p = Program {}
+    p.special()
+    let args = arguments(mut p, text)
+    p.compile(args.source)
+    let r = Run.new(p)
+    for initial in args.initial { r.vars[initial.id] = initial.value.clone() }
+    r.vars[ARGC] = num((args.files.len() + 1).to_f64())
+    r.arrays[ARGV].put(b"0", string(b"awk"))
+    for i in 0..args.files.len() {
+        r.arrays[ARGV].put(num((i + 1).to_f64()).text(), input(args.files[i].of(text)))
+    }
+    let process = false
+    for rule in p.rules { if rule.phase != BEGIN { process = true } }
+    let flow = r.phase(p, BEGIN)
+    if flow != EXIT && process {
+        let any = false
+        for i in 0..args.files.len() {
+            if (i + 1).to_f64() >= r.vars[ARGC].number() { break }
+            let key = num((i + 1).to_f64()).text()
+            let .Some(index) = r.arrays[ARGV].lookup(key) else { continue }
+            let name = r.arrays[ARGV].entries[index].value.text()
+            if name.is_empty() { continue }
+            if args.ids[i] is .Some(id) {
+                if assignment(name) is .Some(eq) { r.vars[id] = input(unescape(name.view_range(eq + 1, name.len())))
+                    continue
+                }
+            }
+            any = true
+            if r.file(p, name, i + 1) == EXIT { break }
+        }
+        if !any { let _ = r.file(p, b"-", 0) }
+    }
+    r.flow = 0
+    let _ = r.phase(p, END)
+    r.out.flush()
+    r.status
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { Math, kit.Sys, std.os.Libc, std.os.FdAtSys } {
+        let args = kit.Args.load()
+        kit.finish(run(args.text()))
+        0
+    }
+}
