@@ -10,7 +10,7 @@ Minute tests compare against the preceding minute interval, while day tests star
 
 The checks use the C locale and disposable trees. Separate scenarios compare the remaining names after deletion, bytes written by file actions, prompts, and diagnostics for cycles. Reading a directory or link can change its access time, so the access-time comparison uses fresh trees and explicit timestamps. Owner names come from local account files. Network account lookup is outside these checks.
 
-Open work includes high precision beyond 15 significant digits for `%S`, daylight saving transitions, warning and debug options, more regular expression dialects, security labels and unusual date formats. The optimization level is accepted but does not reorder tests. The walker still holds a descriptor per level and can hit the descriptor limit on deep trees.
+Open work includes high precision beyond 15 significant digits for `%S`, daylight saving transitions, debug options and less common warnings, more regular expression dialects, security labels and unusual date formats. The optimization level is accepted but does not reorder tests. The walker still holds a descriptor per level and can hit the descriptor limit on deep trees.
 
 ## Performance
 

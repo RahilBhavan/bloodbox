@@ -21,6 +21,7 @@ fn types(word: [u8], d: [u8]) -> u64 needs { kit.Io } {
             if c != ',' { die(message("Must separate multiple arguments to ", word, " using: ','")) }
             continue
         }
+        if c == 'D' { die(message("", word, " D is not supported because Solaris doors are not supported on the platform find was compiled on.")) }
         if std.bytes.find_byte(b"bcdpfls", 0, 7, c) == 7 {
             let m = message("Unknown argument to ", word, ": ")
             m.push_byte(c)
@@ -136,9 +137,24 @@ fn Plan.primary(mut p: Plan, text: [u8], token: kit.Span) -> u64 needs { kit.Io 
         }
         kit.Sys.exit(1)
     }
+    if d == b"-warn"[..] || d == b"-nowarn"[..] {
+        p.warn = d[1] == 'w'
+        return p.add(Node {})
+    }
+    let global = d == b"-maxdepth"[..] || d == b"-mindepth"[..] || d == b"-depth"[..] || d == b"-d"[..] || d == b"-mount"[..] || d == b"-xdev"[..] || d == b"-noleaf"[..] || d == b"-ignore_readdir_race"[..] || d == b"-noignore_readdir_race"[..]
+    if global && p.warn && p.first_test.to != 0 {
+        let m = message("warning: you have specified the global option ", d, " after the argument ")
+        m.push_bytes(p.first_test.of(text))
+        m.push_str(", but global options are not positional, i.e., ")
+        m.push_bytes(d)
+        m.push_str(" affects tests specified before it as well as those specified after it.  Please specify global options before other arguments.")
+        kit.complain(m)
+    }
+    if !global && p.first_test.to == 0 && d != b"-regextype"[..] && d != b"-follow"[..] { p.first_test = token }
+    if p.warn && d == b"-d"[..] { kit.complain(b"warning: the -d option is deprecated; please use -depth instead, because the latter is a POSIX-compliant feature.") }
     p.previous = token
     let n = Node {}
-    if d == b"-true"[..] || d == b"-noleaf"[..] || d == b"-nowarn"[..] { return p.add(n) }
+    if d == b"-true"[..] || d == b"-noleaf"[..] { return p.add(n) }
     if d == b"-used"[..] {
         n.kind = AGE
         n.number(d, p.argument(d).of(text))
@@ -212,9 +228,9 @@ fn Plan.primary(mut p: Plan, text: [u8], token: kit.Span) -> u64 needs { kit.Io 
             ALWAYS => {
                 if d == b"-files0-from"[..] { p.roots_from(arg) }
                 else if d == b"-regextype"[..] {
-                    if arg == b"posix-extended"[..] || arg == b"egrep"[..] { p.extended = true }
-                    else if arg == b"posix-basic"[..] || arg == b"emacs"[..] || arg == b"grep"[..] { p.extended = false }
-                    else { die(kit.phrase_value("unknown regex type ", arg, "", b"")) }
+                    if arg == b"posix-extended"[..] || arg == b"egrep"[..] || arg == b"posix-egrep"[..] { p.extended = true }
+                    else if arg == b"posix-basic"[..] || arg == b"emacs"[..] || arg == b"grep"[..] || arg == b"ed"[..] || arg == b"sed"[..] || arg == b"findutils-default"[..] { p.extended = false }
+                    else { die(kit.phrase_value("Unknown regular expression type ", arg, "; valid types are 'findutils-default', 'awk', 'ed', 'egrep', 'emacs', 'gnu-awk', 'grep', 'posix-awk', 'posix-basic', 'posix-egrep', 'posix-extended', 'posix-minimal-basic', 'sed'.", b"")) }
                 } else {
                     let .Some(level) = natural(arg) else {
                         let m = message("Expected a positive decimal integer argument to ", d, ", but got ")
@@ -223,6 +239,14 @@ fn Plan.primary(mut p: Plan, text: [u8], token: kit.Span) -> u64 needs { kit.Io 
                         return 0
                     }
                     if d[2] == 'i' { p.minimum = level } else { p.maximum = level }
+                }
+            }
+            NAME => {
+                if p.warn && arg.len() > 1 && std.bytes.find_byte(arg, 0, arg.len(), '/') < arg.len() {
+                    let m = message("warning: '", d, "' matches against basenames only, but the given pattern contains a directory separator ('/'), thus the expression will evaluate to false all the time.  Did you mean '-")
+                    if n.fold { m.push_byte('i') }
+                    m.push_str("wholename'?")
+                    kit.complain(m)
                 }
             }
             TYPE | XTYPE => { n.left = types(d, arg) }
@@ -247,6 +271,9 @@ fn Plan.primary(mut p: Plan, text: [u8], token: kit.Span) -> u64 needs { kit.Io 
                 }
                 let (file, _) = mode.apply(0, false, 0)
                 let (dir, _) = mode.apply(0, true, 0)
+                if p.warn && n.sign == '/' && file == 0 && dir == 0 {
+                    kit.complain(message("warning: you have specified a mode pattern ", arg, " (which is equivalent to /000). The meaning of -perm /000 was changed in 2007 to be consistent with -perm -000; that is, while it used to match no files, it now matches all files. This warning message will be removed in a future findutils release."))
+                }
                 n.left = file.to_u64()
                 n.right = dir.to_u64()
             }

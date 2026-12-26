@@ -1,5 +1,5 @@
 /// find [-HLP] [-Olevel] [PATH...] [EXPRESSION] in the C locale.
-/// Supports !, parentheses, AND, OR, comma, depth limits, -xdev, -follow, -files0-from,
+/// Supports !, parentheses, AND, OR, comma, -warn, depth limits, -xdev, -follow, -files0-from,
 /// name/path/link globs, basic and extended regexes, type, -fstype, permissions, access, size,
 /// inode, link count, local owners, times, -daystart, -used, -samefile, -empty, -prune, -quit,
 /// print, -ls, -fls and file output, -exec, -execdir, -ok, -okdir and -delete. Unknown predicates are errors.
@@ -63,6 +63,9 @@ struct Plan {
     roots: std.bytes.Bytes = std.bytes.Bytes.new()
     source: std.bytes.Bytes = std.bytes.Bytes.new()
     files: bool = false
+    stdin_roots: bool = false
+    warn: bool = false
+    first_test: kit.Span = kit.Span { from: 0, to: 0 }
     follow: u8 = 'P'
     minimum: u64 = 0
     maximum: u64 = std.u64.MAX
@@ -184,7 +187,8 @@ fn Plan.roots_from(mut p: Plan, path: [u8]) needs { kit.Io } {
         die(b"file operands cannot be combined with -files0-from")
     }
     p.files = true
-    if path == b"-"[..] { p.source.push_str("(standard input)") }
+    p.stdin_roots = path == b"-"[..]
+    if p.stdin_roots { p.source.push_str("(standard input)") }
     else { p.source.push_bytes(path) }
     let fd: i32 = 0
     try {
@@ -216,7 +220,11 @@ fn run(text: [u8]) -> u8 needs { kit.Io } {
         if d == b"-H"[..] || d == b"-P"[..] || d == b"-L"[..] { p.follow = d[1] }
         else if d == b"--"[..] { p.at += 1
             break
-        } else if !(d.len() == 3 && d[0] == '-' && d[1] == 'O' && d[2] >= '0' && d[2] <= '3') { break }
+        } else if d.starts_with(b"-O") {
+            if d.len() == 2 { die(b"The -O option must be immediately followed by a decimal integer") }
+            if d[2] < '0' || d[2] > '9' { die(b"Please specify a decimal number immediately after -O") }
+            if natural(d[2..]).is_none() { die(message("Invalid optimisation level ", d[2..], "")) }
+        } else { break }
         p.at += 1
     }
     while p.at < p.words.len() {
@@ -229,6 +237,11 @@ fn run(text: [u8]) -> u8 needs { kit.Io } {
     p.daystart(text)
     let root = if p.at < p.words.len() { p.expr(text, COMMA) } else { p.add(Node {}) }
     if p.at < p.words.len() { die(b"you have too many ')'") }
+    if p.stdin_roots {
+        for n in p.nodes {
+            if n.ask { die(b"when -ok or -okdir is in use, the option -files0-from cannot also read from standard input") }
+        }
+    }
     if p.prune && p.depth && !p.explicit_depth { die(b"The -delete action automatically turns on -depth, but -prune does nothing when -depth is in effect.  If you want to carry on anyway, just explicitly use the -depth option.") }
     if !p.files && p.roots.is_empty() { p.roots.push_bytes(b".\0") }
     let w = Walk { out: kit.Out.new(), root, matcher: kit.Matcher.new() }

@@ -89,7 +89,10 @@ fn check_format(d: [u8]) needs { kit.Io } {
             }
             if d[at] == 'A' || d[at] == 'C' || d[at] == 'T' {
                 at += 1
-                if at == d.len() { die(b"unsupported time format") }
+                if at == d.len() {
+                    kit.complain(message("warning: format directive `%", d[at - 1..at], "' should be followed by another character"))
+                    return
+                }
             }
         }
         at += 1
@@ -224,8 +227,13 @@ fn Walk.show(mut w: Walk, n: Node, d: [u8], parent: i32, name: [u8], path: [u8],
                 }
             }
             'A' | 'C' | 'T' => {
-                w.time_text(mut field, st, code, d[at])
-                at += 1
+                if at == d.len() {
+                    field.push_byte('%')
+                    field.push_byte(code)
+                } else {
+                    w.time_text(mut field, st, code, d[at])
+                    at += 1
+                }
             }
             'a' | 'c' | 't' => w.time_text(mut field, st, code, 0),
             'u' | 'g' => { let _ = w.owner(code == 'u', st, mut field) }
