@@ -1,0 +1,360 @@
+namespace find
+
+fn launch(command: [u8], folder: i32, ask: bool) -> bool needs { kit.Io } {
+    let pid: i32 = 0
+    try { pid = kit.Sys.fork()? } catch { std.os.Errno { code } => {
+        problem(b"fork", code)
+        return false
+    } }
+    if pid == 0 {
+        try {
+            if folder != HERE { let _ = kit.Sys.fchdir(folder)? }
+            if ask {
+                let fd = kit.open(b"/dev/null", 0)?
+                let _ = kit.Sys.dup2(fd, 0)?
+                if fd != 0 { let _ = kit.Sys.close(fd) }
+            }
+        } catch { std.os.Errno { code } => {
+            problem(b"child setup", code)
+            kit.Sys.exit(1)
+        } }
+        let code = kit.become(command, 0)
+        problem(command[..std.bytes.find_byte(command, 0, command.len(), 0)], code)
+        kit.Sys.exit(1)
+    }
+    let status: [i32; 1] = [0]
+    loop {
+        try { let _ = kit.Sys.waitpid(pid, mut status, 0)?
+            break
+        } catch { std.os.Errno { code } => { if code != 4 { return false } } }
+    }
+    status[0] == 0
+}
+
+fn Walk.batch(mut w: Walk, n: Node, text: [u8], i: u64, folder: i32) needs { kit.Io } {
+    w.out.flush()
+    let command = bytes(n.arg.of(text))
+    command.push_bytes(w.pending[i])
+    if !launch(command, folder, false) { w.failed = true }
+    w.pending[i].clear()
+}
+
+fn Walk.execute(mut w: Walk, n: Node, text: [u8], i: u64, path: [u8], folder: i32) -> bool needs { kit.Io } {
+    let arg = n.arg.of(text)
+    if n.fold {
+        if !w.pending[i].is_empty() && w.pending[i].len() + path.len() + arg.len() + 1 > 131072 { w.batch(n, text, i, folder) }
+        w.pending[i].push_bytes(path)
+        w.pending[i].push_byte(0)
+        return true
+    }
+    let command = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < arg.len() {
+        if arg[at] == '{' && at + 1 < arg.len() && arg[at + 1] == '}' {
+            command.push_bytes(path)
+            at += 2
+        } else {
+            command.push_byte(arg[at])
+            at += 1
+        }
+    }
+    w.out.flush()
+    launch(command, folder, n.ask)
+}
+fn letters(mode: u32) -> [u8; 9] {
+    let l = b"rwxrwxrwx"
+    let t: [u8; 9] = [0; 9]
+    for k in 0..9u64 { t[k] = if (mode >> (8 - k).to_u32()) & 1 != 0 { l[k] } else { '-' } }
+    if mode & 0o4000 != 0 { t[2] = if t[2] == 'x' { 's' } else { 'S' } }
+    if mode & 0o2000 != 0 { t[5] = if t[5] == 'x' { 's' } else { 'S' } }
+    if mode & 0o1000 != 0 { t[8] = if t[8] == 'x' { 't' } else { 'T' } }
+    t
+}
+
+fn check_format(d: [u8]) needs { kit.Io } {
+    let at: u64 = 0
+    while at < d.len() {
+        if d[at] == '\\' {
+            if at + 1 < d.len() && d[at + 1] == 'c' { break }
+            at += 2
+            continue
+        }
+        if d[at] == '%' {
+            at += 1
+            while at < d.len() && ((d[at] >= '0' && d[at] <= '9') || d[at] == '-' || d[at] == '+' || d[at] == '#' || d[at] == ' ' || d[at] == '.') { at += 1 }
+            if at == d.len() { die(b"error: % at end of format string") }
+            let codes = b"%pPfHhdyYlsmbkiDnUGMACTugact"
+            if std.bytes.find_byte(codes, 0, codes.len(), d[at]) == codes.len() {
+                kit.complain(message("warning: unrecognized format directive `%", d[at..at + 1], "'"))
+            }
+            if d[at] == 'A' || d[at] == 'C' || d[at] == 'T' {
+                at += 1
+                if at == d.len() { die(b"unsupported time format") }
+            }
+        }
+        at += 1
+    }
+}
+
+fn escape(d: [u8], start: u64, mut s: std.bytes.Bytes) -> u64 {
+    let c = d[start]
+    if c >= '0' && c <= '7' {
+        let k = start
+        let n: u64 = 0
+        while k < d.len() && k < start + 3 && d[k] >= '0' && d[k] <= '7' {
+            n = n * 8 + (d[k] - '0').to_u64()
+            k += 1
+        }
+        s.push_byte((n & 255).to_u8())
+        return k
+    }
+    let b: u8 = match c {
+        'a' => 7,
+        'b' => 8,
+        'f' => 12,
+        'n' => 10,
+        'r' => 13,
+        't' => 9,
+        'v' => 11,
+        '\\' => 92,
+        _ => { s.push_byte(92)
+            c
+        }
+    }
+    s.push_byte(b)
+    start + 1
+}
+
+fn Walk.show(mut w: Walk, n: Node, d: [u8], parent: i32, name: [u8], path: [u8], root: [u8], level: u64, st: std.sys.CStat, follow: bool) needs { kit.Io } {
+    if n.kind == PRINT && n.fd == 1 {
+        w.out.push(path)
+        w.out.push_byte(n.sign)
+        return
+    }
+    let s = std.bytes.Bytes.new()
+    if n.kind == PRINT {
+        s.push_bytes(path)
+        s.push_byte(n.sign)
+    }
+    let at: u64 = 0
+    let t = kind(st)
+    let field = std.bytes.Bytes.new()
+    while at < d.len() {
+        let c = d[at]
+        at += 1
+        if c == '\\' && at < d.len() {
+            if d[at] == 'c' { break }
+            at = escape(d, at, mut s)
+            continue
+        }
+        if c != '%' {
+            s.push_byte(c)
+            continue
+        }
+        let left = false
+        let plus = false
+        let space = false
+        let alternate = false
+        let zeros = false
+        while at < d.len() {
+            if d[at] == '-' { left = true }
+            else if d[at] == '+' { plus = true }
+            else if d[at] == ' ' { space = true }
+            else if d[at] == '#' { alternate = true }
+            else if d[at] == '0' { zeros = true }
+            else { break }
+            at += 1
+        }
+        let start = at
+        while at < d.len() && d[at] >= '0' && d[at] <= '9' { at += 1 }
+        let width = natural(d[start..at]) ?? 0
+        let limit = std.u64.MAX
+        if at < d.len() && d[at] == '.' {
+            at += 1
+            let k = at
+            while at < d.len() && d[at] >= '0' && d[at] <= '9' { at += 1 }
+            limit = natural(d[k..at]) ?? 0
+        }
+        if at >= d.len() || width > 2147483647 { die(b"invalid format width") }
+        let code = d[at]
+        at += 1
+        field.clear()
+        match code {
+            '%' => field.push_byte('%'),
+            'p' => field.push_bytes(path),
+            'P' => {
+                let k = root.len()
+                if k < path.len() && path[k] == '/' { k += 1 }
+                field.push_bytes(path[k..])
+            }
+            'H' => field.push_bytes(root),
+            'h' => {
+                let k = base(path)
+                if k > 0 { field.push_bytes(path[..k - 1]) }
+                else if path.len() == 2 && path[1] == '/' { field.push_byte(path[0]) }
+                else { field.push_byte('.') }
+            }
+            'f' => field.push_bytes(path[base(path)..]),
+            'd' => field.push_u64(level),
+            'y' => field.push_byte(t),
+            'Y' => field.push_byte(if t == 'l' { other_kind(parent, name, false) } else { t }),
+            'l' => { if t == 'l' { field.push_bytes(link_text(path)) } }
+            's' => field.push_u64(std.sys.stat_size(st).to_u64()),
+            'i' => field.push_u64(st.words[1].to_u64()),
+            'D' => field.push_u64(st.words[0].to_u64()),
+            'n' => field.push_u64(st.words[2].to_u64()),
+            'b' => field.push_u64(st.words[8].to_u64()),
+            'k' => field.push_u64((st.words[8].to_u64() + 1) / 2),
+            'U' => field.push_u64(std.sys.stat_uid(st).to_u64()),
+            'G' => field.push_u64(std.sys.stat_gid(st).to_u64()),
+            'M' => {
+                field.push_byte(if t == 'f' { '-' } else { t })
+                field.push_bytes(letters(std.sys.stat_mode(st).to_u32()))
+            }
+            'm' => {
+                let mode = std.sys.stat_mode(st).to_u32()
+                for k in [9u32,6,3,0] {
+                    let v = (mode >> k) & 7
+                    if v > 0 || !field.is_empty() || k == 0 { field.push_byte('0' + v.to_u8()) }
+                }
+            }
+            'A' | 'C' | 'T' => {
+                w.time_text(mut field, st, code, d[at])
+                at += 1
+            }
+            'a' | 'c' | 't' => w.time_text(mut field, st, code, 0),
+            'u' | 'g' => { let _ = w.owner(code == 'u', st, mut field) }
+            _ => {
+                field.push_byte('%')
+                field.push_byte(code)
+            }
+        }
+        if code == 'm' || code == 'd' {
+            if limit == 0 && field.view_of() == b"0"[..] { field.clear() }
+            let digits = if limit == std.u64.MAX { field.len() } else { std.num.max(field.len(), limit) }
+            if digits > 2147483647 { die(b"invalid format precision") }
+            if alternate && code == 'm' && digits == field.len() && (digits == 0 || field.byte(0) != '0') { digits += 1 }
+            let signed = code == 'd' && (plus || space)
+            let count = if signed { digits + 1 } else { digits }
+            let pad = std.num.max(count, width) - count
+            if zeros && !left && limit == std.u64.MAX { digits += pad }
+            else if !left { for _ in 0..pad { s.push_byte(' ') } }
+            if signed { s.push_byte(if plus { '+' } else { ' ' }) }
+            for _ in field.len()..digits { s.push_byte('0') }
+            s.push_bytes(field)
+            if left { for _ in 0..pad { s.push_byte(' ') } }
+            continue
+        }
+        let length = std.num.min(field.len(), limit)
+        if !left { for _ in length..std.num.max(length, width) { s.push_byte(' ') } }
+        s.push_bytes(field.view_range(0, length))
+        if left { for _ in length..std.num.max(length, width) { s.push_byte(' ') } }
+    }
+    if n.kind == LIST {
+        if w.zone.is_none() { w.zone = .Some(kit.Zone.local()) }
+        if w.zone is .Some(z) {
+            let clock: [i64; 1] = [0]
+            let now = kit.Sys.time(mut clock)
+            let recent = st.words[11] > now - 15778476 && st.words[11] <= now
+            z.moment(st.words[11], st.words[12]).put(z, if recent { b"%b %e %H:%M "[..] } else { b"%b %e  %Y "[..] }, mut s)
+        }
+        quoted(mut s, path)
+        if t == 'l' {
+            s.push_str(" -> ")
+            quoted(mut s, link_text(path))
+        }
+        s.push_byte(10)
+    }
+    if n.fd == 1 { w.out.push(s) }
+    else if (try kit.write_all(n.fd, s)).is_err() { w.failed = true }
+}
+
+fn quoted(mut s: std.bytes.Bytes, d: [u8]) {
+    for c in d {
+        if c >= 32 && c < 127 {
+            if c == ' ' || c == 34 || c == 92 { s.push_byte(92) }
+            s.push_byte(c)
+        } else {
+            s.push_byte(92)
+            if c >= 8 && c <= 13 { s.push_byte(b"btnvfr"[c.to_u64() - 8]) }
+            else {
+                s.push_byte('0' + (c >> 6))
+                s.push_byte('0' + ((c >> 3) & 7))
+                s.push_byte('0' + (c & 7))
+            }
+        }
+    }
+}
+
+test "listing escapes whitespace and non-ASCII bytes" {
+    let s = std.bytes.Bytes.new()
+    quoted(mut s, [32, 9, 10, 255])
+    assert s.view_of() == b"\\ \\t\\n\\377"[..]
+}
+
+fn check_path(word: [u8]) needs { kit.Io } {
+    let buf: [u8; 16384] = [0; 16384]
+    let .Some(end) = kit.env_into(b"PATH\0", mut buf) else { return }
+    if end >= buf.len() { die(b"PATH too long to validate") }
+    let at: u64 = 0
+    while at <= end {
+        let stop = std.bytes.find_byte(buf, at, end, ':')
+        let part = buf[at..stop]
+        if part.is_empty() || part == b"."[..] {
+            die(message("The current directory is included in the PATH environment variable, which is insecure in combination with the ", word, " action of find.  Please remove the current directory from your $$PATH (that is, remove \".\", doubled colons, or leading or trailing colons)"))
+        }
+        if part[0] != '/' {
+            let m = kit.phrase_value("The relative path ", part, " is included in the PATH environment variable, which is insecure in combination with the ", word)
+            m.push_str(" action of find.  Please remove that entry from $$PATH")
+            die(m)
+        }
+        at = stop + 1
+    }
+}
+
+fn approve(arg: [u8], path: [u8]) -> bool needs { kit.Io } {
+    let prompt = message("< ", arg[..std.bytes.find_byte(arg, 0, arg.len(), 0)], " ... ")
+    prompt.push_bytes(path)
+    prompt.push_str(" > ? ")
+    if (try kit.write_all(2, prompt)).is_err() { return false }
+    let b: [u8; 1] = [0]
+    let first = true
+    let yes = false
+    while (try kit.read(0, mut b)).unwrap_or(0) == 1 {
+        if b[0] == 10 { break }
+        if first { yes = b[0] == 'y' || b[0] == 'Y' }
+        first = false
+    }
+    yes
+}
+
+// A directory batch must run before the walker descends or closes its descriptor.
+fn Walk.flush_local(mut w: Walk, p: Plan, text: [u8], parent: i32) needs { kit.Io } {
+    for i in 0..p.nodes.len() {
+        if p.nodes[i].local && !w.pending[i].is_empty() { w.batch(p.nodes[i], text, i, parent) }
+    }
+}
+
+fn Walk.action(mut w: Walk, n: Node, text: [u8], i: u64, path: [u8], parent: i32) -> bool needs { kit.Io } {
+    if n.ask {
+        w.out.flush()
+        if !approve(n.arg.of(text), path) { return false }
+    }
+    if !n.local { return w.execute(n, text, i, path, HERE) }
+    let k = base(path)
+    let folder = parent
+    if parent == HERE && k > 0 {
+        try { folder = kit.open(path[..k], 0o2200000)? }
+        catch { std.os.Errno { code } => {
+            problem(path[..k], code)
+            w.failed = true
+            return false
+        } }
+    }
+    let short = bytes(b"./")
+    short.push_bytes(path[k..])
+    let ok = w.execute(n, text, i, short, folder)
+    if parent == HERE && n.fold { w.batch(n, text, i, folder) }
+    if parent == HERE && folder != HERE { let _ = kit.Sys.close(folder) }
+    ok
+}

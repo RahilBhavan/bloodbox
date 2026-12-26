@@ -1,0 +1,120 @@
+namespace find
+
+fn read_table(path: [u8]) -> std.bytes.Bytes needs { kit.Io } {
+    let b = std.bytes.Bytes.new()
+    try {
+        let fd = kit.open(path, 0x80000)?
+        defer { kit.Sys.close(fd) }
+        loop {
+            let old = b.len()
+            b.resize(old + 8192, 0)
+            let got = kit.read(fd, mut b.slice_mut(old, old + 8192))?
+            b.truncate(old + got)
+            if got == 0 { break }
+        }
+    } catch { std.os.Errno { .. } => { b.clear() } }
+    b
+}
+
+/// Read the name and numeric ID fields of a local account or group entry.
+fn account(table: [u8], name: [u8], id: u64) -> Option<(kit.Span, u64)> {
+    let at: u64 = 0
+    while at < table.len() {
+        let end = std.bytes.find_byte(table, at, table.len(), 10)
+        let a = std.bytes.find_byte(table, at, end, ':')
+        let b = std.bytes.find_byte(table, std.num.min(a + 1, end), end, ':')
+        if b < end {
+            let c = std.bytes.find_byte(table, b + 1, end, ':')
+            if natural(table[b + 1..c]) is .Some(value) {
+                if id == value || (!name.is_empty() && table[at..a] == name) {
+                    return .Some((kit.Span { from: at, to: a }, value))
+                }
+            }
+        }
+        at = end + 1
+    }
+    .None
+}
+
+fn Walk.owner(mut w: Walk, user: bool, st: std.sys.CStat, mut field: std.bytes.Bytes) -> bool needs { kit.Io } {
+    if user && w.users.is_empty() { w.users = read_table(b"/etc/passwd") }
+    if !user && w.groups.is_empty() { w.groups = read_table(b"/etc/group") }
+    let table = if user { w.users.view_of() } else { w.groups.view_of() }
+    let id = if user { std.sys.stat_uid(st) } else { std.sys.stat_gid(st) }
+    if account(table, b"", id.to_u64()) is .Some(pair) {
+        let (span, _) = pair
+        field.push_bytes(span.of(table))
+        return true
+    }
+    field.push_u64(id.to_u64())
+    false
+}
+
+fn stamp_index(c: u8) -> u64 { if c == 'a' { 9 } else if c == 'c' { 13 } else { 11 } }
+
+fn Plan.reference(p: Plan, word: [u8], arg: [u8]) -> Node needs { kit.Io } {
+    let a = word[6]
+    let b = word[7]
+    if a == 'B' || b == 'B' { kit.complain(b"This system does not provide a way to find the birth time of a file.") }
+    if std.bytes.find_byte(b"acm", 0, 3, a) == 3 || std.bytes.find_byte(b"acmt", 0, 4, b) == 4 {
+        die(message("invalid predicate `", word, "'"))
+    }
+    let n = Node { kind: NEWER, left: stamp_index(a) }
+    if b == 't' {
+        let .Some(pair) = kit.read_time(arg, (p.now, 0), kit.Zone.local()) else {
+            die(kit.phrase_value("I cannot figure out how to interpret ", arg, " as a date or time", b""))
+            return n
+        }
+        let (sec, ns) = pair
+        n.seconds = sec
+        n.nanos = ns
+    } else {
+        let st = std.sys.CStat { words: [0; 18] }
+        try { let _ = kit.Sys.fstatat(HERE, zero(arg), mut st, if p.follow == 'P' { 256 } else { 0 })? }
+        catch { std.os.Errno { code } => {
+            problem(arg, code)
+            kit.Sys.exit(1)
+        } }
+        let k = stamp_index(b)
+        n.seconds = st.words[k]
+        n.nanos = st.words[k + 1]
+    }
+    n
+}
+
+fn Walk.time_text(mut w: Walk, mut field: std.bytes.Bytes, st: std.sys.CStat, code: u8, part: u8) needs { kit.Io } {
+    let k = stamp_index(code | 32)
+    let sec = st.words[k]
+    let ns = st.words[k + 1]
+    if part == '@' { field.push_i64(sec) }
+    else {
+        if w.zone.is_none() { w.zone = .Some(kit.Zone.local()) }
+        if w.zone is .Some(z) {
+            let moment = z.moment(sec, ns)
+            if part == 0 { moment.put(z, b"%a %b %e %H:%M:%S", mut field) }
+            else if part == '+' { moment.put(z, b"%Y-%m-%d+%H:%M:%S", mut field) }
+            else if part == 'N' { field.push_str("%N") }
+            else { moment.put(z, ['%', part], mut field) }
+        }
+    }
+    if part == 0 || part == '+' || part == '@' || part == 'S' {
+        field.push_byte('.')
+        let divisor: u64 = 100000000
+        while divisor > 0 {
+            field.push_byte('0' + ((ns.to_u64() / divisor) % 10).to_u8())
+            divisor /= 10
+        }
+        field.push_byte('0')
+    }
+    if part == 0 {
+        if w.zone is .Some(z) { z.moment(sec, ns).put(z, b" %Y", mut field) }
+    }
+}
+
+test "match a complete account name or numeric ID" {
+    let table = b"first:x:12:0:\nsecond:x:123:0:\n"
+    assert account(table, b"fir", std.u64.MAX).is_none()
+    assert account(table, b"first", std.u64.MAX).is_some()
+    assert account(table, b"", 123).is_some()
+    assert account(table, b"", 1).is_none()
+}

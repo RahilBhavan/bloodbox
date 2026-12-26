@@ -1,0 +1,248 @@
+/// find [-HLP] [-Olevel] [PATH...] [EXPRESSION] in the C locale.
+/// Supports !, parentheses, AND, OR, comma, depth limits, -xdev, -follow, -files0-from,
+/// name/path/link globs, basic and extended regexes, type, permissions, access, size,
+/// inode, link count, local owners, times, -samefile, -empty, -prune, -quit,
+/// print, -ls, -fls and file output, -exec, -execdir, -ok, -okdir and -delete. Unknown predicates are errors.
+namespace find
+
+const AND: u8 = 1
+const OR: u8 = 2
+const COMMA: u8 = 3
+const NOT: u8 = 4
+const ALWAYS: u8 = 5
+const NEVER: u8 = 6
+const NAME: u8 = 7
+const PATH: u8 = 8
+const TARGET: u8 = 9
+const TYPE: u8 = 10
+const XTYPE: u8 = 11
+const EMPTY: u8 = 12
+const ACCESS: u8 = 13
+const SIZE: u8 = 14
+const LINKS: u8 = 15
+const INODE: u8 = 16
+const UID: u8 = 17
+const GID: u8 = 18
+const PERM: u8 = 19
+const AGE: u8 = 20
+const SAME: u8 = 21
+const NEWER: u8 = 22
+const REGEX: u8 = 23
+const PRUNE: u8 = 24
+const QUIT: u8 = 25
+const PRINT: u8 = 26
+const FORMAT: u8 = 27
+const DELETE: u8 = 28
+const EXEC: u8 = 29
+const UNKNOWN_OWNER: u8 = 30
+const LIST: u8 = 31
+const HERE: i32 = -100
+
+@derive(Copy)
+struct Node {
+    kind: u8 = ALWAYS
+    arg: kit.Span = kit.Span { from: 0, to: 0 }
+    left: u64 = 0
+    right: u64 = 0
+    sign: u8 = 0
+    local: bool = false
+    ask: bool = false
+    fold: bool = false
+    fd: i32 = 1
+    seconds: i64 = 0
+    nanos: i64 = 0
+}
+
+struct Plan {
+    words: kit.Few<kit.Span>
+    at: u64 = 0
+    nodes: Vec<Node> = []
+    patterns: Vec<kit.Regex> = []
+    roots: std.bytes.Bytes = std.bytes.Bytes.new()
+    source: std.bytes.Bytes = std.bytes.Bytes.new()
+    files: bool = false
+    follow: u8 = 'P'
+    minimum: u64 = 0
+    maximum: u64 = std.u64.MAX
+    depth: bool = false
+    explicit_depth: bool = false
+    prune: bool = false
+    one: bool = false
+    ignore: bool = false
+    plain: bool = true
+    extended: bool = false
+    now: i64 = 0
+    previous: kit.Span = kit.Span { from: 0, to: 0 }
+}
+
+fn bytes(d: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(d)
+    b
+}
+
+fn zero(d: [u8]) -> std.bytes.Bytes {
+    let b = bytes(d)
+    b.push_byte(0)
+    b
+}
+
+fn message(before: str, d: [u8], after: str) -> std.bytes.Bytes {
+    let b = kit.phrase_plain(before, d)
+    b.push_str(after)
+    b
+}
+
+fn die(msg: [u8]) needs { kit.Io } {
+    kit.complain(msg)
+    kit.Sys.exit(1)
+}
+
+fn problem(path: [u8], code: i32) needs { kit.Io } {
+    kit.complain(kit.phrase_value("", path, ": ", std.bytes.of_str(kit.reason(code))))
+}
+
+fn Plan.peek(p: Plan, text: [u8]) -> [u8] from { text } {
+    if p.at < p.words.len() { p.words.at(p.at).of(text) } else { text[..0] }
+}
+
+fn Plan.argument(mut p: Plan, word: [u8]) -> kit.Span needs { kit.Io } {
+    if p.at == p.words.len() { die(message("missing argument to `", word, "'")) }
+    let s = p.words.at(p.at)
+    p.at += 1
+    s
+}
+
+fn Plan.add(mut p: Plan, node: Node) -> u64 {
+    p.nodes.push(node)
+    p.nodes.len() - 1
+}
+
+fn operator(d: [u8]) -> u8 {
+    if d == b","[..] { return COMMA }
+    if d == b"-o"[..] || d == b"-or"[..] { return OR }
+    if d == b"-a"[..] || d == b"-and"[..] { return AND }
+    0
+}
+
+/// Parse explicit and implicit conjunctions at the same precedence.
+fn Plan.expr(mut p: Plan, text: [u8], limit: u8) -> u64 needs { kit.Io } {
+    let token = p.argument(b"(")
+    let d = token.of(text)
+    let result: u64 = 0
+    if d == b"("[..] {
+        if p.at == p.words.len() { die(b"invalid expression; expected to find a ')' but didn't see one. Perhaps you need an extra predicate after '('") }
+        if p.peek(text) == b")"[..] { die(b"invalid expression; empty parentheses are not allowed.") }
+        result = p.expr(text, COMMA)
+        if p.peek(text) != b")"[..] { die(b"invalid expression; I was expecting to find a ')' somewhere but did not see one.") }
+        p.at += 1
+    } else if d == b"!"[..] || d == b"-not"[..] {
+        if p.at == p.words.len() { die(kit.phrase_value("expected an expression after ", d, "", b"")) }
+        let sub = p.expr(text, 0)
+        result = p.add(Node { kind: NOT, left: sub })
+    } else {
+        if operator(d) != 0 { die(kit.phrase_value("invalid expression; you have used a binary operator ", d, " with nothing before it.", b"")) }
+        result = p.primary(text, token)
+    }
+    while p.at < p.words.len() {
+        let next = p.words.at(p.at).of(text)
+        if next == b")"[..] { break }
+        let explicit = operator(next)
+        let kind = if explicit == 0 { AND } else { explicit }
+        if kind > limit { break }
+        if explicit != 0 {
+            p.at += 1
+            if p.at == p.words.len() { die(kit.phrase_value("expected an expression after ", next, "", b"")) }
+        }
+        let right = p.expr(text, kind - 1)
+        result = p.add(Node { kind, left: result, right })
+    }
+    result
+}
+
+fn Plan.roots_from(mut p: Plan, path: [u8]) needs { kit.Io } {
+    if !p.roots.is_empty() {
+        kit.complain(kit.phrase_value("extra operand ", p.roots.view_range(0, std.bytes.find_byte(p.roots, 0, p.roots.len(), 0)), "", b""))
+        die(b"file operands cannot be combined with -files0-from")
+    }
+    p.files = true
+    if path == b"-"[..] { p.source.push_str("(standard input)") }
+    else { p.source.push_bytes(path) }
+    let fd: i32 = 0
+    try {
+        if path != b"-"[..] { fd = kit.open(path, 0x80000)? }
+        loop {
+            let n = p.roots.len()
+            p.roots.resize(n + 8192, 0)
+            let got = kit.read(fd, mut p.roots.slice_mut(n, n + 8192))?
+            p.roots.truncate(n + got)
+            if got == 0 { break }
+        }
+    } catch { std.os.Errno { code } => die(kit.phrase_value("cannot open ", path, " for reading: ", std.bytes.of_str(kit.reason(code)))) }
+    if fd != 0 { let _ = kit.Sys.close(fd) }
+    if !p.roots.is_empty() && p.roots.byte(p.roots.len() - 1) != 0 { p.roots.push_byte(0) }
+}
+
+fn run(text: [u8]) -> u8 needs { kit.Io } {
+    let clock: [i64; 1] = [0]
+    let p = Plan { words: kit.Few.new(kit.Span { from: 0, to: 0 }), now: kit.Sys.time(mut clock) }
+    let at = std.bytes.find_byte(text, 0, text.len(), 0) + 1
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), 0)
+        p.words.push(kit.Span { from: at, to: end })
+        at = end + 1
+    }
+    while p.at < p.words.len() {
+        let d = p.words.at(p.at).of(text)
+        if d == b"-H"[..] || d == b"-P"[..] || d == b"-L"[..] { p.follow = d[1] }
+        else if d == b"--"[..] { p.at += 1
+            break
+        } else if !(d.len() == 3 && d[0] == '-' && d[1] == 'O' && d[2] >= '0' && d[2] <= '3') { break }
+        p.at += 1
+    }
+    while p.at < p.words.len() {
+        let d = p.words.at(p.at).of(text)
+        if (d.len() > 1 && d[0] == '-') || d == b"("[..] || d == b"!"[..] { break }
+        p.roots.push_bytes(d)
+        p.roots.push_byte(0)
+        p.at += 1
+    }
+    let root = if p.at < p.words.len() { p.expr(text, COMMA) } else { p.add(Node {}) }
+    if p.at < p.words.len() { die(b"you have too many ')'") }
+    if p.prune && p.depth && !p.explicit_depth { die(b"The -delete action automatically turns on -depth, but -prune does nothing when -depth is in effect.  If you want to carry on anyway, just explicitly use the -depth option.") }
+    if !p.files && p.roots.is_empty() { p.roots.push_bytes(b".\0") }
+    let w = Walk { out: kit.Out.new(), root, matcher: kit.Matcher.new() }
+    for _ in p.nodes { w.pending.push(std.bytes.Bytes.new()) }
+    at = 0
+    let ordinal: u64 = 0
+    while at < p.roots.len() && !w.quit {
+        let end = std.bytes.find_byte(p.roots, at, p.roots.len(), 0)
+        let path = p.roots.view_range(at, end)
+        ordinal += 1
+        if p.files && path.is_empty() {
+            let m = kit.phrase_value("", p.source, ":", b"")
+            m.push_u64(ordinal)
+            m.push_str(": invalid zero-length file name")
+            kit.complain(m)
+            w.failed = true
+            at = end + 1
+            continue
+        }
+        w.visit(p, text, HERE, p.roots.view_range(at, end + 1), path, path, 0, 0)
+        at = end + 1
+    }
+    w.out.flush()
+    for i in 0..p.nodes.len() {
+        if !w.pending[i].is_empty() { w.batch(p.nodes[i], text, i, HERE) }
+        if p.nodes[i].fd > 2 { let _ = kit.Sys.close(p.nodes[i].fd) }
+    }
+    if w.failed { 1 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys } {
+        let args = kit.Args.load()
+        kit.finish(run(args.text()))
+        0
+    }
+}

@@ -1,0 +1,257 @@
+namespace find
+
+struct Walk {
+    out: kit.Out
+    root: u64
+    failed: bool = false
+    quit: bool = false
+    skip: bool = false
+    parents: Vec<(i64, i64)> = []
+    users: std.bytes.Bytes = std.bytes.Bytes.new()
+    groups: std.bytes.Bytes = std.bytes.Bytes.new()
+    zone: Option<kit.Zone> = .None
+    matcher: kit.Matcher
+    pending: Vec<std.bytes.Bytes> = []
+}
+
+fn kind(st: std.sys.CStat) -> u8 {
+    match std.sys.stat_mode(st).to_u32() & 0xf000 {
+        0x4000 => 'd',
+        0x8000 => 'f',
+        0xa000 => 'l',
+        0x1000 => 'p',
+        0x2000 => 'c',
+        0x6000 => 'b',
+        0xc000 => 's',
+        _ => '?',
+    }
+}
+
+fn dots(d: [u8]) -> bool { d == b"."[..] || d == b".."[..] }
+
+fn names(fd: i32, mut list: std.bytes.Bytes, first: bool) needs { kit.Sys } fails { std.os.Errno } {
+    let block: [u8; 8192] = [0; 8192]
+    loop {
+        let got = kit.Sys.getdents64(fd, mut block)?.to_u64()
+        if got == 0 { break }
+        let at: u64 = 0
+        while at < got {
+            let b = block[at..got]
+            let size = b[16].to_u64() | (b[17].to_u64() << 8)
+            at += size
+            let name = b[19..std.bytes.find_byte(b, 19, size, 0)]
+            if dots(name) { continue }
+            list.push_bytes(name)
+            list.push_byte(0)
+            if first { return }
+        }
+    }
+}
+
+fn directory(parent: i32, name: [u8], follow: bool, mut list: std.bytes.Bytes, first: bool) -> i32 needs { kit.Sys } fails { std.os.Errno } {
+    let fd = kit.Sys.openat(parent, name, if follow { 0o2200000 } else { 0o2600000 }, 0)?
+    try { names(fd, mut list, first)? } catch { std.os.Errno { code } => {
+        let _ = kit.Sys.close(fd)
+        fail std.os.Errno { code }
+    } }
+    fd
+}
+
+fn Walk.visit(mut w: Walk, p: Plan, text: [u8], parent: i32, name: [u8], path: [u8], root: [u8], level: u64, device: i64) needs { kit.Io } {
+    let st = std.sys.CStat { words: [0; 18] }
+    let follow = p.follow == 'L' || (level == 0 && p.follow == 'H')
+    let code: i32 = 0
+    try { let _ = kit.Sys.fstatat(parent, name, mut st, if follow { 0 } else { 256 })? }
+    catch { std.os.Errno { code: c } => { code = c } }
+    if code != 0 && follow && (code == 2 || code == 20) && (try kit.Sys.fstatat(parent, name, mut st, 256)).is_ok() { code = 0 }
+    if code != 0 {
+        if !p.ignore || code != 2 || level == 0 {
+            problem(path, code)
+            w.failed = true
+        }
+        return
+    }
+    let dir = kind(st) == 'd'
+    if dir && follow {
+        for (dev, ino) in w.parents {
+            if dev == st.words[0] && ino == st.words[1] {
+                kit.complain(kit.phrase_value("File system loop detected; the following directory is part of the cycle: ", path, "", b""))
+                w.failed = true
+                return
+            }
+        }
+    }
+    w.skip = false
+    if level >= p.minimum && (!p.depth || !dir) { w.apply(p, text, parent, name, path, root, level, st, follow) }
+    if !dir || w.quit { return }
+    if !w.skip && level < p.maximum && (!p.one || level == 0 || device == st.words[0]) {
+        w.flush_local(p, text, parent)
+        let list = std.bytes.Bytes.new()
+        let fd: i32 = -1
+        try { fd = directory(parent, name, follow, mut list, false)? }
+        catch { std.os.Errno { code: c } => {
+            problem(path, c)
+            w.failed = true
+        } }
+        if fd >= 0 {
+            w.parents.push((st.words[0], st.words[1]))
+            let child = bytes(path)
+            if !path.ends_with(b"/") { child.push_byte('/') }
+            let prefix = child.len()
+            let at: u64 = 0
+            while at < list.len() && !w.quit {
+                let end = std.bytes.find_byte(list, at, list.len(), 0)
+                child.truncate(prefix)
+                child.push_bytes(list.view_range(at, end))
+                w.visit(p, text, fd, list.view_range(at, end + 1), child, root, level + 1, st.words[0])
+                at = end + 1
+            }
+            w.flush_local(p, text, fd)
+            w.parents.truncate(w.parents.len() - 1)
+            let _ = kit.Sys.close(fd)
+        }
+    }
+    if p.depth && level >= p.minimum && !w.quit { w.apply(p, text, parent, name, path, root, level, st, follow) }
+}
+
+fn base(path: [u8]) -> u64 {
+    let n = path.len()
+    while n > 1 && path[n - 1] == '/' { n -= 1 }
+    while n > 0 && path[n - 1] != '/' { n -= 1 }
+    n
+}
+
+fn lower(d: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(d.len())
+    for c in d { b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    b
+}
+
+fn glob(pattern: [u8], d: [u8], fold: bool) -> bool {
+    if fold { kit.glob_matches(lower(pattern), lower(d), false) } else { kit.glob_matches(pattern, d, false) }
+}
+
+fn link_text(path: [u8]) -> std.bytes.Bytes needs { kit.Sys } {
+    let s = std.bytes.Bytes.new()
+    s.resize(4096, 0)
+    let n = (try kit.Sys.readlink(zero(path), mut s.slice_mut(0, 4096))).unwrap_or(0)
+    s.truncate(n.to_u64())
+    s
+}
+
+fn other_kind(parent: i32, name: [u8], follow: bool) -> u8 needs { kit.Sys } {
+    let st = std.sys.CStat { words: [0; 18] }
+    try { let _ = kit.Sys.fstatat(parent, name, mut st, if follow { 256 } else { 0 })? }
+    catch { std.os.Errno { code } => return if code == 40 { 'L' } else if code == 2 || code == 20 { 'N' } else { '?' } }
+    kind(st)
+}
+
+fn Node.accept(n: Node, value: u64) -> bool {
+    if n.sign == '+' { value > n.left } else if n.sign == '-' { value < n.left } else { value == n.left }
+}
+
+fn Walk.apply(mut w: Walk, p: Plan, text: [u8], parent: i32, name: [u8], path: [u8], root: [u8], level: u64, st: std.sys.CStat, follow: bool) needs { kit.Io } {
+    if w.eval(p, text, w.root, parent, name, path, root, level, st, follow) && p.plain && !w.quit {
+        w.out.push(path)
+        w.out.push_byte(10)
+    }
+}
+
+fn Walk.eval(mut w: Walk, p: Plan, text: [u8], i: u64, parent: i32, name: [u8], path: [u8], root: [u8], level: u64, st: std.sys.CStat, follow: bool) -> bool needs { kit.Io } {
+    if w.quit { return false }
+    let n = p.nodes[i]
+    if n.kind <= NOT {
+        let left = w.eval(p, text, n.left, parent, name, path, root, level, st, follow)
+        if n.kind == NOT { return !left }
+        if (n.kind == AND && !left) || (n.kind == OR && left) { return left }
+        return w.eval(p, text, n.right, parent, name, path, root, level, st, follow)
+    }
+    let arg = n.arg.of(text)
+    let t = kind(st)
+    let size = std.sys.stat_size(st).to_u64()
+    match n.kind {
+        ALWAYS => true,
+        NEVER => false,
+        NAME => {
+            let from = base(path)
+            let end = path.len()
+            while end > from + 1 && path[end - 1] == '/' { end -= 1 }
+            glob(arg, path[from..end], n.fold)
+        }
+        PATH => glob(arg, path, n.fold),
+        TARGET => t == 'l' && glob(arg, link_text(path), n.fold),
+        REGEX => w.matcher.matches(p.patterns[n.left], path),
+        TYPE | XTYPE => {
+            let c = t
+            if n.kind == XTYPE && (t == 'l' || follow) {
+                let other = other_kind(parent, name, follow)
+                if other >= 'a' { c = other }
+            }
+            c >= 'a' && n.left & (1u64 << (c - 'a').to_u64()) != 0
+        }
+        ACCESS => (try kit.Sys.faccessat(parent, name, n.left.to_i32(), 512)).is_ok(),
+        EMPTY => {
+            if t != 'd' { return t == 'f' && size == 0 }
+            let list = std.bytes.Bytes.new()
+            try {
+                let fd = directory(parent, name, follow, mut list, true)?
+                let _ = kit.Sys.close(fd)
+            } catch { std.os.Errno { code } => {
+                problem(path, code)
+                w.failed = true
+                return false
+            } }
+            list.is_empty()
+        }
+        PERM => {
+            let bits = std.sys.stat_mode(st).to_u64() & 0o7777
+            let mask = if t == 'd' { n.right } else { n.left }
+            if n.sign == '-' { bits & mask == mask } else if n.sign == '/' { mask == 0 || bits & mask != 0 } else { bits == mask }
+        }
+        SIZE => n.accept((size + n.right - 1) / n.right),
+        LINKS => n.accept(st.words[2].to_u64()),
+        INODE => n.accept(st.words[1].to_u64()),
+        UID => n.accept(std.sys.stat_uid(st).to_u64()),
+        GID => n.accept(std.sys.stat_gid(st).to_u64()),
+        SAME => (st.words[0], st.words[1]) == (n.seconds, n.nanos),
+        NEWER => (st.words[n.left], st.words[n.left + 1]) > (n.seconds, n.nanos),
+        UNKNOWN_OWNER => {
+            let tmp = std.bytes.Bytes.new()
+            !w.owner(n.fold, st, mut tmp)
+        }
+        AGE => {
+            let age = p.now - st.words[n.right]
+            if age < 0 { return n.sign == '-' }
+            n.accept(if n.fold { (age.to_u64() + 59) / 60 } else { age.to_u64() / 86400 })
+        }
+        PRUNE => {
+            w.skip = true
+            true
+        }
+        QUIT => {
+            w.quit = true
+            false
+        }
+        LIST => {
+            w.show(n, b"%9i %6k %M %3n %-8u %-8g %8s ", parent, name, path, root, level, st, follow)
+            true
+        }
+        PRINT | FORMAT => {
+            w.show(n, arg, parent, name, path, root, level, st, follow)
+            true
+        }
+        DELETE => {
+            if path == b"."[..] { return true }
+            try { let _ = kit.Sys.unlinkat(parent, name, if t == 'd' { 512 } else { 0 })? }
+            catch { std.os.Errno { code } => {
+                if p.ignore && code == 2 { return true }
+                kit.complain(kit.phrase_value(if t == 'd' { "cannot delete directory " } else { "cannot delete " }, path, ": ", std.bytes.of_str(kit.reason(code))))
+                w.failed = true
+                return false
+            } }
+            true
+        }
+        EXEC => w.action(n, text, i, path, parent),
+        _ => false,
+    }
+}

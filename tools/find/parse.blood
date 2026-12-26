@@ -1,0 +1,259 @@
+namespace find
+
+fn natural(d: [u8]) -> Option<u64> {
+    if d.is_empty() { return .None }
+    let n: u64 = 0
+    for c in d {
+        if c < '0' || c > '9' { return .None }
+        let v = (c - '0').to_u64()
+        if n > (std.u64.MAX - v) / 10 { return .None }
+        n = n * 10 + v
+    }
+    .Some(n)
+}
+
+fn types(word: [u8], d: [u8]) -> u64 needs { kit.Io } {
+    if d.is_empty() { die(message("Arguments to ", word, " should contain at least one letter")) }
+    let bits: u64 = 0
+    for k in 0..d.len() {
+        let c = d[k]
+        if k % 2 == 1 {
+            if c != ',' { die(message("Must separate multiple arguments to ", word, " using: ','")) }
+            continue
+        }
+        if std.bytes.find_byte(b"bcdpfls", 0, 7, c) == 7 {
+            let m = message("Unknown argument to ", word, ": ")
+            m.push_byte(c)
+            die(m)
+        }
+        let bit = 1u64 << (c - 'a').to_u64()
+        if bits & bit != 0 {
+            let m = message("Duplicate file type '", d[k..k + 1], "' in the argument list to ")
+            m.push_bytes(word)
+            m.push_byte('.')
+            die(m)
+        }
+        bits |= bit
+    }
+    if d.len() % 2 == 0 { die(message("Last file type in list argument to ", word, " is missing, i.e., list is ending on: ','")) }
+    bits
+}
+
+fn Node.number(mut n: Node, word: [u8], d: [u8]) needs { kit.Io } {
+    let from: u64 = 0
+    let end = d.len()
+    if end > 0 && (d[0] == '-' || d[0] == '+') {
+        n.sign = d[0]
+        from = 1
+    }
+    if n.kind == SIZE {
+        n.right = 512
+        if end > from && (d[end - 1] < '0' || d[end - 1] > '9') {
+            end -= 1
+            n.right = match d[end] {
+                'b' => 512,
+                'c' => 1,
+                'w' => 2,
+                'k' => 1024,
+                'M' => 1048576,
+                'G' => 1073741824,
+                _ => { die(message("invalid -size type `", d[end..], "'"))
+                    1
+                }
+            }
+        }
+    }
+    let .Some(value) = natural(d[from..end]) else {
+        if n.kind == SIZE { die(message("Invalid argument `", d, "' to -size")) }
+        if n.kind == AGE {
+            let m = message("invalid argument `", d, "' to `")
+            m.push_bytes(word)
+            m.push_byte(39)
+            die(m)
+        }
+        let m = message("non-numeric argument to ", word, ": ")
+        m.push_bytes(kit.quote_value(d))
+        die(m)
+        return
+    }
+    n.left = value
+}
+
+fn Plan.command(mut p: Plan, text: [u8], word: [u8]) -> Node needs { kit.Io } {
+    let local = word.ends_with(b"dir")
+    let ask = word[1] == 'o'
+    if local { check_path(word) }
+    let start = p.at
+    while p.at < p.words.len() {
+        let d = p.words.at(p.at).of(text)
+        let many = !ask && d == b"+"[..] && p.at > start && p.words.at(p.at - 1).of(text) == b"{}"[..]
+        if many || d == b";"[..] {
+            if p.at == start { break }
+            let end = p.words.at(p.at).from
+            let from = p.words.at(start).from
+            if local {
+                let utility = p.words.at(start).of(text)
+                for k in 1..std.num.max(1u64, utility.len()) {
+                    if utility[k - 1] == '{' && utility[k] == '}' {
+                        die(b"You may not use {} within the utility name for -execdir and -okdir, because this is a potential security problem.")
+                    }
+                }
+            }
+            if many {
+                for k in from..end - 3 {
+                    if text[k] == '{' && text[k + 1] == '}' {
+                        die(message("Only one instance of {} is supported with ", word, " ... +"))
+                    }
+                }
+            }
+            p.at += 1
+            p.plain = false
+            return Node { kind: EXEC, local, ask, arg: kit.Span { from, to: if many { end - 3 } else { end } }, fold: many }
+        }
+        p.at += 1
+    }
+    die(message("missing argument to `", word, "'"))
+    Node {}
+}
+
+fn Plan.primary(mut p: Plan, text: [u8], token: kit.Span) -> u64 needs { kit.Io } {
+    let d = token.of(text)
+    if d.is_empty() || d[0] != '-' {
+        kit.complain(message("paths must precede expression: `", d, "'"))
+        let st = std.sys.CStat { words: [0; 18] }
+        if (try kit.Sys.lstat(zero(d), mut st)).is_ok() {
+            kit.complain(message("possible unquoted pattern after predicate `", p.previous.of(text), "'?"))
+        }
+        kit.Sys.exit(1)
+    }
+    p.previous = token
+    let n = Node {}
+    if d == b"-true"[..] || d == b"-noleaf"[..] || d == b"-nowarn"[..] { return p.add(n) }
+    if d.len() == 8 && d.starts_with(b"-newer") {
+        let arg = p.argument(d)
+        n = p.reference(d, arg.of(text))
+    } else if d == b"-nouser"[..] || d == b"-nogroup"[..] {
+        n.kind = UNKNOWN_OWNER
+        n.fold = d[3] == 'u'
+    } else if d == b"-user"[..] || d == b"-group"[..] {
+        let user = d[1] == 'u'
+        n.kind = if user { UID } else { GID }
+        let arg = p.argument(d).of(text)
+        let table = if user { read_table(b"/etc/passwd") } else { read_table(b"/etc/group") }
+        if account(table, arg, std.u64.MAX) is .Some(pair) {
+            let (_, id) = pair
+            n.left = id
+        } else if natural(arg) is .Some(id) { n.left = id }
+        else { die(kit.phrase_value(if user { "invalid user name or UID argument to -user: " } else { "invalid group name or GID argument to -group: " }, arg, "", b"")) }
+    } else if d == b"-context"[..] { die(b"invalid predicate -context: SELinux is not enabled.") }
+    else if d == b"-false"[..] { n.kind = NEVER }
+    else if d == b"-follow"[..] { p.follow = 'L' }
+    else if d == b"-depth"[..] || d == b"-d"[..] {
+        p.depth = true
+        p.explicit_depth = true
+    } else if d == b"-xdev"[..] || d == b"-mount"[..] { p.one = true }
+    else if d == b"-ignore_readdir_race"[..] || d == b"-noignore_readdir_race"[..] { p.ignore = d[1] == 'i' }
+    else if d == b"-empty"[..] { n.kind = EMPTY }
+    else if d == b"-prune"[..] {
+        n.kind = PRUNE
+        p.prune = true
+    } else if d == b"-quit"[..] { n.kind = QUIT }
+    else if d == b"-delete"[..] {
+        n.kind = DELETE
+        p.depth = true
+        p.plain = false
+    } else if d == b"-exec"[..] || d == b"-execdir"[..] || d == b"-ok"[..] || d == b"-okdir"[..] { n = p.command(text, d) }
+    else if d == b"-readable"[..] || d == b"-writable"[..] || d == b"-executable"[..] {
+        n.kind = ACCESS
+        n.left = if d[1] == 'r' { 4 } else if d[1] == 'w' { 2 } else { 1 }
+    } else if d == b"-ls"[..] || d == b"-fls"[..] || d == b"-print"[..] || d == b"-print0"[..] || d == b"-printf"[..] || d == b"-fprint"[..] || d == b"-fprint0"[..] || d == b"-fprintf"[..] {
+        p.plain = false
+        if d[1] == 'f' {
+            let path = p.argument(d).of(text)
+            try { n.fd = kit.Sys.open(zero(path), 0o2001101, 0o666)? } catch { std.os.Errno { code } => {
+                problem(path, code)
+                kit.Sys.exit(1)
+            } }
+        }
+        n.kind = if d.ends_with(b"ls") { LIST } else { PRINT }
+        n.sign = if d[d.len() - 1] == '0' { 0 } else { 10 }
+        if d[d.len() - 1] == 'f' {
+            n.kind = FORMAT
+            n.arg = p.argument(d)
+            check_format(n.arg.of(text))
+        }
+    } else {
+        let options = ["-name","-iname","-path","-ipath","-wholename","-iwholename","-lname","-ilname","-type","-xtype","-size","-links","-inum","-uid","-gid","-perm","-mtime","-mmin","-atime","-amin","-ctime","-cmin","-samefile","-newer","-anewer","-cnewer","-regex","-iregex","-mindepth","-maxdepth","-files0-from","-regextype"]
+        let kinds = [NAME,NAME,PATH,PATH,PATH,PATH,TARGET,TARGET,TYPE,XTYPE,SIZE,LINKS,INODE,UID,GID,PERM,AGE,AGE,AGE,AGE,AGE,AGE,SAME,NEWER,NEWER,NEWER,REGEX,REGEX,ALWAYS,ALWAYS,ALWAYS,ALWAYS]
+        let index: u64 = 0
+        while index < options.len() && std.bytes.of_str(options[index]).view_of() != d { index += 1 }
+        if index == options.len() { die(message("unknown predicate `", d, "'")) }
+        n.kind = kinds[index]
+        n.fold = d[1] == 'i'
+        n.arg = p.argument(d)
+        let arg = n.arg.of(text)
+        match n.kind {
+            ALWAYS => {
+                if d == b"-files0-from"[..] { p.roots_from(arg) }
+                else if d == b"-regextype"[..] {
+                    if arg == b"posix-extended"[..] || arg == b"egrep"[..] { p.extended = true }
+                    else if arg == b"posix-basic"[..] || arg == b"emacs"[..] || arg == b"grep"[..] { p.extended = false }
+                    else { die(kit.phrase_value("unknown regex type ", arg, "", b"")) }
+                } else {
+                    let .Some(level) = natural(arg) else {
+                        let m = message("Expected a positive decimal integer argument to ", d, ", but got ")
+                        m.push_bytes(kit.quote_value(arg))
+                        die(m)
+                        return 0
+                    }
+                    if d[2] == 'i' { p.minimum = level } else { p.maximum = level }
+                }
+            }
+            TYPE | XTYPE => { n.left = types(d, arg) }
+            SIZE | LINKS | UID | GID | INODE | AGE => {
+                n.number(d, arg)
+                if n.kind == AGE {
+                    n.right = if d[1] == 'a' { 9 } else if d[1] == 'c' { 13 } else { 11 }
+                    n.fold = d.len() == 5
+                }
+            }
+            PERM => {
+                let start: u64 = 0
+                if !arg.is_empty() && (arg[0] == '-' || arg[0] == '/') {
+                    n.sign = arg[0]
+                    start = 1
+                }
+                let .Some(mode) = kit.Mode.read(arg[start..]) else {
+                    die(kit.phrase_value("invalid file mode ", arg, "", b""))
+                    return 0
+                }
+                let (file, _) = mode.apply(0, false, 0)
+                let (dir, _) = mode.apply(0, true, 0)
+                n.left = file.to_u64()
+                n.right = dir.to_u64()
+            }
+            NEWER | SAME => {
+                let st = std.sys.CStat { words: [0; 18] }
+                try { let _ = kit.Sys.fstatat(HERE, zero(arg), mut st, if p.follow == 'P' { 256 } else { 0 })? }
+                catch { std.os.Errno { code } => {
+                    problem(arg, code)
+                    kit.Sys.exit(1)
+                } }
+                let (sec, ns) = if n.kind == SAME { (st.words[0], st.words[1]) } else { (st.words[11], st.words[12]) }
+                n.seconds = sec
+                n.nanos = ns
+                n.left = if d[1] == 'a' { 9 } else if d[1] == 'c' { 13 } else { 11 }
+            }
+            REGEX => {
+                let patterns = kit.Patterns.new(kit.Style { extended: p.extended, fold: n.fold, whole: true })
+                n.left = p.patterns.len()
+                try {
+                    patterns.add(arg)?
+                    p.patterns.push(patterns.finish(.Lines)?)
+                } catch { kit.BadPattern { why } => die(kit.phrase_value("failed to compile regular expression ", arg, ": ", std.bytes.of_str(why))) }
+            }
+            _ => {}
+        }
+    }
+    p.add(n)
+}
