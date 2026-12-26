@@ -1,6 +1,7 @@
 """Compare a tool with the original on synthetic inputs: check.py NAME BINARY [SEED [ROUNDS]].
 
-Cases live in cases/NAME.py. Exit code, output and error text must all match. SCENARIOS there are
+Cases live in cases/NAME.py. Exit code, output and error text must all match. PREPARE there adds
+to the folder that all cases share. SCENARIOS there are
 functions that start the tool themselves, to change its files while it runs. Where bubblewrap
 works, both programs run with only their temporary folder writable and no network.
 """
@@ -64,7 +65,7 @@ TEXT = [name for name in FILES if not name.startswith(OWN)]
 
 # These can destroy data or signal other processes, so they never run without the sandbox.
 RISKY = {'rm', 'rmdir', 'unlink', 'mv', 'cp', 'dd', 'ln', 'install', 'truncate', 'chmod', 'rsync', 'kill', 'pkill',
-         'pidwait', 'tar', 'cpio', 'unzip', 'xargs', 'find', 'git', 'make', 'sync', 'sed'}
+         'pidwait', 'tar', 'cpio', 'unzip', 'xargs', 'find', 'git', 'make', 'sync', 'sed', 'mkdir'}
 
 
 def sandbox(folder):
@@ -137,8 +138,8 @@ def main():
         if want[0] == 'timeout':   # the original never answered, so there is nothing to compare with
             skipped += 1
             return
-        want = (*want[:2], want[2].replace(theirs, name.encode()))
-        got = (*got[:2], got[2].replace(own, name.encode()))
+        want = (want[0], *(x.replace(theirs, name.encode()) for x in want[1:]))
+        got = (got[0], *(x.replace(own, name.encode()) for x in got[1:]))
         if want != got:
             failed += 1
             if failed <= 5:
@@ -155,8 +156,13 @@ def main():
         for file, data in FILES.items():
             with open(os.path.join(folder, file), 'wb') as handle:
                 handle.write(data)
-        for case in cases:
-            compare(case, *(run(box + command, case, folder, spec.get('POSITION')) for command in (original, [mine])))
+        if 'PREPARE' in spec:
+            spec['PREPARE'](folder)
+        # Tools that change nothing can have several cases at once.
+        with ThreadPoolExecutor(8 if spec.get('READS_ONLY') else 1) as pool:
+            both = lambda case: [run(box + command, case, folder, spec.get('POSITION')) for command in (original, [mine])]
+            for case, results in zip(cases, pool.map(both, cases)):
+                compare(case, *results)
         # No tool rebuilds these two. They must be refused, never ignored.
         for case in (['--help'], ['--version']):
             want, got = (run(box + command, case, folder) for command in (original, [mine]))
