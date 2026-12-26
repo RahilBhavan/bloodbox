@@ -25,6 +25,7 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 | `cp` | correct, not measured yet | | copy several folders at once |
 | `jq` | correct, not measured yet | | `NOTES.md` lists the few known differences; speed |
 | `timeout` | checks pass, not measured yet | | check core dump races and measure signal setup |
+| `printf` | C locale checks pass, not measured yet | | measure decimal conversion and small allocations |
 
 ## What every tool can reuse
 

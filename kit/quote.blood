@@ -23,6 +23,13 @@ priv fn fits_double(c: u8, first: bool) -> bool {
 /// `name` as a shell would accept it: bare when safe, else in quotes, with `$'\n'` for control bytes.
 /// `always` quotes safe names too.
 pub fn quote(name: [u8], always: bool) -> std.bytes.Bytes {
+    shell_quote(name, always, false)
+}
+
+/// A colon is special in a diagnostic file name but ordinary in a shell argument.
+pub fn shell_word(name: [u8]) -> std.bytes.Bytes { shell_quote(name, false, true) }
+
+priv fn shell_quote(name: [u8], always: bool, word: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(name.len() + 2)
     let plain = !always && !name.is_empty()
     let quotes = false
@@ -31,7 +38,7 @@ pub fn quote(name: [u8], always: bool) -> std.bytes.Bytes {
         let c = name[i]
         if c == '\'' { quotes = true }
         if !fits_double(c, i == 0) { double_ok = false }
-        if !is_plain(c, i == 0) { plain = false }
+        if !is_plain(c, i == 0) && !(word && c == ':') { plain = false }
     }
     if name.len() == 1 && (name[0] == '{' || name[0] == '}') { plain = false }
     if plain {

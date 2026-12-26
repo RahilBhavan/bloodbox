@@ -1,0 +1,347 @@
+/// Decimal digits, least significant first. A value is the integer in digits times ten to the power scale.
+/// Keep exact digits until rounding to the 64 significant bits of the original's extended precision.
+namespace printf
+
+struct Decimal {
+    digits: Vec<u8>
+    scale: i64 = 0
+}
+
+fn Decimal.times(mut a: Decimal, factor: u64, extra: u64) {
+    let carry = extra
+    for k in 0..a.digits.len() {
+        carry += a.digits[k].to_u64() * factor
+        a.digits[k] = (carry % 10).to_u8()
+        carry /= 10
+    }
+    while carry != 0 {
+        a.digits.push((carry % 10).to_u8())
+        carry /= 10
+    }
+}
+
+/// Multiplication by a negative power of two uses 5/10 for each half.
+fn Decimal.shift(mut a: Decimal, bits: i64) {
+    let left = bits
+    while left > 0 {
+        let n = if left > 59 { 59 } else { left }
+        a.times(1u64 << n.to_u64(), 0)
+        left -= n
+    }
+    while left < 0 {
+        let factor: u64 = 1
+        while left < 0 && factor < 100000000000000000 {
+            factor *= 5
+            a.scale -= 1
+            left += 1
+        }
+        a.times(factor, 0)
+    }
+}
+
+fn Decimal.point(a: Decimal) -> i64 { a.digits.len().to_i64() + a.scale }
+
+fn Decimal.at(a: Decimal, index: i64) -> u8 {
+    if index < 0 || index >= a.digits.len().to_i64() { 0 } else { a.digits[a.digits.len() - 1 - index.to_u64()] }
+}
+
+fn Decimal.below(a: Decimal, boundary: [u8]) -> bool {
+    if a.point() != boundary.len().to_i64() { return a.point() < boundary.len().to_i64() }
+    for k in 0..boundary.len() {
+        let c = a.at(k.to_i64()) + '0'
+        if c != boundary[k] { return c < boundary[k] }
+    }
+    false
+}
+
+fn Decimal.tail(a: Decimal, from: i64) -> bool {
+    let k = from
+    while k < a.digits.len().to_i64() {
+        if a.at(k) != 0 { return true }
+        k += 1
+    }
+    false
+}
+
+fn Decimal.up(a: Decimal, keep: i64) -> bool {
+    let c = a.at(keep)
+    c > 5 || (c == 5 && (a.at(keep - 1) & 1 != 0 || a.tail(keep + 1)))
+}
+
+struct Real {
+    negative: bool = false
+    special: u8 = 0
+    bits: u64 = 0
+    power: i64 = 0
+    range: bool = false
+}
+
+fn Decimal.binary(mut a: Decimal, offset: i64) -> Real {
+    let x = Real {}
+    if a.digits.is_empty() { return x }
+    // Start within a few shifts of [2^63,2^64), then compare with the exact boundaries.
+    let estimate = (a.point() - 1) * 332193 / 100000 + offset
+    if estimate > 16390 { return Real { special: 'i', range: true } }
+    if estimate < -16455 { return Real { range: true } }
+    x.power = if estimate - 63 < -16445 { -16445 } else { estimate - 63 }
+    a.shift(offset - x.power)
+    while x.power > -16445 && a.below(b"9223372036854775808") {
+        a.shift(1)
+        x.power -= 1
+    }
+    while !a.below(b"18446744073709551616") {
+        a.shift(-1)
+        x.power += 1
+    }
+    let k: i64 = 0
+    while k < a.point() {
+        x.bits = x.bits * 10 + a.at(k).to_u64()
+        k += 1
+    }
+    x.range = x.power == -16445 && x.bits < 9223372036854775808u64 && a.tail(a.point())
+    if a.up(a.point()) {
+        if x.bits == std.u64.MAX {
+            x.bits = 9223372036854775808u64
+            x.power += 1
+        } else { x.bits += 1 }
+    }
+    if x.power > 16320 { return Real { special: 'i', range: true } }
+    x
+}
+
+fn starts(d: [u8], word: [u8]) -> bool {
+    if d.len() < word.len() { return false }
+    for k in 0..word.len() { if d[k] | 32 != word[k] { return false } }
+    true
+}
+
+fn parse_real(d: [u8]) -> (Real, u64) {
+    if starts(d, b"inf") { return (Real { special: 'i' }, if starts(d, b"infinity") { 8 } else { 3 }) }
+    if starts(d, b"nan") {
+        let k: u64 = 3
+        if d.len() > 3 && d[3] == '(' {
+            k += 1
+            while k < d.len() && (digit(d[k]) < 10 || d[k] == '_' || ((d[k] | 32) >= 'a' && (d[k] | 32) <= 'z')) { k += 1 }
+            if k < d.len() && d[k] == ')' { k += 1 } else { k = 3 }
+        }
+        return (Real { special: 'n' }, k)
+    }
+    let base16 = d.len() >= 3 && d[0] == '0' && (d[1] | 32) == 'x' && (digit(d[2]) < 16 || (d[2] == '.' && d.len() > 3 && digit(d[3]) < 16))
+    let at: u64 = if base16 { 2 } else { 0 }
+    let seen = false
+    let point = false
+    let scale: i64 = 0
+    let a = Decimal { digits: [] }
+    let omitted: i64 = 0
+    let sticky = false
+    while at < d.len() {
+        if d[at] == '.' && !point { point = true }
+        else {
+            let v = digit(d[at])
+            if v >= (if base16 { 16u64 } else { 10u64 }) { break }
+            seen = true
+            if point { scale -= if base16 { 4 } else { 1 } }
+            // The first 18 significant hexadecimal digits cover all 64 bits and the rounding bit.
+            if base16 && a.digits.len() >= 22 {
+                omitted += 4
+                if v != 0 { sticky = true }
+            } else if base16 { a.times(16, v) }
+            else if v != 0 || !a.digits.is_empty() { a.digits.push(v.to_u8()) }
+        }
+        at += 1
+    }
+    if !seen { return (Real {}, 0) }
+    scale += omitted
+    if sticky {
+        a.times(16, 1)
+        scale -= 4
+    }
+    if at < d.len() && (d[at] | 32) == (if base16 { 'p' } else { 'e' }) {
+        let k = at + 1
+        let minus = k < d.len() && d[k] == '-'
+        if minus || (k < d.len() && d[k] == '+') { k += 1 }
+        let (n, end) = count(d, k)
+        if end > k {
+            scale += if minus { 0 - n.to_i64() } else { n.to_i64() }
+            at = end
+        }
+    }
+    if !base16 {
+        for k in 0..a.digits.len() / 2 {
+            let j = a.digits.len() - 1 - k
+            let v = a.digits[k]
+            a.digits[k] = a.digits[j]
+            a.digits[j] = v
+        }
+        a.scale = scale
+        scale = 0
+    }
+    (a.binary(scale), at)
+}
+
+fn Printer.read_real(mut p: Printer, d: [u8]) -> Real needs { kit.Io } {
+    if p.character(d) is .Some(c) {
+        let a = Decimal { digits: [] }
+        a.times(1, c)
+        return a.binary(0)
+    }
+    let (neg, start) = sign(d)
+    let (x, used) = parse_real(d[start..])
+    if used == 0 { p.problem(d, "expected a numeric value") }
+    else if x.range { p.problem(d, "Numerical result out of range") }
+    else if start + used < d.len() { p.problem(d, "value not completely converted") }
+    x.negative = neg && used > 0
+    x
+}
+
+/// Round once, ties to even. Carrying past the first digit changes the exponent for %g.
+fn Decimal.round(mut a: Decimal, keep: i64) {
+    if keep >= a.digits.len().to_i64() { return }
+    let more = a.up(keep)
+    if keep <= 0 {
+        a.scale = a.point() - keep
+        a.digits.clear()
+        if more { a.digits.push(1) }
+        return
+    }
+    let cut = a.digits.len() - keep.to_u64()
+    let carry: u8 = if more { 1 } else { 0 }
+    for k in 0..keep.to_u64() {
+        let n = a.digits[k + cut] + carry
+        a.digits[k] = n % 10
+        carry = n / 10
+    }
+    a.digits.truncate(keep.to_u64())
+    if carry > 0 { a.digits.push(1) }
+    a.scale += cut.to_i64()
+}
+
+fn exponent(mut s: std.bytes.Bytes, c: u8, n: i64) {
+    s.push_byte(c)
+    s.push_byte(if n < 0 { '-' } else { '+' })
+    let mag = if n < 0 { 0 - n } else { n }
+    if mag < 10 && (c | 32) == 'e' { s.push_byte('0') }
+    s.push_u64(mag.to_u64())
+}
+
+fn decimal_text(mut s: std.bytes.Bytes, f: Field, x: Real) {
+    let a = Decimal { digits: [] }
+    a.times(1, x.bits)
+    if x.bits != 0 { a.shift(x.power) }
+    let precision: i64 = if f.precise { f.precision.to_i64() } else { 6 }
+    let kind = f.kind | 32
+    if kind == 'g' && precision == 0 { precision = 1 }
+    let keep = if kind == 'f' { a.point() + precision } else if kind == 'e' { precision + 1 } else { precision }
+    a.round(keep)
+    let point: i64 = if a.digits.is_empty() { 1 } else { a.point() }
+    let scientific = kind == 'e' || (kind == 'g' && (point <= -4 || point > precision))
+    let before = if scientific { 1 } else { point }
+    if kind == 'g' {
+        precision -= before
+        if !f.alternate {
+            if precision > a.digits.len().to_i64() - before { precision = a.digits.len().to_i64() - before }
+            while precision > 0 && a.at(before + precision - 1) == 0 { precision -= 1 }
+        }
+    }
+    if before <= 0 { s.push_byte('0') }
+    let k: i64 = 0
+    while k < before {
+        s.push_byte('0' + a.at(k))
+        k += 1
+    }
+    if precision > 0 || f.alternate { s.push_byte('.') }
+    k = 0
+    while k < precision {
+        s.push_byte('0' + a.at(before + k))
+        k += 1
+    }
+    if scientific { exponent(mut s, if f.kind < 'a' { 'E' } else { 'e' }, point - 1) }
+}
+
+fn hexadecimal(mut s: std.bytes.Bytes, f: Field, x: Real) {
+    let bits = x.bits
+    let power = if bits == 0 { 0 } else { x.power + 60 }
+    let precision: u64 = if f.precise { f.precision } else { 15 }
+    if !f.precise {
+        while precision > 0 && ((bits >> ((15 - precision) * 4)) & 15) == 0 { precision -= 1 }
+    } else if precision < 15 {
+        let cut = (15 - precision) * 4
+        let half = 1u64 << (cut - 1)
+        let rest = bits & (half * 2 - 1)
+        bits >>= cut
+        if rest > half || (rest == half && bits & 1 != 0) { bits += 1 }
+        if bits == 1u64 << (64 - cut) {
+            bits >>= 4
+            power += 4
+        }
+        bits <<= cut
+    }
+    let upper = f.kind == 'A'
+    s.push_byte(hex(bits >> 60, upper))
+    if precision > 0 || f.alternate { s.push_byte('.') }
+    for k in 0..precision {
+        bits <<= 4
+        s.push_byte(hex(bits >> 60, upper))
+    }
+    exponent(mut s, if upper { 'P' } else { 'p' }, power)
+}
+
+fn Printer.real(mut p: Printer, field: Field, d: [u8], given: bool) needs { kit.Io } {
+    let f = field
+    let x = if given { p.read_real(d) } else { Real {} }
+    let lead: [u8; 3] = [0; 3]
+    let len: u64 = 0
+    lead[0] = polarity(f, x.negative)
+    if lead[0] != 0 { len = 1 }
+    // Even the smallest extended value terminates within 16445 fractional decimal places.
+    // Emit any further zeroes directly instead of allocating a buffer of the requested size.
+    let extra: u64 = 0
+    if x.special == 0 && f.precision > 16500 {
+        if (f.kind | 32) != 'g' || f.alternate { extra = f.precision - 16500 }
+        f.precision = 16500
+    }
+    let s = std.bytes.Bytes.new()
+    if x.special != 0 {
+        f.zero = false
+        if x.special == 'i' { s.push_str(if f.kind < 'a' { "INF" } else { "inf" }) }
+        else { s.push_str(if f.kind < 'a' { "NAN" } else { "nan" }) }
+    } else if (f.kind | 32) == 'a' {
+        lead[len] = '0'
+        lead[len + 1] = if f.kind == 'A' { 'X' } else { 'x' }
+        len += 2
+        hexadecimal(mut s, f, x)
+    } else { decimal_text(mut s, f, x) }
+    if f.local_digits && x.special == 0 {
+        // The C locale has empty alternative digits for floating conversions.
+        // Width is counted before substitution, including zero padding.
+        let size = len + s.len() + extra
+        let pad = std.num.max(size, f.width) - size
+        if !f.left && !f.zero { p.pad(' ', pad) }
+        p.out.push(lead[..len])
+        for c in s.view_of() { if digit(c) >= 10 { p.out.push_byte(c) } }
+        if f.left { p.pad(' ', pad) }
+    } else if extra > 0 {
+        let size = len + s.len() + extra
+        let pad = std.num.max(size, f.width) - size
+        if !f.left && !f.zero { p.pad(' ', pad) }
+        p.out.push(lead[..len])
+        if !f.left && f.zero { p.pad('0', pad) }
+        let marker: u8 = if (f.kind | 32) == 'a' { 'p' } else { 'e' }
+        let split = std.bytes.find_byte2(s, 0, s.len(), marker, marker - 32)
+        p.out.push(s.view_range(0, split))
+        p.pad('0', extra)
+        p.out.push(s.view_range(split, s.len()))
+        if f.left { p.pad(' ', pad) }
+    } else { p.field(f, lead[..len], s, 0) }
+}
+
+test "extended significand and halfway rounding" {
+    let (x, n) = parse_real(b"0.1")
+    assert n == 3
+    assert x.bits == 0xcccccccccccccccdu64
+    assert x.power == -67
+    let (a, _) = parse_real(b"0x1.0000000000000001")
+    assert a.bits == 0x8000000000000000u64
+    let (b, _) = parse_real(b"0x1.00000000000000011")
+    assert b.bits == 0x8000000000000001u64
+}

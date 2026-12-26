@@ -1,0 +1,284 @@
+/// printf [--] FORMAT [ARGUMENT]... in the C locale.
+/// Supports positional arguments, flags, width, precision, escapes, b q c s d i u o x X f F e E g G a A.
+/// Refuses --help and --version.
+namespace printf
+
+struct Printer {
+    out: kit.Out
+    args: kit.Few<kit.Span>
+    base: u64 = 0
+    next: u64 = 0
+    used: u64 = 0
+    failed: bool = false
+    stopped: bool = false
+}
+
+@derive(Copy)
+struct Field {
+    left: bool = false
+    zero: bool = false
+    plus: bool = false
+    space: bool = false
+    alternate: bool = false
+    group: bool = false
+    local_digits: bool = false
+    width: u64 = 0
+    precise: bool = false
+    precision: u64 = 0
+    kind: u8 = 0
+}
+
+fn Printer.error(mut p: Printer, msg: [u8]) needs { kit.Io } {
+    kit.complain(msg)
+    p.failed = true
+    p.stopped = true
+}
+
+fn Printer.take(mut p: Printer, position: u64) -> Option<kit.Span> {
+    let n = position
+    if n == 0 {
+        p.next += 1
+        n = p.next
+    }
+    p.used = std.num.max(p.used, n)
+    if n > p.args.len() - p.base { return .None }
+    .Some(p.args.at(p.base + n - 1))
+}
+
+fn digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() }
+    else if (c | 32) >= 'a' && (c | 32) <= 'f' { (c | 32).to_u64() - 87 }
+    else { 16 }
+}
+
+fn hex(n: u64, upper: bool) -> u8 {
+    if n < 10 { '0' + n.to_u8() } else if upper { 'A' + (n - 10).to_u8() } else { 'a' + (n - 10).to_u8() }
+}
+
+fn Printer.escape(mut p: Printer, t: [u8], start: u64, operand: bool) -> u64 needs { kit.Io } {
+    let at = start + 1
+    if at == t.len() {
+        p.out.push_byte('\\')
+        return at
+    }
+    let c = t[at]
+    at += 1
+    match c {
+        'a' => p.out.push_byte(7),
+        'b' => p.out.push_byte(8),
+        'c' => {
+            p.failed = false
+            p.stopped = true
+        }
+        'e' => p.out.push_byte(27),
+        'f' => p.out.push_byte(12),
+        'n' => p.out.push_byte(10),
+        'r' => p.out.push_byte(13),
+        't' => p.out.push_byte(9),
+        'v' => p.out.push_byte(11),
+        '\\' | '"' => p.out.push_byte(c),
+        'x' | 'u' | 'U' => {
+            let count: u64 = if c == 'x' { 2 } else if c == 'u' { 4 } else { 8 }
+            let end = at + count
+            let n: u64 = 0
+            while at < end && at < t.len() && digit(t[at]) < 16 {
+                n = n * 16 + digit(t[at])
+                at += 1
+            }
+            if at != end && (c != 'x' || at == start + 2) {
+                p.error(b"missing hexadecimal number in escape")
+            } else if c == 'x' || n < 128 { p.out.push_byte(n.to_u8()) }
+            else {
+                let bad = n >= 55296 && n <= 57343
+                let s = std.bytes.Bytes.new()
+                if bad { s.push_str("invalid universal character name ") }
+                s.push_str(if n <= 65535 { "\\u" } else { "\\U" })
+                let k: u64 = if n <= 65535 { 4 } else { 8 }
+                while k > 0 {
+                    k -= 1
+                    s.push_byte(hex((n >> (4 * k)) & 15, !bad))
+                }
+                if bad { p.error(s) } else { p.out.push(s) }
+            }
+        }
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            let end = at + if operand && c == '0' { 3 } else { 2 }
+            let n = digit(c)
+            while at < end && at < t.len() && digit(t[at]) < 8 {
+                n = n * 8 + digit(t[at])
+                at += 1
+            }
+            p.out.push_byte((n & 255).to_u8())
+        }
+        _ => p.out.push(t[start..at]),
+    }
+    at
+}
+
+fn Printer.escaped(mut p: Printer, d: [u8]) needs { kit.Io } {
+    let at: u64 = 0
+    while at < d.len() && !p.stopped {
+        let k = std.bytes.find_byte(d, at, d.len(), '\\')
+        p.out.push(d[at..k])
+        if k == d.len() { break }
+        at = p.escape(d, k, true)
+    }
+}
+
+fn count(d: [u8], from: u64) -> (u64, u64) {
+    let at = from
+    let n: u64 = 0
+    while at < d.len() && digit(d[at]) < 10 {
+        if n <= 2147483648 { n = n * 10 + digit(d[at]) }
+        at += 1
+    }
+    (n, at)
+}
+
+fn position(d: [u8], from: u64) -> (u64, u64) {
+    let (n, at) = count(d, from)
+    if n > 0 && n <= 2147483647 && at < d.len() && d[at] == 36 { (n, at + 1) } else { (0, from) }
+}
+
+fn Printer.spec(mut p: Printer, d: [u8], start: u64, text: [u8]) -> u64 needs { kit.Io } {
+    if start + 1 < d.len() && d[start + 1] == '%' {
+        p.out.push_byte('%')
+        return start + 2
+    }
+    let (pos, at) = position(d, start + 1)
+    let simple = at
+    let f = Field {}
+    while at < d.len() {
+        match d[at] {
+            '-' => { f.left = true }
+            '+' => { f.plus = true }
+            ' ' => { f.space = true }
+            '0' => { f.zero = true }
+            '#' => { f.alternate = true }
+            'I' => {
+                f.group = true
+                f.local_digits = true
+            }
+            39 => { f.group = true }
+            _ => break,
+        }
+        at += 1
+    }
+    for precision in [false, true] {
+        if precision {
+            if at >= d.len() || d[at] != '.' { break }
+            f.precise = true
+            at += 1
+        }
+        let n: u64 = 0
+        if at < d.len() && d[at] == '*' {
+            let (which, end) = position(d, at + 1)
+            at = end
+            if p.take(which) is .Some(span) {
+                let arg = span.of(text)
+                let (negative, value) = p.integer(arg, true)
+                if negative && precision { f.precise = false }
+                else if value > 2147483647 {
+                    p.error(kit.phrase_value(if precision { "invalid precision: " } else { "invalid field width: " }, arg, "", b""))
+                    return at
+                } else {
+                    if negative { f.left = true }
+                    n = value
+                }
+            }
+        } else {
+            let (value, end) = count(d, at)
+            n = value
+            at = end
+        }
+        if precision { f.precision = n } else { f.width = n }
+    }
+    while at < d.len() && std.bytes.find_byte(b"hlLjtz", 0, 6, d[at]) < 6 { at += 1 }
+    if at < d.len() { f.kind = d[at] }
+    let valid = match f.kind {
+        'q' | 'b' => at == simple,
+        'c' | 's' => !f.group && !f.alternate && !f.zero && (f.kind == 's' || !f.precise),
+        'i' | 'd' | 'u' => !f.alternate,
+        'o' | 'x' | 'X' | 'e' | 'E' | 'a' | 'A' => !f.group,
+        'f' | 'F' | 'g' | 'G' => true,
+        _ => false,
+    }
+    if !valid {
+        let msg = std.bytes.Bytes.new()
+        msg.push_bytes(d[start..std.num.min(at + 1, d.len())])
+        msg.push_str(": invalid conversion specification")
+        p.error(msg)
+        return at
+    }
+    if f.width > 2147483647 || f.precision > 2147483647 {
+        p.error(b"write error")
+        return at
+    }
+    let arg = p.take(pos)
+    let value = if arg is .Some(s) { s.of(text) } else { text[..0] }
+    match f.kind {
+        'b' => p.escaped(value),
+        'q' => { if arg.is_some() { p.out.push(kit.shell_word(value)) } }
+        's' => p.field(f, b"", value[..if f.precise { std.num.min(value.len(), f.precision) } else { value.len() }], 0),
+        'c' => {
+            let c: u8 = if value.is_empty() { 0 } else { value[0] }
+            p.field(f, b"", [c], 0)
+        }
+        'd' | 'i' | 'u' | 'o' | 'x' | 'X' => p.whole(f, value, arg.is_some()),
+        _ => p.real(f, value, arg.is_some()),
+    }
+    at + 1
+}
+
+fn run(text: [u8]) -> u8 needs { kit.Io } {
+    let p = Printer { out: kit.Out.new(), args: kit.Few.new(kit.Span { from: 0, to: 0 }) }
+    let at = std.bytes.find_byte(text, 0, text.len(), 0) + 1
+    let format: Option<kit.Span> = .None
+    let first = true
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), 0)
+        let span = kit.Span { from: at, to: end }
+        let word = span.of(text)
+        if first && end + 1 == text.len() && (word == b"--help"[..] || word == b"--version"[..]) {
+            kit.complain(kit.phrase_plain("this rebuild has no ", word))
+            return 1
+        }
+        if !first || word != b"--"[..] {
+            if format.is_none() { format = .Some(span) } else { p.args.push(span) }
+        }
+        first = false
+        at = end + 1
+    }
+    let .Some(fmt) = format else {
+        kit.usage(b"missing operand", 1)
+        return 1
+    }
+    let d = fmt.of(text)
+    loop {
+        p.next = 0
+        p.used = 0
+        at = 0
+        while at < d.len() && !p.stopped {
+            let k = std.bytes.find_byte2(d, at, d.len(), '%', '\\')
+            p.out.push(d[at..k])
+            if k == d.len() { break }
+            at = if d[k] == '%' { p.spec(d, k, text) } else { p.escape(d, k, false) }
+        }
+        if p.stopped || p.used >= p.args.len() - p.base { break }
+        if p.used == 0 {
+            kit.complain(kit.phrase_value("warning: ignoring excess arguments, starting with ", p.args.at(p.base).of(text), "", b""))
+            break
+        }
+        p.base += p.used
+    }
+    p.out.flush()
+    if p.failed { 1 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys } {
+        let args = kit.Args.load()
+        kit.finish(run(args.text()))
+        0
+    }
+}
