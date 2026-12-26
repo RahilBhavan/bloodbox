@@ -1,0 +1,128 @@
+namespace ps
+
+struct Task {
+    pid: u64
+    state: u8 = 0
+    name: std.bytes.Bytes = std.bytes.Bytes.new()
+    args: std.bytes.Bytes = std.bytes.Bytes.new()
+    // One-based field numbers from proc_pid_stat(5).
+    stat: [i64; 53] = [0; 53]
+    ids: [u64; 8] = [0; 8]
+    rss: u64 = 0
+    locked: bool = false
+}
+
+fn path(pid: u64) -> std.bytes.Bytes {
+    let d = std.bytes.Bytes.new()
+    d.push_str("/proc/")
+    d.push_u64(pid)
+    d
+}
+
+fn read(base: [u8], file: str) -> std.bytes.Bytes needs { kit.Io } {
+    let p = kit.phrase_plain("", base)
+    p.push_str(file)
+    kit.read_table(p)
+}
+
+fn ids(base: [u8]) -> Vec<u64> needs { kit.Io } {
+    let result: Vec<u64> = []
+    try {
+        let fd = kit.open(base, 0o2200000)?
+        defer { kit.Sys.close(fd) }
+        let block: [u8; 8192] = [0; 8192]
+        loop {
+            let got = kit.Sys.getdents64(fd, mut block)?.to_u64()
+            if got == 0 { break }
+            let at: u64 = 0
+            while at < got {
+                let record = block[at..got]
+                let size = record[16].to_u64() | (record[17].to_u64() << 8)
+                at += size
+                let end = std.bytes.find_byte(record, 19, size, 0)
+                if kit.natural(record[19..end]) is .Some(id) { result.push(id) }
+            }
+        }
+    } catch { std.os.Errno { .. } => { result.clear() } }
+    result
+}
+
+fn clean(mut into: std.bytes.Bytes, d: [u8]) {
+    for c in d { into.push_byte(if c == 0 || c == 10 { ' ' } else if c < 32 || c >= 127 { '?' } else { c }) }
+}
+
+fn Task.parse(mut t: Task, d: [u8]) -> bool {
+    let start = std.bytes.find_byte(d, 0, d.len(), '(')
+    let .Some(end) = std.bytes.rfind_byte(d, ')') else { return false }
+    if start >= end || end + 4 > d.len() { return false }
+    clean(mut t.name, d[start + 1..end])
+    t.state = d[end + 2]
+    let at = end + 4
+    t.stat[1] = t.pid.to_i64()
+    for k in 4..53u64 {
+        if at >= d.len() { return k > 24 }
+        let stop = std.bytes.find_byte(d, at, d.len(), ' ')
+        let minus = d[at] == '-'
+        if minus { at += 1 }
+        let v = (kit.natural(d[at..stop]) ?? 0).to_i64()
+        t.stat[k] = if minus { 0 - v } else { v }
+        at = stop + 1
+    }
+    true
+}
+
+fn Task.status(mut t: Task, d: [u8]) {
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), 10)
+        let line = d[at..end]
+        at = end + 1
+        let offset: u64 = if line.starts_with(b"Uid:") { 0 } else if line.starts_with(b"Gid:") { 4 } else if line.starts_with(b"VmRSS:") { 8 } else if line.starts_with(b"VmLck:") { 9 } else { continue }
+        let k = std.bytes.find_byte(line, 0, line.len(), ':') + 1
+        for i in 0..4u64 {
+            while k < line.len() && (line[k] == 9 || line[k] == 32) { k += 1 }
+            let from = k
+            while k < line.len() && line[k] >= '0' && line[k] <= '9' { k += 1 }
+            let v = kit.natural(line[from..k]) ?? 0
+            if offset == 8 { t.rss = v
+                break
+            }
+            if offset == 9 { t.locked = v != 0
+                break
+            }
+            t.ids[offset + i] = v
+        }
+    }
+}
+
+fn task(pid: u64, tid: u64, args: bool) -> Option<Task> needs { kit.Io } {
+    let p = path(tid)
+    let t = Task { pid }
+    if !t.parse(read(p, "/stat")) { return .None }
+    t.stat[1] = tid.to_i64()
+    t.status(read(p, "/status"))
+    if args {
+        let cmd = read(p, "/cmdline")
+        if cmd.is_empty() {
+            t.args.push_byte('[')
+            t.args.push_bytes(t.name)
+            t.args.push_byte(']')
+        } else {
+            let end = cmd.len()
+            if cmd.byte(end - 1) == 0 { end -= 1 }
+            clean(mut t.args, cmd.view_range(0, end))
+        }
+    }
+    if t.state == 'Z' {
+        t.name.push_str(" <defunct>")
+        t.args.push_str(" <defunct>")
+    }
+    .Some(t)
+}
+
+test "a command name can contain spaces and closing parentheses" {
+    let t = Task { pid: 25 }
+    assert t.parse(b"25 (a) b) S 2 3 4 0 -1 0 0 0 0 0 1 2 0 0 20 0 1 0 10 4096 1\n")
+    assert t.name.view_of() == b"a) b"[..]
+    assert t.stat[4] == 2 && t.stat[8] == -1
+}

@@ -1,0 +1,252 @@
+namespace ps
+
+fn error(msg: [u8]) needs { kit.Io } {
+    let m = kit.phrase_plain("error: ", msg)
+    m.push_str("\n\nUsage:\n ps [options]\n\n Try 'ps --help <simple|list|output|threads|misc|all>'\n  or 'ps --help <s|l|o|t|m|a>'\n for additional help text.\n\nFor more details see ps(1).\n")
+    fail_message(m)
+}
+
+fn fail_message(msg: [u8]) needs { kit.Io } {
+    let _ = try kit.write_all(2, msg)
+    kit.Sys.exit(1)
+}
+
+fn split(d: [u8], start: u64) -> u64 {
+    let k = start
+    while k < d.len() && d[k] != ',' && d[k] != ' ' && d[k] != 9 { k += 1 }
+    k
+}
+
+fn Plan.format(mut p: Plan, d: [u8], sort: bool) needs { kit.Io } {
+    if sort && !p.order.is_empty() { error(b"multiple sort options") }
+    let at: u64 = 0
+    while at < d.len() {
+        let end = split(d, at)
+        if at == end { at += 1
+            continue
+        }
+        let minus = sort && d[at] == '-'
+        if minus || (sort && d[at] == '+') { at += 1 }
+        let equal = std.bytes.find_byte(d, at, end, '=')
+        let colon = std.bytes.find_byte(d, at, equal, ':')
+        let c = column(d[at..colon], sort)
+        if c.key == ARGS { p.args = true }
+        if sort { p.order.push((c.key, minus)) }
+        else {
+            if colon < equal {
+                c.width = kit.natural(d[colon + 1..equal]) ?? 0
+                if c.width == 0 || c.width > 1000000 { error(b"column widths must be unsigned decimal numbers") }
+            }
+            if equal < end {
+                c.title.clear()
+                c.title.push_bytes(d[equal + 1..end])
+                c.width = std.num.max(c.width, c.title.len())
+            }
+            if !c.title.is_empty() { p.titles = true }
+            p.cols.push(c)
+        }
+        at = end + 1
+    }
+}
+
+fn Plan.selection(mut p: Plan, code: u8, d: [u8]) needs { kit.Io } {
+    let at: u64 = 0
+    if d.is_empty() || d[d.len() - 1] == ',' { error(b"improper list") }
+    while at < d.len() {
+        let end = split(d, at)
+        if end == at { error(b"improper list") }
+        let item = d[at..end]
+        let value = kit.natural(item)
+        if code == 'C' { p.commands.push(kit.phrase_plain("", item)) }
+        else if code == 't' {
+            let tty = item
+            if tty.starts_with(b"/dev/") { tty = tty[5..] }
+            if tty != b"?"[..] && tty != b"-"[..] {
+                let path = kit.phrase_plain("/dev/", tty)
+                let st = std.sys.CStat { words: [0; 18] }
+                if !kit.stat(path, mut st) { error(b"TTY could not be found") }
+            }
+            p.terminals.push(kit.phrase_plain("", tty))
+        } else if code == 'u' || code == 'U' || code == 'G' || (code == 'g' && value.is_none()) {
+            let user = code == 'u' || code == 'U'
+            let table = if user { p.users.view_of() } else { p.groups.view_of() }
+            let id = value ?? std.u64.MAX
+            if value.is_none() {
+                if kit.account(table, item, std.u64.MAX) is .Some(pair) {
+                    let (_, number) = pair
+                    id = number
+                } else if user { error(b"user name does not exist") }
+                else { error(b"group name does not exist") }
+            }
+            p.filters.push((code, id))
+        } else {
+            if item[0] == '-' { error(b"process ID out of range") }
+            let .Some(number) = value else {
+                error(b"process ID list syntax error")
+                return
+            }
+            if number > 2147483647 || (number == 0 && (code == 'p' || code == 'q')) { error(b"process ID out of range") }
+            if code == 'q' { p.quick.push(number) }
+            else { p.filters.push((if code == 'g' { 's' } else { code }, number)) }
+        }
+        at = end + 1
+    }
+}
+
+fn missing(code: u8, option: [u8]) needs { kit.Io } {
+    if code == 'q' { error(b"List of process IDs must follow -q.") }
+    let prefix = match code {
+        'C' => "list of command names must follow ",
+        'G' => "list of real groups must follow ",
+        'U' => "list of real users must follow ",
+        'o' => "format specification must follow ",
+        'k' => "long sort specification must follow ",
+        'g' => "list of session leaders OR effective group names must follow ",
+        _ => "list of process IDs must follow ",
+    }
+    error(kit.phrase_plain(prefix, option))
+}
+
+fn Plan.options(mut p: Plan, text: [u8]) needs { kit.Io } {
+    let at = std.bytes.find_byte(text, 0, text.len(), 0) + 1
+    let operands = false
+    let sysv = false
+    let retry: u8 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), 0)
+        let d = text[at..end]
+        at = end + 1
+        if d.is_empty() { error(b"empty argument") }
+        if d[0] >= '0' && d[0] <= '9' {
+            operands = true
+            p.selection('p', d)
+            continue
+        }
+        if operands { error(b"process ID list syntax error") }
+        let long = d.starts_with(b"--")
+        let bsd = d[0] != '-'
+        if bsd { p.bsd = true }
+        let k: u64 = if bsd { 0 } else { 1 }
+        while k < d.len() {
+            let code = d[k]
+            k += 1
+            if long {
+                let equal = std.bytes.find_byte(d, 2, d.len(), '=')
+                let name = d[2..equal]
+                k = std.num.min(d.len(), equal + 1)
+                let options = ["pid","ppid","quick-pid","sid","user","User","Group","group","tty","format","sort","no-headers","no-header","headers","delimiter","cols","columns","width","deselect"]
+                let codes = b"pPqsuUGgtokhhHDWWWN"
+                let i: u64 = 0
+                while i < options.len() && std.bytes.of_str(options[i]).view_of() != name { i += 1 }
+                if i == options.len() { error(b"unknown gnu long option") }
+                code = codes[i]
+            }
+            if !bsd && !long {
+                if code == 'C' || code == 'A' || code == 'G' || code == 'L' || code == 'd' { sysv = true }
+                if code == 'n' || code == 'r' || code == 'x' { retry = code }
+            }
+            if code == 'u' && bsd { p.user_view = true
+                continue
+            }
+            if code == 'n' { p.numeric = true
+                continue
+            }
+            if code == 'c' { p.short = true
+                continue
+            }
+            if code == 'r' { p.running = true
+                continue
+            }
+            if code == 'F' || (code == 'f' && !bsd) {
+                p.full = true
+                if code == 'F' { p.extra = true }
+                continue
+            }
+            if code == 'a' && bsd { p.bsd_all = true
+                continue
+            }
+            if code == 'x' { p.x = true
+                continue
+            }
+            if code == 'e' && bsd { error(b"unsupported option") }
+            if code == 'e' || code == 'A' { p.all = true
+                continue
+            }
+            if code == 'd' { p.nonleaders = true
+                continue
+            }
+            if code == 'a' { p.terminal = true
+                continue
+            }
+            if code == 'N' { p.negate = true
+                continue
+            }
+            if code == 'j' { p.jobs = true
+                continue
+            }
+            if code == 'L' || code == 'T' { p.threads = code
+                continue
+            }
+            if code == 'h' || (code == 'H' && long) { p.hide = code == 'h'
+                continue
+            }
+            if code == 'w' { p.width = 0
+                continue
+            }
+            let allowed = b"pqsCuUGgtok"
+            if !long && std.bytes.find_byte(allowed, 0, allowed.len(), code) == allowed.len() { error(b"unsupported option") }
+            let arg = d[k..]
+            if k == d.len() {
+                if at == text.len() { missing(code, d) }
+                let stop = std.bytes.find_byte(text, at, text.len(), 0)
+                arg = text[at..stop]
+                at = stop + 1
+            }
+            if code == 'k' || code == 'o' { p.format(arg, code == 'k') }
+            else if code == 'D' {
+                if arg.len() != 1 { error(b"delimiter must be a single character") }
+                p.delim = arg[0]
+            } else if code == 'W' {
+                p.width = kit.natural(arg) ?? 0
+                if p.width == 0 { error(b"number of columns must follow --cols, --width, or --columns") }
+            } else { p.selection(code, arg) }
+            break
+        }
+    }
+    if sysv && retry != 0 {
+        if retry == 'x' { error(b"must set personality to get -x option") }
+        error(b"unsupported SysV option")
+    }
+    if !p.quick.is_empty() {
+        if p.selected() || p.negate { fail_message(b"q/-q/--quick-pid cannot be combined with other selection options.\n") }
+        if !p.order.is_empty() { fail_message(b"q/-q,--quick-pid cannot be used together with sort options.\n") }
+    }
+    if p.cols.is_empty() {
+        if p.user_view { p.format(b"user,pid,pcpu,pmem,vsz,rss,tname,stat,start_time,bsdtime,args", false) }
+        else if p.full {
+            p.format(b"user=UID,pid", false)
+            if p.threads == 'T' { p.format(b"spid", false) }
+            p.format(b"ppid", false)
+            if p.jobs { p.format(b"pgid,sid", false) }
+            if p.threads == 'L' { p.format(b"lwp,c,nlwp", false) }
+            else { p.format(b"c", false) }
+            if p.extra { p.format(b"sz,rss,psr", false) }
+            p.format(b"stime,tname,time,cmd", false)
+        } else if p.x || p.bsd_all || operands || p.bsd { p.format(b"pid,tname,stat,bsdtime,args", false) }
+        else {
+            p.format(b"pid", false)
+            if p.jobs { p.format(b"pgid,sid", false) }
+            if p.threads == 'L' { p.format(b"lwp", false) }
+            if p.threads == 'T' { p.format(b"spid", false) }
+            if p.short { p.format(b"class,pri", false) }
+            p.format(b"tname,time,ucmd", false)
+        }
+    }
+    for i in 0..p.cols.len() {
+        if p.numeric && p.cols[i].key >= 68 && p.cols[i].key < 76 {
+            p.cols[i].left = false
+            p.cols[i].key -= 8
+        }
+        if p.short && p.cols[i].key == ARGS { p.cols[i].key = NAME }
+    }
+}

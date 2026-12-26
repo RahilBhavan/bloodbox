@@ -1,0 +1,283 @@
+namespace ps
+
+const PID: u64 = 80
+const STATE: u64 = 81
+const STAT: u64 = 82
+const TTY: u64 = 83
+const NAME: u64 = 84
+const ARGS: u64 = 85
+const CLASS: u64 = 86
+const PRI: u64 = 87
+const RT: u64 = 88
+const TIME: u64 = 89
+const BSDTIME: u64 = 90
+const SECONDS: u64 = 91
+const ELAPSED: u64 = 92
+const AGE: u64 = 93
+const VSZ: u64 = 94
+const PAGES: u64 = 95
+const RSS: u64 = 96
+const FLAGS: u64 = 97
+const CPU: u64 = 98
+const MEM: u64 = 99
+
+const C: u64 = 100
+const STIME: u64 = 101
+const START: u64 = 102
+const LONG_START: u64 = 103
+const BSD_START: u64 = 104
+
+struct Column {
+    key: u64
+    width: u64
+    left: bool
+    title: std.bytes.Bytes
+}
+
+fn column(name: [u8], sorting: bool) -> Column needs { kit.Io } {
+    let table = [
+        ("c", "C", 2u64, false, C),
+        ("stime", "STIME", 5u64, false, STIME),
+        ("start_time", "START", 5u64, false, STIME),
+        ("start", "STARTED", 8u64, false, START),
+        ("lstart", "STARTED", 24u64, false, LONG_START),
+        ("bsdstart", "START", 6u64, false, BSD_START),
+        ("pid", "PID", 7u64, false, PID),
+        ("ppid", "PPID", 7u64, false, 4u64),
+        ("pgid", "PGID", 7u64, false, 5u64),
+        ("pgrp", "PGRP", 7u64, false, 5u64),
+        ("sid", "SID", 7u64, false, 6u64),
+        ("sess", "SESS", 7u64, false, 6u64),
+        ("tpgid", "TPGID", 7u64, false, 8u64),
+        ("tgid", "TGID", 7u64, false, PID),
+        ("tid", "TID", 7u64, false, 1u64),
+        ("spid", "SPID", 7u64, false, 1u64),
+        ("lwp", "LWP", 7u64, false, 1u64),
+        ("nlwp", "NLWP", 4u64, false, 20u64),
+        ("thcount", "THCNT", 5u64, false, 20u64),
+        ("s", "S", 1u64, true, STATE),
+        ("state", "S", 1u64, true, STATE),
+        ("stat", "STAT", 4u64, true, STAT),
+        ("tty", "TT", 8u64, true, TTY),
+        ("tt", "TT", 8u64, true, TTY),
+        ("tname", "TTY", 8u64, true, TTY),
+        ("comm", "COMMAND", 15u64, true, NAME),
+        ("ucmd", "CMD", 15u64, true, NAME),
+        ("ucomm", "COMMAND", 15u64, true, NAME),
+        ("args", "COMMAND", 27u64, true, ARGS),
+        ("command", "COMMAND", 27u64, true, ARGS),
+        ("cmd", "CMD", 27u64, true, ARGS),
+        ("class", "CLS", 3u64, true, CLASS),
+        ("cls", "CLS", 3u64, false, CLASS),
+        ("policy", "POL", 3u64, true, CLASS),
+        ("ni", "NI", 3u64, false, 19u64),
+        ("nice", "NI", 3u64, false, 19u64),
+        ("pri", "PRI", 3u64, false, PRI),
+        ("rtprio", "RTPRIO", 6u64, false, RT),
+        ("psr", "PSR", 3u64, false, 39u64),
+        ("time", "TIME", 8u64, false, TIME),
+        ("cputime", "TIME", 8u64, false, TIME),
+        ("bsdtime", "TIME", 6u64, false, BSDTIME),
+        ("times", "TIME", 8u64, false, SECONDS),
+        ("cputimes", "TIME", 8u64, false, SECONDS),
+        ("etime", "ELAPSED", 11u64, false, ELAPSED),
+        ("etimes", "ELAPSED", 7u64, false, AGE),
+        ("vsz", "VSZ", 6u64, false, VSZ),
+        ("vsize", "VSZ", 6u64, false, VSZ),
+        ("sz", "SZ", 5u64, false, PAGES),
+        ("rss", "RSS", 5u64, false, RSS),
+        ("rssize", "RSS", 5u64, false, RSS),
+        ("rsz", "RSZ", 5u64, false, RSS),
+        ("maj_flt", "MAJFL", 6u64, false, 12u64),
+        ("min_flt", "MINFL", 6u64, false, 10u64),
+        ("f", "F", 1u64, false, FLAGS),
+        ("flag", "F", 1u64, false, FLAGS),
+        ("flags", "F", 1u64, false, FLAGS),
+        ("pcpu", "%CPU", 4u64, false, CPU),
+        ("%cpu", "%CPU", 4u64, false, CPU),
+        ("pmem", "%MEM", 4u64, false, MEM),
+        ("%mem", "%MEM", 4u64, false, MEM),
+        ("uname", "USER", 8u64, true, 69u64),
+        ("ruid", "RUID", 5u64, false, 60u64),
+        ("rgid", "RGID", 5u64, false, 64u64),
+        ("ruser", "RUSER", 8u64, true, 68u64),
+        ("rgroup", "RGROUP", 8u64, true, 72u64),
+        ("euid", "EUID", 5u64, false, 61u64),
+        ("uid", "UID", 5u64, false, 61u64),
+        ("egid", "EGID", 5u64, false, 65u64),
+        ("gid", "GID", 5u64, false, 65u64),
+        ("euser", "EUSER", 8u64, true, 69u64),
+        ("user", "USER", 8u64, true, 69u64),
+        ("egroup", "EGROUP", 8u64, true, 73u64),
+        ("group", "GROUP", 8u64, true, 73u64),
+        ("suid", "SUID", 5u64, false, 62u64),
+        ("sgid", "SGID", 5u64, false, 66u64),
+        ("suser", "SUSER", 8u64, true, 70u64),
+        ("sgroup", "SGROUP", 8u64, true, 74u64),
+        ("fuid", "FUID", 5u64, false, 63u64),
+        ("fgid", "FGID", 5u64, false, 67u64),
+        ("fuser", "FUSER", 8u64, true, 71u64),
+        ("fgroup", "FGROUP", 8u64, true, 75u64),
+    ]
+    for (word, title, width, left, key) in table {
+        if name == std.bytes.of_str(word).view_of() {
+            return Column { key, width, left, title: kit.phrase_plain(title, b"") }
+        }
+    }
+    if sorting { error(b"unknown sort specifier") }
+    let m = kit.phrase_plain("unknown user-defined format specifier \"", name)
+    m.push_byte(34)
+    error(m)
+    Column { key: PID, width: 7, left: false, title: std.bytes.Bytes.new() }
+}
+
+fn terminal(device: i64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let dev = device.to_u64()
+    let major = (dev >> 8) & 4095
+    let minor = (dev & 255) | ((dev >> 12) & 0xfff00)
+    if major >= 136 && major < 144 {
+        b.push_str("pts/")
+        b.push_u64((major - 136) * 256 + minor)
+    } else if major == 4 {
+        b.push_str("tty")
+        b.push_u64(minor)
+    } else { b.push_byte('?') }
+    b
+}
+
+fn Plan.number(p: Plan, t: Task, key: u64) -> i64 {
+    if key < 53 { return t.stat[key] }
+    if key >= 60 && key < 76 { return t.ids[(key - 60) % 8].to_i64() }
+    let ticks = t.stat[14] + t.stat[15]
+    let age = std.num.max(0i64, p.uptime.to_i64() - t.stat[22] / 100)
+    match key {
+        PID => t.pid.to_i64(),
+        STATE | STAT => t.state.to_i64(),
+        CLASS => t.stat[41],
+        TTY => t.stat[7],
+        PRI => 39 - t.stat[18],
+        RT => t.stat[40],
+        VSZ => t.stat[23] / 1024,
+        PAGES => t.stat[23] / 4096,
+        RSS => t.rss.to_i64(),
+        FLAGS => (t.stat[9] >> 6) & 7,
+        TIME | BSDTIME | SECONDS => ticks / 100,
+        AGE | ELAPSED => age,
+        STIME | START | LONG_START | BSD_START => p.boot + t.stat[22] / 100,
+        C => if age == 0 { 0 } else { std.num.min(99i64, ticks / age) },
+        CPU => if age == 0 { 0 } else { ticks * 10 / age },
+        MEM => (t.rss * 1000 / std.num.max(1u64, p.memory)).to_i64(),
+        _ => 0,
+    }
+}
+
+fn pair(mut b: std.bytes.Bytes, n: i64) {
+    if n < 10 { b.push_byte('0') }
+    b.push_i64(n)
+}
+
+fn clock(mut b: std.bytes.Bytes, seconds: i64, key: u64) {
+    if key == BSDTIME { b.push_i64(seconds / 60) }
+    else {
+        if key == ELAPSED && seconds >= 86400 {
+            b.push_i64(seconds / 86400)
+            b.push_byte('-')
+        }
+        if key == TIME || seconds >= 3600 {
+            pair(mut b, if key == TIME { seconds / 3600 } else { seconds / 3600 % 24 })
+            b.push_byte(':')
+        }
+        pair(mut b, seconds / 60 % 60)
+    }
+    b.push_byte(':')
+    pair(mut b, seconds % 60)
+}
+
+fn Plan.field(p: Plan, t: Task, c: Column, mut b: std.bytes.Bytes) {
+    let k = c.key
+    let n = p.number(t, k)
+    if k >= 68 && k < 76 {
+        let table = if k < 72 { p.users.view_of() } else { p.groups.view_of() }
+        if kit.account(table, b"", n.to_u64()) is .Some(entry) {
+            let (span, _) = entry
+            let name = span.of(table)
+            if name.len() > c.width {
+                b.push_bytes(name[..c.width - 1])
+                b.push_byte('+')
+            } else { b.push_bytes(name) }
+            return
+        }
+    }
+    match k {
+        STATE => b.push_byte(t.state),
+        STAT => {
+            b.push_byte(t.state)
+            if t.stat[19] < 0 { b.push_byte('<') }
+            if t.stat[19] > 0 { b.push_byte('N') }
+            if t.locked { b.push_byte('L') }
+            if t.stat[6] == t.pid.to_i64() { b.push_byte('s') }
+            if t.stat[20] > 1 { b.push_byte('l') }
+            if t.stat[5] == t.stat[8] { b.push_byte('+') }
+        }
+        TTY => b.push_bytes(terminal(n)),
+        NAME => b.push_bytes(t.name),
+        ARGS => b.push_bytes(t.args),
+        CLASS => b.push_str(match n {
+            0 => "TS", 1 => "FF", 2 => "RR", 3 => "B", 5 => "IDL", 6 => "DLN", _ => "?",
+        }),
+        TIME | BSDTIME | ELAPSED => clock(mut b, n, k),
+        RT => { if n == 0 { b.push_byte('-') } else { b.push_i64(n) } }
+        STIME | START | LONG_START | BSD_START => {
+            let today = p.zone.moment(p.now, 0)
+            let m = p.zone.moment(n, 0)
+            if k == LONG_START { m.put(p.zone, b"%a %b %e %H:%M:%S %Y", mut b) }
+            else if k == START {
+                if p.now - n < 86400 { m.put(p.zone, b"%H:%M:%S", mut b) }
+                else { m.put(p.zone, b"%b %d", mut b) }
+            } else if k == BSD_START && p.now - n >= 86400 { m.put(p.zone, b"%b %e", mut b) }
+            else if k == BSD_START || (m.year == today.year && m.yday == today.yday) { m.put(p.zone, b"%H:%M", mut b) }
+            else if m.year == today.year { m.put(p.zone, b"%b%d", mut b) }
+            else { m.put(p.zone, b"%Y", mut b) }
+        }
+        CPU | MEM => {
+            b.push_i64(n / 10)
+            b.push_byte('.')
+            b.push_i64(n % 10)
+        }
+        _ => b.push_i64(n),
+    }
+}
+
+fn Plan.row(p: Plan, t: Task, header: bool, mut out: kit.Out) needs { kit.Io } {
+    let b = std.bytes.Bytes.new()
+    let used: u64 = 0
+    for i in 0..p.cols.len() {
+        let c = p.cols[i]
+        let last = i + 1 == p.cols.len()
+        if i > 0 {
+            out.push_byte(if p.delim == 0 { ' ' } else { p.delim })
+            used += 1
+        }
+        b.clear()
+        if header { b.push_bytes(c.title) }
+        else { p.field(t, c, mut b) }
+        let len = b.len()
+        if !header && (c.key == ARGS || c.key == NAME) {
+            if !last { len = std.num.min(len, c.width) }
+            else if p.width > used { len = std.num.min(len, p.width - used) }
+        }
+        let width = if p.delim != 0 || (last && c.left) { len } else { std.num.max(c.width, len) }
+        if !c.left { for _ in len..width { out.push_byte(' ') } }
+        out.push(b.view_range(0, len))
+        if c.left { for _ in len..width { out.push_byte(' ') } }
+        used += width
+    }
+    out.push_byte(10)
+}
+
+test "elapsed days retain two-digit hours" {
+    let b = std.bytes.Bytes.new()
+    clock(mut b, 90061, ELAPSED)
+    assert b.view_of() == b"1-01:01:01"[..]
+}

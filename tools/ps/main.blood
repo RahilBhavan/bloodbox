@@ -1,0 +1,148 @@
+/// ps on Linux in the C locale. Selection: -A -e -a -d -N -C -p -q -s -u -U -G -g -t,
+/// --ppid and long equivalents, numeric operands and BSD a/x/r. Display: -o, -j, -L, -f, -F, u, c, n,
+/// -T, --sort, --delimiter, --no-headers and --width. See columns.blood for fields.
+namespace ps
+
+struct Plan {
+    users: std.bytes.Bytes
+    groups: std.bytes.Bytes
+    uid: u64
+    tty: i64
+    zone: kit.Zone
+    now: i64
+    boot: i64
+    full: bool = false
+    extra: bool = false
+    user_view: bool = false
+    numeric: bool = false
+    short: bool = false
+    running: bool = false
+    bsd: bool = false
+    uptime: u64
+    memory: u64
+    cols: Vec<Column> = []
+    order: Vec<(u64, bool)> = []
+    quick: Vec<u64> = []
+    commands: Vec<std.bytes.Bytes> = []
+    terminals: Vec<std.bytes.Bytes> = []
+    filters: Vec<(u8, u64)> = []
+    args: bool = false
+    titles: bool = false
+    hide: bool = false
+    all: bool = false
+    bsd_all: bool = false
+    x: bool = false
+    nonleaders: bool = false
+    terminal: bool = false
+    negate: bool = false
+    jobs: bool = false
+    threads: u8 = 0
+    delim: u8 = 0
+    width: u64 = 0
+}
+
+fn Plan.selected(p: Plan) -> bool {
+    p.all || p.bsd_all || p.x || p.nonleaders || p.terminal || !p.commands.is_empty() || !p.terminals.is_empty() || !p.filters.is_empty()
+}
+
+fn Plan.accept(p: Plan, t: Task) -> bool {
+    if p.running && t.state != 'R' { return false }
+    if p.all || !p.quick.is_empty() { return true }
+    if p.nonleaders && t.stat[6] != t.pid.to_i64() { return true }
+    if p.terminal && t.stat[7] != 0 && t.stat[6] != t.pid.to_i64() { return true }
+    if (p.x || p.bsd_all) && (p.x || t.stat[7] != 0) && (p.bsd_all || t.ids[1] == p.uid) { return true }
+    if !p.selected() { return t.stat[7] == p.tty && t.ids[1] == p.uid }
+    for name in p.commands { if t.name.view_of() == name.view_of() { return true } }
+    for name in p.terminals { if terminal(t.stat[7]).view_of() == name.view_of() { return true } }
+    for (code, value) in p.filters {
+        let n = match code {
+            'p' => t.pid,
+            'P' => t.stat[4].to_u64(),
+            's' => t.stat[6].to_u64(),
+            'u' => t.ids[1],
+            'U' => t.ids[0],
+            'G' => t.ids[4],
+            _ => t.ids[5],
+        }
+        if n == value { return true }
+    }
+    false
+}
+
+fn cmp(a: [u8], b: [u8]) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    a.len().cmp(b.len())
+}
+
+fn Plan.compare(p: Plan, a: Task, b: Task) -> std.Ordering {
+    for (key, reverse) in p.order {
+        let result = if key == NAME { cmp(a.name, b.name) } else if key == ARGS { cmp(a.args, b.args) } else { p.number(a, key).cmp(p.number(b, key)) }
+        if result != .Equal {
+            if !reverse { return result }
+            return if result == .Less { .Greater } else { .Less }
+        }
+    }
+    a.stat[1].cmp(b.stat[1])
+}
+
+fn run(text: [u8]) -> u8 needs { kit.Io } {
+    let up = kit.read_table(b"/proc/uptime")
+    let mem = kit.read_table(b"/proc/meminfo")
+    let start: u64 = 0
+    while start < mem.len() && (mem.byte(start) < '0' || mem.byte(start) > '9') { start += 1 }
+    let current = Task { pid: kit.Sys.getpid().to_u64() }
+    let _ = current.parse(kit.read_table(b"/proc/self/stat"))
+    let boot = kit.read_table(b"/proc/stat")
+    let pos: u64 = 0
+    let epoch: i64 = 0
+    while pos < boot.len() {
+        let end = std.bytes.find_byte(boot, pos, boot.len(), 10)
+        if boot.view_range(pos, end).starts_with(b"btime ") {
+            epoch = (kit.natural(boot.view_range(pos + 6, end)) ?? 0).to_i64()
+            break
+        }
+        pos = end + 1
+    }
+    let clock: [i64; 1] = [0]
+    let p = Plan {
+        zone: kit.Zone.local(), now: kit.Sys.time(mut clock), boot: epoch,
+        users: kit.read_table(b"/etc/passwd"), groups: kit.read_table(b"/etc/group"),
+        uid: kit.Sys.geteuid().to_u64(), tty: current.stat[7],
+        uptime: kit.natural(up.view_range(0, std.bytes.find_byte(up, 0, up.len(), '.'))) ?? 0,
+        memory: kit.natural(mem.view_range(start, std.bytes.find_byte(mem, start, mem.len(), ' '))) ?? 1,
+    }
+    p.options(text)
+    let rows: Vec<Task> = []
+    let list = if p.quick.is_empty() { ids(b"/proc") } else { p.quick }
+    for pid in list {
+        if p.threads == 0 {
+            if task(pid, pid, p.args) is .Some(t) {
+                if p.accept(t) != p.negate { rows.push(t) }
+            }
+        } else {
+            let base = path(pid)
+            base.push_str("/task")
+            for tid in ids(base) {
+                if task(pid, tid, p.args) is .Some(t) {
+                    if p.accept(t) != p.negate { rows.push(t) }
+                }
+            }
+        }
+    }
+    let order: Vec<u64> = []
+    for k in 0..rows.len() { order.push(k) }
+    if p.quick.is_empty() { std.slice.sort_by(mut order, |a, b| p.compare(rows[a], rows[b])) }
+    let out = kit.Out.new()
+    if p.titles && !p.hide { p.row(Task { pid: 0 }, true, mut out) }
+    for k in order { p.row(rows[k], false, mut out) }
+    out.flush()
+    if rows.is_empty() { 1 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys } {
+        let args = kit.Args.load()
+        kit.finish(run(args.text()))
+        0
+    }
+}
