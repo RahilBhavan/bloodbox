@@ -26,6 +26,10 @@ pub shareable extern service Sys {
     fn poll(mut entries: [u64], milliseconds: i32) -> i32 = "poll";
     fn inotify_init1(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1";
     fn inotify_add_watch(fd: i32, @ptr path: [u8], events: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch";
+    fn mkdir(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdir";
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    /// Sets the mask for new files and returns the old one.
+    fn umask(mask: u32) -> u32 = "umask";
     fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
     fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink";
     fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
@@ -39,6 +43,11 @@ pub shareable extern service Sys {
     /// Fills in the seconds since 1970 and returns them.
     fn time(@ptr mut into: [i64]) -> i64 = "time";
     fn clock_gettime(clock: i32, @ptr mut into: [i64]) -> i32 = "clock_gettime";
+    /// Fills in `struct statx`, 256 bytes. This musl has no function for it, so `number` is that of the system call, 332.
+    fn statx(number: i64, folder: i64, @ptr path: [u8], flags: i64, mask: i64, @ptr mut into: [u64]) -> i64 fails { std.os.Errno } = "syscall";
+    fn llistxattr(@ptr path: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "llistxattr";
+    /// Fills in `struct winsize`: rows, columns and two more.
+    fn ioctl(fd: i32, request: i32, @ptr mut into: [u16]) -> i32 = "ioctl";
     /// Starts a shell that runs `command`. Its output can be read from the stream.
     fn popen(@ptr command: [u8], @ptr mode: [u8]) -> Option<std.ffi.MutPtr<u8>> = "popen";
     fn fileno(stream: std.ffi.MutPtr<u8>) -> i32 = "fileno";
@@ -56,6 +65,20 @@ priv fn terminated(path: [u8], mut into: [u8]) -> bool {
     let _ = std.slice.copy_bytes(mut into[0..path.len()], path)
     into[path.len()] = 0
     true
+}
+
+/// Makes the folder `path`, without touching the heap.
+pub fn mkdir(path: [u8], mode: u32) needs { Sys } fails { std.os.Errno } {
+    let name: [u8; 4096] = [0; 4096]
+    if !terminated(path, mut name) { fail std.os.Errno { code: 36 } }
+    let _ = Sys.mkdir(name, mode)?
+}
+
+/// Sets the mode of `path`, without touching the heap.
+pub fn chmod(path: [u8], mode: u32) needs { Sys } fails { std.os.Errno } {
+    let name: [u8; 4096] = [0; 4096]
+    if !terminated(path, mut name) { fail std.os.Errno { code: 36 } }
+    let _ = Sys.chmod(name, mode)?
 }
 
 /// Opens `path`, which may hold any bytes except NUL, with the `O_*` bits in `flags`.

@@ -1,0 +1,242 @@
+/// Colours for names, from `LS_COLORS`.
+namespace ls
+
+const LEFT: u64 = 0
+const RIGHT: u64 = 1
+const RESET: u64 = 2
+const NORMAL: u64 = 3
+const FILE: u64 = 4
+const DIR: u64 = 5
+const SYMLINK: u64 = 6
+const FIFO: u64 = 7
+const SOCK: u64 = 8
+const BLOCK_DEVICE: u64 = 9
+const CHAR_DEVICE: u64 = 10
+const MISSING: u64 = 11
+const ORPHAN: u64 = 12
+const EXEC: u64 = 13
+const DOOR: u64 = 14
+const SETUID: u64 = 15
+const SETGID: u64 = 16
+const STICKY: u64 = 17
+const OPEN: u64 = 18
+const STICKY_OPEN: u64 = 19
+const CAPABLE: u64 = 20
+const SEVERAL: u64 = 21
+const CLEAR: u64 = 22
+const PLAIN: u64 = 23
+
+/// The two letters for each of them. The first three stand for escape sequences.
+const LETTERS: str = "lcrcecnofidilnpisobdcdmiorexdosusgstowtwcamhclrs"
+
+struct Palette {
+    codes: Vec<std.bytes.Bytes>
+    /// Which of them are there at all, even if empty.
+    there: Vec<bool>
+    /// Endings of names and their colours. Later ones count first.
+    ends: Vec<(std.bytes.Bytes, std.bytes.Bytes)>
+    /// Whether a link gets the colour of what it leads to.
+    by_target: bool = false
+    /// Whether anything was coloured yet.
+    used: bool = false
+}
+
+fn Palette.new() -> Palette {
+    let p = Palette { codes: [], there: [], ends: [] }
+    for t in ["\x1b[", "m", "", "", "", "01;34", "01;36", "33", "01;35", "01;33", "01;33", "", "", "01;32", "01;35", "37;41", "30;43", "37;44", "34;42", "30;42", "", "", "\x1b[K", "0"] {
+        p.codes.push(letters(t))
+        p.there.push(t.len() > 0)
+    }
+    p
+}
+
+/// Whether there is a colour for `k`. Nothing and zeros don't count as one.
+fn Palette.has(p: Palette, k: u64) -> bool {
+    let c = p.codes[k].view_of()
+    !(c.is_empty() || c == b"0"[..] || c == b"00"[..])
+}
+
+/// Reads `LS_COLORS`. If something is wrong with it, that is said and no colours are used.
+fn Plan.read_colours(mut p: Plan) -> Palette needs { kit.Io } {
+    let c = Palette.new()
+    let given = std.os.env_bytes("LS_COLORS") ?? std.bytes.Bytes.new()
+    if given.is_empty() {
+        // Without them, only a terminal that is known to have colours gets any.
+        if !(std.os.env_bytes("COLORTERM") ?? std.bytes.Bytes.new()).is_empty() { return c }
+        let term = std.os.env_bytes("TERM") ?? std.bytes.Bytes.new()
+        for t in TERMS { if fits(letters(t), term) { return c } }
+        p.colour = false
+        return c
+    }
+    let t = given.view_of()
+    let at: u64 = 0
+    let bad = false
+    while at < t.len() {
+        if t[at] == ':' {
+            at += 1
+            continue
+        }
+        if t[at] == '*' {
+            at += 1
+            let end = std.bytes.Bytes.new()
+            let code = std.bytes.Bytes.new()
+            if !unescape(t, mut at, true, mut end) || at >= t.len() || t[at] != '=' {
+                bad = true
+                break
+            }
+            at += 1
+            if !unescape(t, mut at, false, mut code) {
+                bad = true
+                break
+            }
+            c.ends.push((end, code))
+            continue
+        }
+        if at + 2 >= t.len() || t[at + 2] != '=' {
+            bad = true
+            break
+        }
+        let found = PLAIN + 1
+        for k in 0..PLAIN + 1 { if letter_at(k, 0) == t[at] && letter_at(k, 1) == t[at + 1] { found = k } }
+        let name = t[at..at + 2]
+        at += 3
+        let code = std.bytes.Bytes.new()
+        if found > PLAIN {
+            kit.complain(kit.phrase_value("unrecognized prefix: ", name, "", b""))
+            bad = true
+            break
+        }
+        if !unescape(t, mut at, false, mut code) {
+            bad = true
+            break
+        }
+        c.codes[found] = code
+        c.there[found] = true
+    }
+    if bad {
+        kit.complain(b"unparsable value for LS_COLORS environment variable")
+        p.colour = false
+        return Palette.new()
+    }
+    if c.codes[SYMLINK].view_of() == b"target"[..] { c.by_target = true }
+    c
+}
+
+fn letter_at(k: u64, n: u64) -> u8 { letters(LETTERS).byte(2 * k + n) }
+
+/// Terminals with colours, as `dircolors -p` lists them.
+const TERMS: [str; 26] = [
+    "Eterm", "ansi", "*color*", "con[0-9]*x[0-9]*", "cons25", "console", "cygwin", "*direct*", "dtterm", "gnome", "hurd", "jfbterm", "konsole", "kterm", "linux", "linux-c", "mlterm", "putty", "rxvt*", "screen*", "st", "terminator", "tmux*", "vt100", "vt220", "xterm*",
+]
+
+/// Reads up to a `:`, or a `=` if that ends a name, and undoes escapes. False if one is broken.
+fn unescape(t: [u8], mut at: u64, name: bool, mut out: std.bytes.Bytes) -> bool {
+    while at < t.len() {
+        let c = t[at]
+        if c == ':' || (name && c == '=') { return true }
+        at += 1
+        if c == '^' {
+            if at >= t.len() { return false }
+            let d = t[at]
+            at += 1
+            if d >= '@' && d <= '~' { out.push_byte(d & 31) } else if d == '?' { out.push_byte(127) } else { return false }
+            continue
+        }
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        if at >= t.len() { return false }
+        let d = t[at]
+        at += 1
+        match d {
+            '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+                let n = (d - '0').to_u64()
+                while at < t.len() && t[at] >= '0' && t[at] <= '7' {
+                    n = n * 8 + (t[at] - '0').to_u64()
+                    at += 1
+                }
+                out.push_byte((n & 255).to_u8())
+            }
+            'x' | 'X' => {
+                let n: u64 = 0
+                loop {
+                    if at >= t.len() { break }
+                    let h = t[at]
+                    let v: u64 = if h >= '0' && h <= '9' { (h - '0').to_u64() } else if h >= 'a' && h <= 'f' { (h - 'a').to_u64() + 10 } else if h >= 'A' && h <= 'F' { (h - 'A').to_u64() + 10 } else { break }
+                    n = (n * 16 + v) & 0xFFFFFFFF
+                    at += 1
+                }
+                out.push_byte((n & 255).to_u8())
+            }
+            'a' => out.push_byte(7),
+            'b' => out.push_byte(8),
+            'e' => out.push_byte(27),
+            'f' => out.push_byte(12),
+            'n' => out.push_byte(10),
+            'r' => out.push_byte(13),
+            't' => out.push_byte(9),
+            'v' => out.push_byte(11),
+            '?' => out.push_byte(127),
+            '_' => out.push_byte(' '),
+            _ => out.push_byte(d),
+        }
+    }
+    true
+}
+
+/// The colour for a file, as a place in `codes`, or in `ends` from 100 on.
+fn Palette.choose(p: Palette, e: Entry, name: [u8], mode: u32, there: bool, target: bool) -> u64 {
+    if !there {
+        // What isn't there, and the link that leads to it.
+        if target { return if p.has(MISSING) { MISSING } else { ORPHAN } }
+        return ORPHAN
+    }
+    let k = FILE
+    match mode & TYPE {
+        REGULAR => {
+            if mode & 0o4000 != 0 && p.has(SETUID) { k = SETUID } else if mode & 0o2000 != 0 && p.has(SETGID) { k = SETGID } else if mode & 0o111 != 0 && p.has(EXEC) { k = EXEC } else if e.links > 1 && p.has(SEVERAL) { k = SEVERAL }
+        }
+        FOLDER => {
+            k = DIR
+            if mode & 0o1002 == 0o1002 && p.has(STICKY_OPEN) { k = STICKY_OPEN } else if mode & 2 != 0 && p.has(OPEN) { k = OPEN } else if mode & 0o1000 != 0 && p.has(STICKY) { k = STICKY }
+        }
+        LINK => { k = SYMLINK }
+        PIPE => { k = FIFO }
+        SOCKET => { k = SOCK }
+        BLOCKS => { k = BLOCK_DEVICE }
+        CHARS => { k = CHAR_DEVICE }
+        _ => { k = ORPHAN }
+    }
+    if k == FILE {
+        let i = p.ends.len()
+        let loose: Option<u64> = .None
+        while i > 0 {
+            i -= 1
+            let (end, _) = p.ends[i]
+            if end.len() > name.len() { continue }
+            let tail = name[name.len() - end.len()..]
+            if tail == end.view_of() { return 100 + i }
+            if loose.is_none() && same_letters(tail, end) { loose = .Some(i) }
+        }
+        if loose is .Some(i) { return 100 + i }
+    }
+    k
+}
+
+fn same_letters(a: [u8], b: [u8]) -> bool {
+    for k in 0..a.len() {
+        let x = if a[k] >= 'A' && a[k] <= 'Z' { a[k] + 32 } else { a[k] }
+        let y = if b[k] >= 'A' && b[k] <= 'Z' { b[k] + 32 } else { b[k] }
+        if x != y { return false }
+    }
+    true
+}
+
+fn Palette.code(p: Palette, k: u64) -> std.bytes.Bytes {
+    if k >= 100 {
+        let (_, code) = p.ends[k - 100]
+        return code.clone()
+    }
+    p.codes[k].clone()
+}

@@ -176,35 +176,6 @@ fn seen(start: [u8], t: [u8], key: Key) -> std.bytes.Bytes {
 
 fn hash(t: [u8], key: Key, job: Job) -> [u8; 16] { std.crypto.md5(seen(job.salt, t, key)) }
 
-/// Follows `compare_versions`: the rank of the name, then its first letters and first number.
-fn version_code(t: [u8]) -> u64 {
-    let bits = rank(t)
-    let name = t[..endings(t)]
-    let at: u64 = 0
-    let left: u64 = 7
-    while left > 0 {
-        let w = weight(name, at)
-        // Letters keep their place, `~`, the end and the rest go around them. What follows a number is left out.
-        bits = (bits << 8) | (if w < 256 { w } else { std.num.min(w - 128, 255) })
-        left -= 1
-        if w == 1 || w >= 256 { break }
-        at += 1
-    }
-    if left > 0 && weight(name, at) == 1 {
-        while at < name.len() && name[at] == '0' { at += 1 }
-        let to = at
-        while to < name.len() && is_digit(name[to]) { to += 1 }
-        bits = (bits << 8) | std.num.min(to - at, 255)
-        left -= 1
-        while left > 0 && at < to && to - at < 255 {
-            bits = (bits << 8) | name[at].to_u64()
-            at += 1
-            left -= 1
-        }
-    }
-    bits << (8 * left)
-}
-
 fn code_of(t: [u8], key: Key, job: Job) -> Code {
     match key.kind {
         .Text => first_bytes(t, key),
@@ -220,7 +191,7 @@ fn code_of(t: [u8], key: Key, job: Job) -> Code {
             let h = hash(t, key, job)
             Code { bits: std.bytes.load_u64_be(h, 0), exact: false }
         }
-        .Version => Code { bits: if key.is_plain() { version_code(t) } else { version_code(seen(t[0..0], t, key)) }, exact: false },
+        .Version => Code { bits: if key.is_plain() { kit.version_code(t) } else { kit.version_code(seen(t[0..0], t, key)) }, exact: false },
     }
 }
 
@@ -257,7 +228,7 @@ fn compare_key(a: [u8], b: [u8], key: Key, job: Job) -> i32 {
             if c != 0 { c } else { sign(x.low, y.low) }
         }
         .Random => compare_bytes(hash(a, key, job), hash(b, key, job)),
-        .Version => if key.is_plain() { compare_versions(a, b) } else { compare_versions(seen(a[0..0], a, key), seen(b[0..0], b, key)) },
+        .Version => if key.is_plain() { kit.compare_versions(a, b) } else { kit.compare_versions(seen(a[0..0], a, key), seen(b[0..0], b, key)) },
     }
 }
 

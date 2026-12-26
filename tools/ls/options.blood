@@ -1,0 +1,569 @@
+/// What the user asked for.
+namespace ls
+
+@derive(Eq, Copy)
+enum Format { Single, Long, Columns, Across, Commas }
+
+@derive(Eq, Copy)
+enum Order { Name, Nothing, Size, Time, Version, Extension, Width }
+
+@derive(Eq, Copy)
+enum Stamp { Modified, Changed, Accessed, Born }
+
+@derive(Eq, Copy)
+enum Quoting { Literal, Shell, ShellAlways, ShellEscape, ShellEscapeAlways, C, CMaybe, Escape, Locale, CLocale }
+
+@derive(Eq, Copy)
+enum Mark { Nothing, Slash, Type, Classify }
+
+/// Which links are followed.
+@derive(Eq, Copy)
+enum Follow { Default, Never, Operands, Folders, Always }
+
+/// How sizes are written: in units of `size` bytes with `suffix`, or in whatever unit fits if `base` isn't 0.
+@derive(Copy)
+struct Units { size: u64 = 1, base: u64 = 0, letter: u8 = 0, tail: u8 = 0 }
+
+struct Plan {
+    format: Format = .Single
+    order: Order = .Name
+    stamp: Stamp = .Modified
+    quoting: Quoting = .Literal
+    mark: Mark = .Nothing
+    follow: Follow = .Default
+    /// 0: names that start with a dot are left out. 1: only `.` and `..` are. 2: nothing is.
+    all: u8 = 0
+    backwards: bool = false
+    folders_first: bool = false
+    deep: bool = false
+    itself: bool = false
+    inode: bool = false
+    blocks: bool = false
+    owner: bool = true
+    group: bool = true
+    author: bool = false
+    label: bool = false
+    numeric: bool = false
+    /// Whether control characters are printed as `?`, and if not, whether at least line ends are.
+    masked: bool = false
+    shown: bool = false
+    dired: bool = false
+    links: bool = false
+    colour: bool = false
+    end: u8 = '\n'
+    width: u64 = 80
+    tab: u64 = 8
+    block_units: Units
+    file_units: Units
+    /// The time format for recent files and for others.
+    recent: std.bytes.Bytes
+    older: std.bytes.Bytes
+    ignore: Vec<std.bytes.Bytes>
+    hide: Vec<std.bytes.Bytes>
+    operands: Vec<std.bytes.Bytes>
+}
+
+const ALL: u8 = 1
+const AUTHOR: u8 = 2
+const BLOCK: u8 = 3
+const COLOR: u8 = 4
+const LINK_FOLDERS: u8 = 5
+const FILE_TYPE: u8 = 6
+const FORMAT: u8 = 7
+const FULL: u8 = 8
+const FIRST: u8 = 9
+const HIDE: u8 = 11
+const HYPER: u8 = 12
+const INDICATOR: u8 = 14
+const QUOTING: u8 = 15
+const SHOW: u8 = 16
+const SI: u8 = 17
+const SORT: u8 = 18
+const TIME: u8 = 19
+const STYLE: u8 = 20
+const ZERO: u8 = 21
+const ALMOST: u8 = 22
+const NOTHING: u8 = 23
+
+fn next_item(mut walk: kit.Walk, text: [u8]) -> kit.Item needs { kit.Io } {
+    walk.next(text, b"abcdfghiklmnopqrstuvw:xABCDFGHI:LNQRST:UXZ1", [
+        kit.Long { name: "all", takes: .Nothing, code: 'a' },
+        kit.Long { name: "escape", takes: .Nothing, code: 'b' },
+        kit.Long { name: "directory", takes: .Nothing, code: 'd' },
+        kit.Long { name: "dired", takes: .Nothing, code: 'D' },
+        kit.Long { name: "full-time", takes: .Nothing, code: FULL },
+        kit.Long { name: "group-directories-first", takes: .Nothing, code: FIRST },
+        kit.Long { name: "human-readable", takes: .Nothing, code: 'h' },
+        kit.Long { name: "inode", takes: .Nothing, code: 'i' },
+        kit.Long { name: "kibibytes", takes: .Nothing, code: 'k' },
+        kit.Long { name: "numeric-uid-gid", takes: .Nothing, code: 'n' },
+        kit.Long { name: "no-group", takes: .Nothing, code: 'G' },
+        kit.Long { name: "hide-control-chars", takes: .Nothing, code: 'q' },
+        kit.Long { name: "reverse", takes: .Nothing, code: 'r' },
+        kit.Long { name: "size", takes: .Nothing, code: 's' },
+        kit.Long { name: "width", takes: .Value, code: 'w' },
+        kit.Long { name: "almost-all", takes: .Nothing, code: 'A' },
+        kit.Long { name: "ignore-backups", takes: .Nothing, code: 'B' },
+        kit.Long { name: "classify", takes: .Maybe, code: 'F' },
+        kit.Long { name: "file-type", takes: .Nothing, code: FILE_TYPE },
+        kit.Long { name: "si", takes: .Nothing, code: SI },
+        kit.Long { name: "dereference-command-line", takes: .Nothing, code: 'H' },
+        kit.Long { name: "dereference-command-line-symlink-to-dir", takes: .Nothing, code: LINK_FOLDERS },
+        kit.Long { name: "hide", takes: .Value, code: HIDE },
+        kit.Long { name: "ignore", takes: .Value, code: 'I' },
+        kit.Long { name: "indicator-style", takes: .Value, code: INDICATOR },
+        kit.Long { name: "dereference", takes: .Nothing, code: 'L' },
+        kit.Long { name: "literal", takes: .Nothing, code: 'N' },
+        kit.Long { name: "quote-name", takes: .Nothing, code: 'Q' },
+        kit.Long { name: "quoting-style", takes: .Value, code: QUOTING },
+        kit.Long { name: "recursive", takes: .Nothing, code: 'R' },
+        kit.Long { name: "format", takes: .Value, code: FORMAT },
+        kit.Long { name: "show-control-chars", takes: .Nothing, code: SHOW },
+        kit.Long { name: "sort", takes: .Value, code: SORT },
+        kit.Long { name: "tabsize", takes: .Value, code: 'T' },
+        kit.Long { name: "time", takes: .Value, code: TIME },
+        kit.Long { name: "time-style", takes: .Value, code: STYLE },
+        kit.Long { name: "zero", takes: .Nothing, code: ZERO },
+        kit.Long { name: "color", takes: .Maybe, code: COLOR },
+        kit.Long { name: "hyperlink", takes: .Maybe, code: HYPER },
+        kit.Long { name: "block-size", takes: .Value, code: BLOCK },
+        kit.Long { name: "context", takes: .Nothing, code: 'Z' },
+        kit.Long { name: "author", takes: .Nothing, code: AUTHOR },
+        kit.Long { name: "help", takes: .Nothing, code: NOTHING },
+        kit.Long { name: "version", takes: .Nothing, code: NOTHING },
+    ], 2)
+}
+
+/// Words that an option takes. Those in one group mean the same.
+fn choose(option: str, word: [u8], groups: [[str; 3]]) -> u64 needs { kit.Io } {
+    let found: u64 = groups.len()
+    let clash = false
+    for g in 0..groups.len() { for w in groups[g] {
+        if w.len() == 0 || !std.bytes.starts_with(w, word) { continue }
+        if w.len() == word.len() { return g }
+        if found != groups.len() && found != g { clash = true }
+        found = g
+    } }
+    if found != groups.len() && !clash { return found }
+    kit.complain(kit.phrase_value(if clash { "ambiguous argument " } else { "invalid argument " }, word, " for ", kit.quote_value(option)))
+    let m = std.bytes.Bytes.new()
+    m.push_str("Valid arguments are:\n")
+    for g in groups {
+        let first = true
+        for w in g {
+            if w.len() == 0 { continue }
+            m.push_str(if first { "  - '" } else { ", '" })
+            m.push_str(w)
+            m.push_byte('\'')
+            first = false
+        }
+        m.push_byte('\n')
+    }
+    let _ = try kit.write_all(2, m)
+    kit.advise(1)
+    0
+}
+
+/// Whether `--color` and the like apply.
+fn when(option: str, value: Option<[u8]>) -> bool needs { kit.Io } {
+    let .Some(v) = value else { return true }
+    let k = choose(option, v, [["always", "yes", "force"], ["never", "no", "none"], ["auto", "tty", "if-tty"]])
+    k == 0 || (k == 2 && kit.Sys.isatty(1) == 1)
+}
+
+/// Reads a number that may be followed by a unit. None if it isn't one; `suffix` says that only its end is wrong.
+fn read_units(t: [u8], mut suffix: bool, mut huge: bool) -> Option<Units> {
+    if t == b"human-readable"[..] { return .Some(Units { base: 1024 }) }
+    if t == b"si"[..] { return .Some(Units { base: 1000 }) }
+    let u = Units {}
+    let at: u64 = if t.len() > 0 && t[0] == '\'' { 1 } else { 0 }
+    let from = at
+    let n: u64 = 0
+    while at < t.len() && t[at] >= '0' && t[at] <= '9' {
+        let d = (t[at] - '0').to_u64()
+        if n > (0xFFFFFFFFFFFFFFFF - d) / 10 { huge = true } else { n = n * 10 + d }
+        at += 1
+    }
+    let bare = at == from
+    if bare { n = 1 }
+    if at == t.len() {
+        if bare || n == 0 || huge { return .None }
+        u.size = n
+        return .Some(u)
+    }
+    let c = t[at]
+    let power: u64 = 0
+    let units = b"KMGTPEZY"
+    for k in 0..units.len() { if units[k] == c || (c == 'k' && k == 0) || (c == 'm' && k == 1) || (c == 'g' && k == 2) || (c == 't' && k == 3) { power = k + 1 } }
+    let rest = t[at + 1..]
+    let base: u64 = 1024
+    if bare && (power == 0 || !(rest.is_empty() || rest == b"B"[..] || rest == b"iB"[..])) { return .None }
+    if power == 0 || !(rest.is_empty() || rest == b"B"[..] || rest == b"iB"[..]) {
+        suffix = true
+        return .None
+    }
+    if rest == b"B"[..] { base = 1000 }
+    for _ in 0..power { if n > 0xFFFFFFFFFFFFFFFF / base { huge = true } else { n = n * base } }
+    if n == 0 || huge { return .None }
+    u.size = n
+    if bare {
+        u.letter = if power == 1 && base == 1000 { 'k' } else { units[power - 1] }
+        u.tail = if rest.is_empty() { 0 } else if base == 1000 { 'B' } else { 'i' }
+    }
+    .Some(u)
+}
+
+fn text_of(t: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(t)
+    b
+}
+
+fn wrong(before: str, value: [u8]) needs { kit.Io } {
+    kit.complain(kit.phrase_value(before, value, "", b""))
+    kit.Sys.exit(2)
+}
+
+const HUGE: u64 = 0xFFFFFFFFFFFF
+
+/// A number of columns. None if it isn't one. Numbers that are too large count as 0, no limit.
+fn read_width(t: [u8]) -> Option<u64> {
+    if t.is_empty() { return .None }
+    let at: u64 = 0
+    let base: u64 = 10
+    if t.len() > 1 && t[0] == '0' {
+        base = 8
+        at = 1
+        if t.len() > 2 && (t[1] == 'x' || t[1] == 'X') {
+            base = 16
+            at = 2
+        }
+    }
+    let n: u64 = 0
+    for c in t[at..] {
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { 99 }
+        if d >= base { return .None }
+        n = std.num.min(n * base + d, HUGE)
+    }
+    .Some(if n == HUGE { 0 } else { n })
+}
+
+fn style_of(k: u64) -> Quoting {
+    match k {
+        0 => .Literal,
+        1 => .Shell,
+        2 => .ShellAlways,
+        3 => .ShellEscape,
+        4 => .ShellEscapeAlways,
+        5 => .C,
+        6 => .CMaybe,
+        7 => .Escape,
+        8 => .Locale,
+        _ => .CLocale,
+    }
+}
+
+const STYLES: [str; 10] = ["literal", "shell", "shell-always", "shell-escape", "shell-escape-always", "c", "c-maybe", "escape", "locale", "clocale"]
+
+fn read_plan(text: [u8]) -> Plan needs { kit.Io } {
+    let terminal = kit.Sys.isatty(1) == 1
+    let p = Plan { block_units: Units { size: 1024 }, file_units: Units {}, recent: std.bytes.Bytes.new(), older: std.bytes.Bytes.new(), ignore: [], hide: [], operands: [] }
+    if terminal {
+        p.format = .Columns
+        p.quoting = .ShellEscape
+        p.masked = true
+    }
+    let format: Option<Format> = .None
+    let order: Option<Order> = .None
+    let stamped = false
+    let units: Option<Units> = .None
+    let small = false
+    let quoting: Option<Quoting> = .None
+    let width: Option<u64> = .None
+    let tab: Option<u64> = .None
+    let style: Option<std.bytes.Bytes> = .None
+    let walk = kit.Walk.start(text)
+    loop {
+        let (code, value) = match next_item(mut walk, text) {
+            .End => break,
+            .Operand { at } => {
+                p.operands.push(text_of(at.of(text)))
+                continue
+            }
+            .Opt { code, value } => (code, value),
+        }
+        let v = if value is .Some(s) { s.of(text) } else { text[0..0] }
+        let given: Option<[u8]> = if value.is_some() { .Some(v) } else { .None }
+        match code {
+            'a' => { p.all = 2 }
+            'A' => { p.all = 1 }
+            'b' => { quoting = .Some(.Escape) }
+            'B' => {
+                p.ignore.push(text_of(b"*~"))
+                p.ignore.push(text_of(b".*~"))
+            }
+            'c' => {
+                p.stamp = .Changed
+                stamped = true
+            }
+            'C' => { format = .Some(.Columns) }
+            'd' => { p.itself = true }
+            'D' => {
+                format = .Some(.Long)
+                p.links = false
+                p.dired = true
+            }
+            'f' => {
+                p.all = 2
+                order = .Some(.Nothing)
+            }
+            'F' => { if when("--classify", given) { p.mark = .Classify } }
+            FILE_TYPE => { p.mark = .Type }
+            'p' => { p.mark = .Slash }
+            'g' => {
+                format = .Some(.Long)
+                p.owner = false
+            }
+            'o' => {
+                format = .Some(.Long)
+                p.group = false
+            }
+            'G' => { p.group = false }
+            'h' => { units = .Some(Units { base: 1024 }) }
+            SI => { units = .Some(Units { base: 1000 }) }
+            'H' => { p.follow = .Operands }
+            LINK_FOLDERS => { p.follow = .Folders }
+            'L' => { p.follow = .Always }
+            'i' => { p.inode = true }
+            'I' => p.ignore.push(text_of(v)),
+            HIDE => p.hide.push(text_of(v)),
+            'k' => { small = true }
+            'l' => { format = .Some(.Long) }
+            'm' => { format = .Some(.Commas) }
+            'n' => {
+                format = .Some(.Long)
+                p.numeric = true
+            }
+            'N' => { quoting = .Some(.Literal) }
+            'q' => {
+                p.masked = true
+                p.shown = false
+            }
+            SHOW => {
+                p.masked = false
+                p.shown = true
+            }
+            'Q' => { quoting = .Some(.C) }
+            'r' => { p.backwards = true }
+            'R' => { p.deep = true }
+            's' => { p.blocks = true }
+            'S' => { order = .Some(.Size) }
+            't' => { order = .Some(.Time) }
+            'T' => {
+                tab = read_width(v)
+                if tab.is_none() { wrong("invalid tab size: ", v) }
+            }
+            'u' => {
+                p.stamp = .Accessed
+                stamped = true
+            }
+            'U' => { order = .Some(.Nothing) }
+            'v' => { order = .Some(.Version) }
+            'w' => {
+                width = read_width(v)
+                if width.is_none() { wrong("invalid line width: ", v) }
+            }
+            'x' => { format = .Some(.Across) }
+            'X' => { order = .Some(.Extension) }
+            'Z' => { p.label = true }
+            '1' => { if format != .Some(.Long) { format = .Some(.Single) } }
+            AUTHOR => { p.author = true }
+            FIRST => { p.folders_first = true }
+            FULL => {
+                format = .Some(.Long)
+                style = .Some(text_of(b"full-iso"))
+            }
+            FORMAT => {
+                format = .Some(match choose("--format", v, [["verbose", "long", ""], ["commas", "", ""], ["horizontal", "across", ""], ["vertical", "", ""], ["single-column", "", ""]]) {
+                    0 => .Long,
+                    1 => .Commas,
+                    2 => .Across,
+                    3 => .Columns,
+                    _ => .Single,
+                })
+            }
+            INDICATOR => {
+                p.mark = match choose("--indicator-style", v, [["none", "", ""], ["slash", "", ""], ["file-type", "", ""], ["classify", "", ""]]) {
+                    0 => .Nothing,
+                    1 => .Slash,
+                    2 => .Type,
+                    _ => .Classify,
+                }
+            }
+            QUOTING => {
+                quoting = .Some(style_of(choose("--quoting-style", v, [["literal", "", ""], ["shell", "", ""], ["shell-always", "", ""], ["shell-escape", "", ""], ["shell-escape-always", "", ""], ["c", "", ""], ["c-maybe", "", ""], ["escape", "", ""], ["locale", "", ""], ["clocale", "", ""]])))
+            }
+            SORT => {
+                order = .Some(match choose("--sort", v, [["none", "", ""], ["size", "", ""], ["time", "", ""], ["version", "", ""], ["extension", "", ""], ["name", "", ""], ["width", "", ""]]) {
+                    0 => .Nothing,
+                    1 => .Size,
+                    2 => .Time,
+                    3 => .Version,
+                    4 => .Extension,
+                    5 => .Name,
+                    _ => .Width,
+                })
+            }
+            TIME => {
+                p.stamp = match choose("--time", v, [["atime", "access", "use"], ["ctime", "status", ""], ["mtime", "modification", ""], ["birth", "creation", ""]]) {
+                    0 => .Accessed,
+                    1 => .Changed,
+                    2 => .Modified,
+                    _ => .Born,
+                }
+                stamped = true
+            }
+            STYLE => { style = .Some(text_of(v)) }
+            COLOR => { p.colour = when("--color", given) }
+            HYPER => { p.links = when("--hyperlink", given) }
+            ZERO => {
+                p.end = 0
+                p.colour = false
+                if format != .Some(.Long) { format = .Some(.Single) }
+                quoting = .Some(.Literal)
+                p.masked = false
+                p.shown = true
+            }
+            BLOCK => {
+                let suffix = false
+                let large = false
+                units = read_units(v, mut suffix, mut large)
+                if units.is_none() {
+                    kit.complain(if suffix { kit.phrase_value("invalid suffix in --block-size argument ", v, "", b"") } else if large { kit.phrase_value("--block-size argument ", v, " too large", b"") } else { kit.phrase_value("invalid --block-size argument ", v, "", b"") })
+                    kit.Sys.exit(2)
+                }
+            }
+            _ => (),
+        }
+    }
+    p.format = format ?? p.format
+    // Without `-l`, asking for a kind of time also sorts by it.
+    p.order = order ?? (if stamped && p.format != .Long { .Time } else { .Name })
+    p.settle_units(units, small)
+    p.settle_width(width, tab, terminal, p.format == .Single || p.format == .Long)
+    p.settle_quoting(quoting)
+    if p.width == 0 && p.format != .Single && p.format != .Long && !p.masked { p.shown = true }
+    if p.dired && (p.format != .Long || p.links) { p.dired = false }
+    if p.dired && p.end == 0 {
+        kit.complain(b"--dired and --zero are incompatible")
+        kit.Sys.exit(2)
+    }
+    if p.dired && !p.masked { p.shown = true }
+    if p.format == .Long { p.settle_times(style) }
+    p
+}
+
+fn letters(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+/// The way to quote names, from the environment if no option says it.
+fn Plan.settle_quoting(mut p: Plan, given: Option<Quoting>) needs { kit.Io } {
+    if given is .Some(q) {
+        p.quoting = q
+        return
+    }
+    let .Some(v) = std.os.env_bytes("QUOTING_STYLE") else { return }
+    for k in 0..STYLES.len() { if letters(STYLES[k]).view_of() == v.view_of() {
+        p.quoting = style_of(k)
+        return
+    } }
+    kit.complain(kit.phrase_value("ignoring invalid value of environment variable QUOTING_STYLE: ", v, "", b""))
+}
+
+/// The units for blocks and for sizes: from options, or else from the environment.
+fn Plan.settle_units(mut p: Plan, units: Option<Units>, small: bool) needs { kit.Io } {
+    if units is .Some(u) {
+        p.block_units = u
+        p.file_units = u
+        return
+    }
+    let posix = kit.has_env(b"POSIXLY_CORRECT\0")
+    if posix { p.block_units = Units { size: 512 } }
+    let bad = false
+    let large = false
+    for name in ["LS_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"] {
+        let .Some(v) = std.os.env_bytes(name) else { continue }
+        if read_units(v, mut bad, mut large) is .Some(u) {
+            p.block_units = u
+        }
+        if name != "BLOCKSIZE" { p.file_units = p.block_units }
+        break
+    }
+    if small { p.block_units = Units { size: 1024 } }
+}
+
+fn Plan.settle_width(mut p: Plan, width: Option<u64>, tab: Option<u64>, terminal: bool, plain: bool) needs { kit.Io } {
+    if plain && !p.colour { return }
+    if width is .Some(w) { p.width = w } else {
+        let known = false
+        if std.os.env_bytes("COLUMNS") is .Some(v) { if !v.is_empty() {
+            if read_width(v) is .Some(w) {
+                p.width = w
+                known = true
+            } else { kit.complain(kit.phrase_value("ignoring invalid width in environment variable COLUMNS: ", v, "", b"")) }
+        } }
+        if !known && terminal {
+            let size: [u16; 4] = [0; 4]
+            if kit.Sys.ioctl(1, 0x5413, mut size) == 0 && size[1] > 0 { p.width = size[1].to_u64() }
+        }
+    }
+    if tab is .Some(t) { p.tab = t } else if !plain { if std.os.env_bytes("TABSIZE") is .Some(v) {
+        if read_width(v) is .Some(t) { p.tab = t } else { kit.complain(kit.phrase_value("ignoring invalid tab size in environment variable TABSIZE: ", v, "", b"")) }
+    } }
+}
+
+fn Plan.settle_times(mut p: Plan, style: Option<std.bytes.Bytes>) needs { kit.Io } {
+    p.recent = text_of(b"%b %e %H:%M")
+    p.older = text_of(b"%b %e  %Y")
+    let s = if style is .Some(s) { s } else { std.os.env_bytes("TIME_STYLE") ?? text_of(b"locale") }
+    // Those with `posix-` count only outside the C locale.
+    if s.view_of().starts_with(b"posix-") { return }
+    if s.len() > 0 && s.byte(0) == '+' {
+        let end = std.bytes.find_byte(s, 1, s.len(), '\n')
+        p.older = text_of(s.view_range(1, end))
+        p.recent = p.older.clone()
+        if end < s.len() {
+            if std.bytes.find_byte(s, end + 1, s.len(), '\n') < s.len() {
+                kit.complain(kit.phrase_value("invalid time style format ", s.view_range(1, s.len()), "", b""))
+                kit.Sys.exit(2)
+            }
+            p.recent = text_of(s.view_range(end + 1, s.len()))
+        }
+        return
+    }
+    match kit.choose(s, ["full-iso", "long-iso", "iso", "locale"]) {
+        .Some(0) => {
+            p.recent = text_of(b"%Y-%m-%d %H:%M:%S.%N %z")
+            p.older = p.recent.clone()
+        }
+        .Some(1) => {
+            p.recent = text_of(b"%Y-%m-%d %H:%M")
+            p.older = p.recent.clone()
+        }
+        .Some(2) => {
+            p.recent = text_of(b"%m-%d %H:%M")
+            p.older = text_of(b"%Y-%m-%d ")
+        }
+        .Some(_) => (),
+        .None => {
+            let fits: u64 = 0
+            for w in ["full-iso", "long-iso", "iso", "locale"] { if std.bytes.starts_with(w, s) { fits += 1 } }
+            kit.complain(kit.phrase_value(if fits > 1 { "ambiguous argument " } else { "invalid argument " }, s, " for ", b"'time style'"))
+            let _ = try kit.write_all(2, b"Valid arguments are:\n  - [posix-]full-iso\n  - [posix-]long-iso\n  - [posix-]iso\n  - [posix-]locale\n  - +FORMAT (e.g., +%H:%M) for a 'date'-style format\n")
+            kit.advise(2)
+        }
+    }
+}

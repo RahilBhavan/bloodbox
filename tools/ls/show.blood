@@ -1,0 +1,836 @@
+/// Writing names and lines.
+namespace ls
+
+/// Output that is written when there is enough of it. `sent` is how much was written, so that places in all of it can be told.
+struct Page {
+    text: std.bytes.Bytes
+    sent: u64 = 0
+    /// Where names and folders are, for `--dired`.
+    names: Vec<u64>
+    /// How much of it were colours, which don't count.
+    codes: u64 = 0
+    folders: Vec<u64>
+    host: std.bytes.Bytes
+    zone: kit.Zone
+    now: (i64, i64)
+    last: kit.Moment
+    people: Vec<(u32, std.bytes.Bytes)>
+    groups: Vec<(u32, std.bytes.Bytes)>
+    /// The user and group files, once they are needed.
+    passwd: Option<std.bytes.Bytes> = .None
+    group: Option<std.bytes.Bytes> = .None
+}
+
+fn Page.new(move zone: kit.Zone) -> Page { Page { text: std.bytes.Bytes.new(), names: [], folders: [], host: std.bytes.Bytes.new(), zone, now: (0, 0), last: kit.Moment { sec: 0, nsec: 0 }, people: [], groups: [] } }
+
+fn Page.flush(mut o: Page) needs { kit.Io } {
+    try { kit.write_all(1, o.text)? } catch { std.os.Errno { code } => {
+        kit.complain(kit.phrase_plain("write error: ", reason_of(code)))
+        kit.Sys.exit(2)
+    } }
+    o.sent += o.text.len()
+    o.text.clear()
+}
+
+fn Page.place(o: Page) -> u64 { o.sent + o.text.len() - o.codes }
+
+fn is_graphic(c: u8) -> bool { c >= ' ' && c <= '~' }
+
+/// Letters, digits and signs that a shell takes as they are.
+fn is_safe(c: u8, first: bool) -> bool {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 127 || (c < ' ' && c != '\t' && c != '\n' && c != '\r') { return true }
+    match c {
+        '%' | '+' | ',' | '-' | '.' | '/' | ':' | '@' | ']' | '_' | '{' | '}' => true,
+        '#' | '~' => !first,
+        _ => false,
+    }
+}
+
+/// `name` with C escapes. `mark` is the quote that needs one, 0 if none does. `space` says whether spaces do, and `more` holds others.
+fn escaped(name: [u8], mark: u8, space: bool, more: [u8], mut out: std.bytes.Bytes) {
+    for k in 0..name.len() {
+        let c = name[k]
+        let letter: u8 = match c {
+            7 => 'a',
+            8 => 'b',
+            9 => 't',
+            10 => 'n',
+            11 => 'v',
+            12 => 'f',
+            13 => 'r',
+            '\\' => '\\',
+            _ => 0,
+        }
+        if letter != 0 {
+            out.push_byte('\\')
+            out.push_byte(letter)
+        } else if (c == mark && mark != 0) || (c == ' ' && space) || std.bytes.find_byte(more, 0, more.len(), c) < more.len() {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if !is_graphic(c) {
+            out.push_byte('\\')
+            out.push_byte('0' + c / 64)
+            out.push_byte('0' + c / 8 % 8)
+            out.push_byte('0' + c % 8)
+        } else { out.push_byte(c) }
+    }
+}
+
+/// `name` in the way the user wants names, but for control characters.
+fn quoted(name: [u8], style: Quoting, more: [u8], mut out: std.bytes.Bytes) {
+    match style {
+        .Literal => out.push_bytes(name),
+        .Escape => escaped(name, 0, true, more, mut out),
+        .C | .CLocale => {
+            out.push_byte('"')
+            escaped(name, '"', false, more, mut out)
+            out.push_byte('"')
+        }
+        .CMaybe => {
+            let any = false
+            for c in name { if !is_graphic(c) || c == '"' || std.bytes.find_byte(more, 0, more.len(), c) < more.len() { any = true } }
+            if any { quoted(name, .C, name[..0], mut out) } else { out.push_bytes(name) }
+        }
+        .Locale => {
+            out.push_byte('\'')
+            escaped(name, '\'', false, more, mut out)
+            out.push_byte('\'')
+        }
+        .ShellEscape => {
+            // Colons are fine in names, though not in messages.
+            let plain = !name.is_empty() && !(name.len() == 1 && (name[0] == '{' || name[0] == '}'))
+            for k in 0..name.len() { if name[k] >= 127 || name[k] < ' ' || !is_safe(name[k], k == 0) || std.bytes.find_byte(more, 0, more.len(), name[k]) < more.len() { plain = false } }
+            out.push_bytes(if plain { text_of(name) } else { kit.quote(name, true) })
+        }
+        .ShellEscapeAlways => {
+            let q = kit.quote(name, true)
+            if q.byte(0) == '"' { quoted(name, .ShellAlways, more, mut out) } else { out.push_bytes(q) }
+        }
+        .Shell | .ShellAlways => {
+            let plain = style == .Shell && !name.is_empty() && !(name.len() == 1 && (name[0] == '{' || name[0] == '}'))
+            let single = false
+            let double = true
+            for k in 0..name.len() {
+                let c = name[k]
+                if !is_safe(c, k == 0) || std.bytes.find_byte(more, 0, more.len(), c) < more.len() { plain = false }
+                if c == '\'' { single = true } else if c < ' ' || c > '~' || !((is_safe(c, false) && c != '#' && c != '~') || c == ' ' || ((c == '#' || c == '~') && k == 0)) || c >= 128 || c == '{' || c == '}' { double = false }
+            }
+            if plain {
+                out.push_bytes(name)
+                return
+            }
+            let mark: u8 = if single && double { '"' } else { '\'' }
+            out.push_byte(mark)
+            for c in name {
+                // The original escapes these signs only in double quotes.
+                if mark == '"' && style == .ShellAlways && c != ',' && std.bytes.find_byte(more, 0, more.len(), c) < more.len() { out.push_byte('\\') }
+                if c == '\'' && mark == '\'' { out.push_str("'\\''") } else { out.push_byte(c) }
+            }
+            out.push_byte(mark)
+        }
+    }
+}
+
+/// `name` as it is printed.
+fn Plan.drawn(p: Plan, name: [u8]) -> std.bytes.Bytes {
+    // Signs that could be taken for marks are quoted as well.
+    if p.format == .Commas && p.quoting != .C && p.quoting != .CLocale && p.quoting != .Locale { return p.drawn_as(name, if p.mark == .Type { b"*=>@|,"[..] } else if p.mark == .Classify { b"=>@|,"[..] } else { b","[..] }) }
+    p.drawn_as(name, if p.mark == .Type { b"*=>@|"[..] } else if p.mark == .Classify { b"=>@|"[..] } else { name[..0] })
+}
+
+fn Plan.drawn_as(p: Plan, name: [u8], more: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 2)
+    quoted(name, p.quoting, more, mut out)
+    if p.shown { return out }
+    for k in 0..out.len() {
+        let c = out.byte(k)
+        if c == '\n' || (p.masked && !is_graphic(c)) { out.set(k, '?') }
+    }
+    out
+}
+
+/// Whether quotes get a column of their own.
+fn Plan.lines_up(p: Plan) -> bool {
+    (p.quoting == .Shell || p.quoting == .ShellEscape || p.quoting == .CMaybe) && (p.format == .Long || ((p.format == .Columns || p.format == .Across) && p.width > 0))
+}
+
+/// Whether `text`, which stands for `name`, has quotes around it.
+fn Plan.is_quoted(p: Plan, name: [u8], text: std.bytes.Bytes) -> bool { text.len() >= name.len() + 2 && (text.byte(0) == '\'' || text.byte(0) == '"') }
+
+/// How many columns `text` takes.
+fn breadth(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in text { if is_graphic(c) { n += 1 } }
+    n
+}
+
+/// Whether `name` is printed as it is, which can be told without quoting it.
+fn Plan.is_plain(p: Plan, name: [u8]) -> bool {
+    match p.quoting {
+        .C | .CLocale | .Locale | .ShellAlways | .ShellEscapeAlways => return false,
+        _ => (),
+    }
+    for c in name { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') { return false } }
+    !name.is_empty()
+}
+
+/// Finds out how a name will look.
+fn Plan.look_at_name(p: Plan, mut e: Entry, text: [u8]) {
+    let name = e.name.of(text)
+    if p.is_plain(name) {
+        e.wide = name.len()
+        e.quoted = false
+        return
+    }
+    let t = p.drawn(name)
+    e.wide = breadth(t)
+    e.quoted = p.is_quoted(name, t)
+}
+
+fn repeat(mut out: std.bytes.Bytes, c: u8, n: u64) { for _ in 0..n { out.push_byte(c) } }
+
+/// Writes `n` at the right of `width` columns.
+fn right_number(mut out: std.bytes.Bytes, n: u64, width: u64) {
+    let size = digits(n)
+    if width > size { repeat(mut out, ' ', width - size) }
+    out.push_u64(n)
+}
+
+fn digits(n: u64) -> u64 {
+    let size: u64 = 1
+    let left = n / 10
+    while left > 0 {
+        size += 1
+        left = left / 10
+    }
+    size
+}
+
+fn right(mut out: std.bytes.Bytes, t: [u8], width: u64) {
+    if width > t.len() { repeat(mut out, ' ', width - t.len()) }
+    out.push_bytes(t)
+}
+
+fn left(mut out: std.bytes.Bytes, t: [u8], width: u64) {
+    out.push_bytes(t)
+    if width > t.len() { repeat(mut out, ' ', width - t.len()) }
+}
+
+fn decimal(n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(n)
+    b
+}
+
+fn Units.is_one(u: Units) -> bool { u.base == 0 && u.size == 1 && u.letter == 0 }
+
+/// `n` bytes in units of `u`, rounded up.
+fn scaled(n: u64, u: Units) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if u.base == 0 {
+        out.push_u64(n / u.size + (if n % u.size != 0 { 1 } else { 0 }))
+        if u.letter != 0 { out.push_byte(u.letter) }
+        if u.tail == 'i' { out.push_str("iB") } else if u.tail == 'B' { out.push_byte('B') }
+        return out
+    }
+    if n < u.base {
+        out.push_u64(n)
+        return out
+    }
+    let unit = u.base
+    let k: u64 = 0
+    while n / unit >= u.base {
+        unit = unit * u.base
+        k += 1
+    }
+    let whole = n / unit
+    let rest = n % unit
+    if whole < 10 {
+        // One digit after the point.
+        let part = rest / (unit / 10 + 1)
+        while part * unit < rest * 10 { part += 1 }
+        while part > 0 && (part - 1) * unit >= rest * 10 { part -= 1 }
+        if part == 10 {
+            whole += 1
+            part = 0
+        }
+        if whole < 10 {
+            out.push_u64(whole)
+            out.push_byte('.')
+            out.push_u64(part)
+        } else { out.push_u64(whole) }
+    } else {
+        if rest != 0 { whole += 1 }
+        if whole == u.base {
+            out.push_str("1.0")
+            k += 1
+        } else { out.push_u64(whole) }
+    }
+    out.push_byte(if k == 0 && u.base == 1000 { 'k' } else { b"KMGTPEZY"[k] })
+    out
+}
+
+/// The name of the user or group `id` in the text of `/etc/passwd` or `/etc/group`.
+fn lookup(d: [u8], id: u32) -> Option<std.bytes.Bytes> {
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let a = std.bytes.find_byte(d, at, end, ':')
+        let b = std.bytes.find_byte(d, std.num.min(a + 1, end), end, ':')
+        let n: u64 = 0
+        let k = b + 1
+        let any = false
+        while k < end && d[k] >= '0' && d[k] <= '9' && n < 0xFFFFFFFF {
+            n = n * 10 + (d[k] - '0').to_u64()
+            any = true
+            k += 1
+        }
+        if any && n == id.to_u64() && a > at { return .Some(text_of(d[at..a])) }
+        at = end + 1
+    }
+    .None
+}
+
+fn read_file(path: [u8]) -> std.bytes.Bytes needs { kit.Io } {
+    let b = std.bytes.Bytes.new()
+    try {
+        let fd = kit.open(path, 0x80000)?
+        defer { kit.Sys.close(fd) }
+        loop {
+            let old = b.len()
+            b.resize(old + 8192, 0)
+            let got = kit.read(fd, mut b.slice_mut(old, old + 8192))?
+            b.truncate(old + got)
+            if got == 0 { break }
+        }
+    } catch { _ => {} }
+    b
+}
+
+fn Page.user(mut o: Page, id: u32, numeric: bool) -> std.bytes.Bytes needs { kit.Io } {
+    if numeric { return decimal(id.to_u64()) }
+    for (k, name) in o.people { if k == id { return name.clone() } }
+    if o.passwd.is_none() { o.passwd = .Some(read_file(b"/etc/passwd")) }
+    let name = lookup(o.passwd ?? std.bytes.Bytes.new(), id) ?? decimal(id.to_u64())
+    o.people.push((id, name.clone()))
+    name
+}
+
+fn Page.team(mut o: Page, id: u32, numeric: bool) -> std.bytes.Bytes needs { kit.Io } {
+    if numeric { return decimal(id.to_u64()) }
+    for (k, name) in o.groups { if k == id { return name.clone() } }
+    if o.group.is_none() { o.group = .Some(read_file(b"/etc/group")) }
+    let name = lookup(o.group ?? std.bytes.Bytes.new(), id) ?? decimal(id.to_u64())
+    o.groups.push((id, name.clone()))
+    name
+}
+
+/// The mark after a name, 0 if it gets none.
+fn Plan.mark_of(p: Plan, mode: u32) -> u8 {
+    if p.mark == .Nothing { return 0 }
+    match mode & TYPE {
+        FOLDER => '/',
+        REGULAR => if p.mark == .Classify && mode & 0o111 != 0 { '*' } else { 0 },
+        LINK => if p.mark == .Slash { 0 } else { '@' },
+        PIPE => if p.mark == .Slash { 0 } else { '|' },
+        SOCKET => if p.mark == .Slash { 0 } else { '=' },
+        _ => 0,
+    }
+}
+
+/// The address of the file for `--hyperlink`.
+fn Page.address(mut o: Page, path: [u8]) -> std.bytes.Bytes needs { kit.Io } {
+    if o.host.is_empty() {
+        o.host = read_file(b"/proc/sys/kernel/hostname")
+        let end = std.bytes.find_byte(o.host, 0, o.host.len(), '\n')
+        o.host.truncate(end)
+    }
+    let real = std.bytes.Bytes.zeroed(4097)
+    let good = kit.Sys.realpath(ended(path), mut real.slice_mut(0, 4097)).is_some()
+    real.truncate(std.bytes.find_byte(real, 0, real.len(), 0))
+    if !good { real = lost_path(path) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("\x1b]8;;file://")
+    for part in [o.host.view_of(), real.view_of()] { for c in part {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '.' || c == '_' || c == '~' { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_byte(b"0123456789abcdef"[(c >> 4).to_u64()])
+            out.push_byte(b"0123456789abcdef"[(c & 15).to_u64()])
+        }
+    } }
+    out.push_str("\x1b\\")
+    out
+}
+
+/// The path of something that may not be there: links are followed as far as they lead.
+fn lost_path(path: [u8]) -> std.bytes.Bytes needs { kit.Sys } {
+    let real = std.bytes.Bytes.new()
+    if !path.starts_with(b"/") {
+        real.resize(4097, 0)
+        let _ = kit.Sys.realpath(b".\0", mut real.slice_mut(0, 4097))
+        real.truncate(std.bytes.find_byte(real, 0, real.len(), 0))
+        if real.view_of() == b"/"[..] { real.clear() }
+    }
+    let left = text_of(path)
+    let links: u64 = 0
+    while !left.is_empty() {
+        let end = std.bytes.find_byte(left, 0, left.len(), '/')
+        let part = text_of(left.view_range(0, end))
+        left = text_of(left.view_range(std.num.min(end + 1, left.len()), left.len()))
+        if part.is_empty() || part.view_of() == b"."[..] { continue }
+        let cut = real.len()
+        if part.view_of() == b".."[..] {
+            real.truncate(if std.bytes.rfind_byte(real, '/') is .Some(k) { k } else { 0 })
+            continue
+        }
+        real.push_byte('/')
+        real.push_bytes(part)
+        let to: [u8; 4096] = [0; 4096]
+        let size: u64 = 0
+        if links < 40 { try { size = kit.Sys.readlink(ended(real), mut to)?.to_u64() } catch { _ => {} } }
+        // One that leads to itself is taken for a file.
+        if size == 0 || to[..size] == part.view_of() { continue }
+        links += 1
+        real.truncate(if to[0] == '/' { 0 } else { cut })
+        let next = text_of(to[..size])
+        next.push_byte('/')
+        next.push_bytes(left)
+        left = next
+    }
+    if real.is_empty() { text_of(b"/") } else { real }
+}
+
+/// Writes a name with its colour, address and mark. Returns how many bytes the name has.
+fn Page.name(mut o: Page, p: Plan, mut c: Palette, folder: [u8], name: [u8], e: Entry, mode: u32, there: bool, target: bool, pad: bool, start: u64) -> u64 needs { kit.Io } {
+    let plain = p.is_plain(name)
+    let drawn = if plain { std.bytes.Bytes.new() } else { p.drawn(name) }
+    let text = if plain { name } else { drawn.view_of() }
+    // Here the original counts bytes, whether they show or not.
+    let width = text.len()
+    let quotes = pad && !plain && p.is_quoted(name, drawn)
+    if pad && !quotes && !target {
+        o.text.push_byte(' ')
+        width += 1
+    }
+    let k = PLAIN + 1
+    if p.colour && !(target && !p.looks_through(c)) {
+        k = c.choose(e, name, mode, there, target)
+        // A link that leads nowhere has a colour only if there is one for it.
+        if k == ORPHAN && !c.has(ORPHAN) { k = if target { PLAIN + 1 } else if mode & TYPE == LINK && !c.by_target { SYMLINK } else { PLAIN + 1 } }
+        if k <= PLAIN && !c.there[k] { k = PLAIN + 1 }
+    }
+    let coloured = p.colour && k != PLAIN + 1
+    let before = o.text.len()
+    if coloured {
+        c.start(mut o.text)
+        if c.has(NORMAL) {
+            o.text.push_bytes(c.codes[LEFT])
+            o.text.push_bytes(c.codes[RIGHT])
+        }
+        o.text.push_bytes(c.codes[LEFT])
+        o.text.push_bytes(c.code(k))
+        o.text.push_bytes(c.codes[RIGHT])
+    }
+    o.codes += o.text.len() - before
+    let from = o.place()
+    if p.links {
+        let path = join(folder, name)
+        let address = o.address(path)
+        // Quotes in a column of their own aren't part of the link.
+        if quotes { o.text.push_byte(text[0]) }
+        o.text.push_bytes(address)
+        o.text.push_bytes(if quotes { text[1..text.len() - 1] } else { text })
+    } else { o.text.push_bytes(text) }
+    if p.dired && !target {
+        o.names.push(from)
+        o.names.push(o.place())
+    }
+    if p.links { o.text.push_str("\x1b]8;;\x1b\\") }
+    if p.links && quotes { o.text.push_byte(text[text.len() - 1]) }
+    let after = o.text.len()
+    if coloured || (p.colour && c.has(NORMAL)) {
+        c.stop(mut o.text)
+        if p.width > 0 && start / p.width != (start + width - 1) / p.width { o.text.push_bytes(c.codes[CLEAR]) }
+    }
+    o.codes += o.text.len() - after
+    width
+}
+
+/// Before the first colour, everything is reset once.
+fn Palette.start(mut c: Palette, mut out: std.bytes.Bytes) {
+    if c.used { return }
+    c.used = true
+    c.stop(mut out)
+}
+
+fn Palette.stop(c: Palette, mut out: std.bytes.Bytes) {
+    if !c.codes[RESET].is_empty() {
+        out.push_bytes(c.codes[RESET])
+        return
+    }
+    out.push_bytes(c.codes[LEFT])
+    out.push_bytes(c.codes[PLAIN])
+    out.push_bytes(c.codes[RIGHT])
+}
+
+fn Palette.normal(mut c: Palette, p: Plan, mut out: std.bytes.Bytes) {
+    if !p.colour || !c.has(NORMAL) { return }
+    c.start(mut out)
+    out.push_bytes(c.codes[LEFT])
+    out.push_bytes(c.codes[NORMAL])
+    out.push_bytes(c.codes[RIGHT])
+}
+
+/// How wide each part of a line is.
+@derive(Copy)
+struct Widths { inode: u64 = 0, blocks: u64 = 0, label: u64 = 0, links: u64 = 0, user: u64 = 0, group: u64 = 0, author: u64 = 0, size: u64 = 0, major: u64 = 0, minor: u64 = 0, quotes: bool = false }
+
+fn major(d: u64) -> u64 { ((d >> 8) & 0xFFF) | ((d >> 32) & 0xFFFFF000) }
+fn minor(d: u64) -> u64 { (d & 0xFF) | ((d >> 12) & 0xFFFFFF00) }
+
+fn inode_text(e: Entry) -> std.bytes.Bytes { if e.failed || e.inode == 0 { text_of(b"?") } else { decimal(e.inode) } }
+fn blocks_text(e: Entry, p: Plan) -> std.bytes.Bytes { if e.failed { text_of(b"?") } else { scaled(e.blocks * 512, p.block_units) } }
+
+fn Shelf.measure(mut s: Shelf, p: Plan, mut o: Page) -> Widths needs { kit.Io } {
+    let w = Widths {}
+    let long = p.format == .Long
+    let odd: u64 = 0
+    for e in s.entries {
+        if p.label && !e.failed { w.label = 1 }
+        if p.inode && !e.failed { w.inode = std.num.max(w.inode, inode_text(e).len()) }
+        if p.blocks && !e.failed { w.blocks = std.num.max(w.blocks, blocks_text(e, p).len()) }
+        if long {
+            if e.failed { continue }
+            w.links = std.num.max(w.links, digits(e.links))
+            if p.owner { w.user = std.num.max(w.user, o.user(e.user, p.numeric).len()) }
+            if p.group { w.group = std.num.max(w.group, o.team(e.group, p.numeric).len()) }
+            if p.author { w.author = std.num.max(w.author, o.user(e.user, p.numeric).len()) }
+            let t = e.mode & TYPE
+            if t == BLOCKS || t == CHARS {
+                w.major = std.num.max(w.major, decimal(major(e.device)).len())
+                w.minor = std.num.max(w.minor, decimal(minor(e.device)).len())
+                odd = w.major + 2 + w.minor
+            } else { w.size = std.num.max(w.size, if p.file_units.is_one() { digits(e.size) } else { scaled(e.size, p.file_units).len() }) }
+        }
+    }
+    if odd > w.size { w.size = odd }
+    if p.lines_up() || (p.format != .Single && p.format != .Long) { for k in 0..s.entries.len() {
+        p.look_at_name(mut s.entries[k], s.text)
+        if s.entries[k].quoted && p.lines_up() { w.quotes = true }
+    } }
+    if p.lines_up() && s.odd { w.quotes = true }
+    w
+}
+
+/// What stands before the name in every format but the long one: number, blocks and label. Widths of 0 don't line it up.
+fn lead(p: Plan, e: Entry, w: Widths, mut out: std.bytes.Bytes) {
+    if p.inode {
+        right(mut out, inode_text(e), w.inode)
+        out.push_byte(' ')
+    }
+    if p.blocks {
+        right(mut out, blocks_text(e, p), w.blocks)
+        out.push_byte(' ')
+    }
+    if p.label && p.format != .Long { out.push_str("? ") }
+}
+
+fn letter_of(mode: u32) -> u8 {
+    match mode & TYPE {
+        REGULAR => '-',
+        FOLDER => 'd',
+        LINK => 'l',
+        PIPE => 'p',
+        SOCKET => 's',
+        BLOCKS => 'b',
+        CHARS => 'c',
+        _ => '?',
+    }
+}
+
+fn permissions(e: Entry, mut out: std.bytes.Bytes) {
+    out.push_byte(letter_of(e.mode))
+    if e.failed {
+        out.push_str("?????????")
+        return
+    }
+    let m = e.mode
+    for (shift, extra, on, off) in [(6u32, 0o4000u32, 115u8, 83u8), (3, 0o2000, 115, 83), (0, 0o1000, 116, 84)] {
+        let b = (m >> shift) & 7
+        out.push_byte(if b & 4 != 0 { 'r' } else { '-' })
+        out.push_byte(if b & 2 != 0 { 'w' } else { '-' })
+        out.push_byte(if m & extra != 0 { if b & 1 != 0 { on } else { off } } else if b & 1 != 0 { 'x' } else { '-' })
+    }
+}
+
+/// Half a year of 365.2425 days.
+const RECENT: i64 = 15778476
+
+/// The date of a moment. Many files are about as old as each other, so the last quarter of an hour is kept: zones only change at one,
+/// at least since 1973.
+fn Page.moment(mut o: Page, sec: i64, nsec: i64) -> kit.Moment {
+    if o.last.sec > 100000000 && sec / 900 == o.last.sec / 900 && sec > 0 {
+        let m = o.last
+        let far = sec % 900
+        m.sec = sec
+        m.nsec = nsec
+        m.second = far % 60
+        m.min = m.min / 15 * 15 + far / 60
+        return m
+    }
+    let m = o.zone.moment(sec, nsec)
+    if m.min % 15 == sec / 60 % 15 { o.last = m }
+    m
+}
+
+fn Page.time(mut o: Page, p: Plan, e: Entry) needs { kit.Io } {
+    let t: Option<kit.Moment> = if e.failed || (e.sec == -1 && e.nsec == -1) { .None } else { .Some(o.moment(e.sec, e.nsec)) }
+    if t is .Some(m) {
+        let (sec, nsec) = o.now
+        let before = e.sec < sec || (e.sec == sec && e.nsec <= nsec)
+        if !before {
+            // Looked at once more, because the file may be newer than the last look at the clock.
+            let c: [i64; 2] = [0; 2]
+            let _ = kit.Sys.clock_gettime(0, mut c)
+            o.now = (c[0], c[1])
+            before = e.sec < c[0] || (e.sec == c[0] && e.nsec <= c[1])
+        }
+        let new = before && (e.sec > sec - RECENT || (e.sec == sec - RECENT && e.nsec > nsec))
+        m.put(o.zone, if new { p.recent } else { p.older }, mut o.text)
+        return
+    }
+    right(mut o.text, b"?", o.date_width(p))
+}
+
+fn Page.date_width(mut o: Page, p: Plan) -> u64 needs { kit.Io } {
+    let b = std.bytes.Bytes.new()
+    o.zone.moment(0, 0).put(o.zone, p.older, mut b)
+    b.len()
+}
+
+fn Page.long_line(mut o: Page, p: Plan, mut c: Palette, folder: [u8], s: Shelf, e: Entry, w: Widths, any_extra: bool) needs { kit.Io } {
+    let line = o.text.len()
+    c.normal(p, mut o.text)
+    o.codes += o.text.len() - line
+    if p.dired { o.text.push_str("  ") }
+    // The original counts the columns before a name only from after the last user or group.
+    line = o.text.len()
+    lead(p, e, w, mut o.text)
+    permissions(e, mut o.text)
+    if any_extra { o.text.push_byte(if e.extra != 0 { e.extra } else { ' ' }) }
+    o.text.push_byte(' ')
+    if e.failed { right(mut o.text, b"?", w.links) } else { right_number(mut o.text, e.links, w.links) }
+    o.text.push_byte(' ')
+    let unknown = text_of(b"?")
+    for k in 0..3u64 {
+        if (k == 0 && !p.owner) || (k == 1 && !p.group) || (k == 2 && !p.author) { continue }
+        let t = if e.failed { unknown.clone() } else if k == 1 { o.team(e.group, p.numeric) } else { o.user(e.user, p.numeric) }
+        let width = if k == 0 { w.user } else if k == 1 { w.group } else { w.author }
+        // Numbers are lined up on the right.
+        if t.byte(0) >= '0' && t.byte(0) <= '9' { right(mut o.text, t, width) } else { left(mut o.text, t, width) }
+        o.text.push_byte(' ')
+        line = o.text.len()
+    }
+    if p.label {
+        o.text.push_str("? ")
+        line = o.text.len()
+    }
+    let t = e.mode & TYPE
+    if !e.failed && (t == BLOCKS || t == CHARS) {
+        let used = w.major + 2 + w.minor
+        right(mut o.text, decimal(major(e.device)), w.major + (if w.size > used { w.size - used } else { 0 }))
+        o.text.push_str(", ")
+        right(mut o.text, decimal(minor(e.device)), w.minor)
+    } else if !e.failed && p.file_units.is_one() { right_number(mut o.text, e.size, w.size) } else { right(mut o.text, if e.failed { text_of(b"?") } else { scaled(e.size, p.file_units) }, w.size) }
+    o.text.push_byte(' ')
+    o.time(p, e)
+    o.text.push_byte(' ')
+    let name = e.name.of(s.text)
+    let start = o.text.len() - line
+    let taken = o.name(p, mut c, folder, name, e, c.mode_for(e), c.is_there(e), false, w.quotes, start)
+    if t == LINK && e.target.from < e.target.to {
+        o.text.push_str(" -> ")
+        let to = e.target.of(s.text)
+        let there = e.leads || !p.looks_through(c)
+        let base = if to[0] == '/' { text_of(b"") } else {
+            let whole = join(folder, name)
+            let cut = if std.bytes.rfind_byte(whole, '/') is .Some(k) { k + 1 } else { 0 }
+            text_of(whole.view_range(0, cut))
+        }
+        let _ = o.name(p, mut c, base, to, Entry { name: e.name, links: 0 }, if p.looks_through(c) { e.target_mode } else { REGULAR }, there, true, w.quotes, start + taken + 4)
+        if there {
+            // The original looks at what a link leads to only if something else asks for it.
+            let m = if p.looks_through(c) { p.mark_of(e.target_mode) } else { 0u8 }
+            if m != 0 { o.text.push_byte(m) }
+        }
+    } else {
+        let m = if t == LINK { 0u8 } else { p.mark_of(e.mode) }
+        if m != 0 { o.text.push_byte(m) }
+    }
+}
+
+/// The mode that decides the colour of an entry: its own, or that of what it leads to.
+fn Palette.mode_for(c: Palette, e: Entry) -> u32 { if c.by_target && e.mode & TYPE == LINK && e.leads { e.target_mode } else { e.mode } }
+fn Palette.is_there(c: Palette, e: Entry) -> bool { !(e.mode & TYPE == LINK && !e.leads && (c.has(ORPHAN) || c.by_target)) }
+
+/// The name with what stands before and after it, in formats with several names on a line.
+fn Page.cell(mut o: Page, p: Plan, mut c: Palette, folder: [u8], s: Shelf, e: Entry, w: Widths, start: u64) needs { kit.Io } {
+    c.normal(p, mut o.text)
+    let lined = if p.format == .Commas { Widths {} } else { w }
+    lead(p, e, lined, mut o.text)
+    let _ = o.name(p, mut c, folder, e.name.of(s.text), e, c.mode_for(e), c.is_there(e), false, w.quotes, 0)
+    let m = p.mark_of(e.mode)
+    if m != 0 { o.text.push_byte(m) }
+}
+
+fn Shelf.cell_width(s: Shelf, p: Plan, e: Entry, w: Widths) -> u64 {
+    let n = e.wide + (if w.quotes && !e.quoted { 1 } else { 0 })
+    if p.inode { n += 1 + (if p.format == .Commas { inode_text(e).len() } else { w.inode }) }
+    if p.blocks { n += 1 + (if p.format == .Commas { blocks_text(e, p).len() } else { w.blocks }) }
+    if p.label { n += 1 + w.label }
+    if p.mark_of(e.mode) != 0 { n += 1 }
+    n
+}
+
+/// Goes from column `at` to column `to` with tabs where they fit.
+fn Page.indent(mut o: Page, tab: u64, mut at: u64, to: u64) {
+    while at < to {
+        if tab != 0 && to / tab > (at + 1) / tab {
+            o.text.push_byte('\t')
+            at += tab - at % tab
+        } else {
+            o.text.push_byte(' ')
+            at += 1
+        }
+    }
+}
+
+/// Writes all entries of `s`, which are in `folder`.
+fn Page.list(mut o: Page, p: Plan, mut c: Palette, folder: [u8], s: Shelf, w: Widths) needs { kit.Io } {
+    let many = s.entries.len()
+    match p.format {
+        .Single => for e in s.entries {
+            o.cell(p, mut c, folder, s, e, w, 0)
+            o.text.push_byte(p.end)
+            if o.text.len() > 65536 { o.flush() }
+        },
+        .Long => {
+            let extra = false
+            for e in s.entries { if e.extra != 0 { extra = true } }
+            for e in s.entries {
+                o.long_line(p, mut c, folder, s, e, w, extra)
+                o.text.push_byte(p.end)
+                if o.text.len() > 65536 { o.flush() }
+            }
+        }
+        .Commas => {
+            let at: u64 = 0
+            for k in 0..many {
+                let e = s.entries[k]
+                let size = s.cell_width(p, e, w)
+                if k > 0 {
+                    o.text.push_byte(',')
+                    if p.width == 0 || at + size + 2 + (if k + 1 < many { 1 } else { 0 }) <= p.width {
+                        o.text.push_byte(' ')
+                        at += 2
+                    } else {
+                        o.text.push_byte(p.end)
+                        at = 0
+                    }
+                }
+                o.cell(p, mut c, folder, s, e, w, at)
+                at += size
+            }
+            if many > 0 { o.text.push_byte(p.end) }
+        }
+        .Columns | .Across => {
+            if many == 0 { return }
+            let across = p.format == .Across
+            let sizes: Vec<u64> = []
+            for e in s.entries { sizes.push(s.cell_width(p, e, w)) }
+            if p.width == 0 {
+                // Everything goes on one line.
+                let at: u64 = 0
+                for k in 0..many {
+                    if k > 0 {
+                        o.text.push_str("  ")
+                        at += 2
+                    }
+                    o.cell(p, mut c, folder, s, s.entries[k], w, at)
+                    at += sizes[k]
+                }
+                o.text.push_byte(p.end)
+                return
+            }
+            let (columns, widths) = fit(sizes, p.width, across)
+            let rows = (many + columns - 1) / columns
+            for r in 0..rows {
+                let at: u64 = 0
+                let edge: u64 = 0
+                for q in 0..columns {
+                    let k = if across { r * columns + q } else { q * rows + r }
+                    if k >= many { break }
+                    o.indent(p.tab, mut at, edge)
+                    o.cell(p, mut c, folder, s, s.entries[k], w, at)
+                    at += sizes[k]
+                    edge += widths[q]
+                }
+                o.text.push_byte(p.end)
+                if o.text.len() > 65536 { o.flush() }
+            }
+        }
+    }
+}
+
+/// The most columns that fit on a line, and how wide each is.
+fn fit(sizes: Vec<u64>, width: u64, across: bool) -> (u64, Vec<u64>) {
+    let many = sizes.len()
+    let most = std.num.min(std.num.max(width / 3 + (if width % 3 != 0 { 1 } else { 0 }), 1), many)
+    let columns = most
+    while columns > 1 {
+        let rows = (many + columns - 1) / columns
+        // Each column takes at least one letter, and two spaces if it isn't the last.
+        let widths: Vec<u64> = Vec.filled(columns, 3u64)
+        widths[columns - 1] = 1
+        for k in 0..many {
+            let q = if across { k % columns } else { k / rows }
+            let size = sizes[k] + (if q == columns - 1 { 0 } else { 2 })
+            if size > widths[q] { widths[q] = size }
+        }
+        let sum: u64 = 0
+        for x in widths { sum += x }
+        if sum <= width { return (columns, widths) }
+        columns -= 1
+    }
+    (1, [0u64])
+}
+
+fn as_text(name: [u8], style: Quoting) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    quoted(name, style, name[..0], mut out)
+    out
+}
+
+test "names are quoted in every style" {
+    assert as_text(b"a b", .Shell).view_of() == b"'a b'"[..]
+    assert as_text(b"it's", .ShellAlways).view_of() == b"\"it's\""[..]
+    assert as_text(b"a\tb", .Escape).view_of() == b"a\\tb"[..]
+    assert as_text(b"\xff", .C).view_of() == b"\"\\377\""[..]
+    assert as_text(b"a:b", .ShellEscape).view_of() == b"a:b"[..]
+}
+
+test "sizes are rounded up" {
+    let human = Units { base: 1024 }
+    assert scaled(1023, human).view_of() == b"1023"[..]
+    assert scaled(1025, human).view_of() == b"1.1K"[..]
+    assert scaled(10240, human).view_of() == b"10K"[..]
+    assert scaled(1048575, human).view_of() == b"1.0M"[..]
+    assert scaled(1, Units { size: 1024, letter: 'K' }).view_of() == b"1K"[..]
+}
+
+test "as many columns are used as fit" {
+    let (three, _) = fit([3, 3, 4], 14, false)
+    assert three == 3
+    let (two, _) = fit([3, 3, 4], 13, false)
+    assert two == 2
+}

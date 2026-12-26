@@ -1,0 +1,321 @@
+/// Time zones: files as in `/usr/share/zoneinfo`, and rules such as `EST5EDT,M3.2.0,M11.1.0`.
+namespace kit
+
+/// One kind of local time: seconds ahead of UTC, whether it is summer time, and its name.
+@derive(Copy)
+priv struct Local { ahead: i64, summer: bool, name: Span }
+
+/// When a rule changes the time: day `day` counted in the way `kind` says, or weekday `day` of week `week` in `month`, and seconds
+/// after midnight.
+@derive(Copy)
+priv struct Change { kind: u8 = 'M', month: i64 = 0, week: i64 = 0, day: i64 = 0, at: i64 = 7200 }
+
+pub struct Zone {
+    /// Names are places in here.
+    text: std.bytes.Bytes
+    kinds: Vec<Local>
+    /// Seconds after 1970 and the kind that begins then.
+    changes: Vec<(i64, u64)>
+    /// What holds after the last change: winter and summer time, and when each begins. `ruled` says that there is such a rule.
+    ruled: bool = false
+    winter: Local
+    summer: Local
+    both: bool = false
+    into: Change
+    out_of: Change
+}
+
+priv const NO_LOCAL: Local = Local { ahead: 0, summer: false, name: Span { from: 0, to: 0 } }
+
+priv fn Zone.empty() -> Zone { Zone { text: std.bytes.Bytes.new(), kinds: [], changes: [], winter: NO_LOCAL, summer: NO_LOCAL, into: Change {}, out_of: Change {} } }
+
+priv fn Zone.utc(name: [u8]) -> Zone {
+    let z = Zone.empty()
+    z.text.push_bytes(name)
+    z.ruled = true
+    z.winter = Local { ahead: 0, summer: false, name: Span { from: 0, to: name.len() } }
+    z
+}
+
+/// The zone that `TZ` asks for, or that of the system.
+pub fn Zone.local() -> Zone needs { Io } {
+    let .Some(v) = std.os.env_bytes("TZ") else { return Zone.file(b"/etc/localtime") ?? Zone.utc(b"UTC") }
+    Zone.named(v)
+}
+
+pub fn Zone.named(given: [u8]) -> Zone needs { Io } {
+    let name = if given.len() > 0 && given[0] == ':' { given[1..] } else { given }
+    if name.is_empty() { return Zone.utc(b"UTC") }
+    let path = std.bytes.Bytes.new()
+    if name[0] != '/' { path.push_str("/usr/share/zoneinfo/") }
+    path.push_bytes(name)
+    if Zone.file(path) is .Some(z) { return z }
+    let z = Zone.empty()
+    if z.read_rule(name) { return z }
+    // One that can't be read is UTC under the letters it starts with.
+    let k: u64 = 0
+    while k < name.len() && ((name[k] >= 'a' && name[k] <= 'z') || (name[k] >= 'A' && name[k] <= 'Z')) { k += 1 }
+    Zone.utc(if k >= 3 { name[..k] } else { b"UTC"[..] })
+}
+
+priv fn big(d: [u8], at: u64, size: u64) -> i64 {
+    // Below zero, all bits are turned over, so that the number fits.
+    let low = d[at] >= 128
+    let n: u64 = 0
+    for k in 0..size { n = n << 8 | (if low { 255 - d[at + k] } else { d[at + k] }).to_u64() }
+    if low { 0 - n.to_i64() - 1 } else { n.to_i64() }
+}
+
+/// Reads a compiled zone. None if there is none at `path`.
+priv fn Zone.file(path: [u8]) -> Option<Zone> needs { Io } {
+    let d = std.bytes.Bytes.zeroed(8192)
+    let size: u64 = 0
+    try {
+        let fd = open(path, 0x80000)?
+        defer { Sys.close(fd) }
+        loop {
+            if size == d.len() { d.resize(size * 2, 0) }
+            let room = d.len()
+            let got = read(fd, mut d.slice_mut(size, room))?
+            if got == 0 { break }
+            size += got
+        }
+    } catch { _ => return .None }
+    if size < 44 || !d.view_range(0, 4).starts_with(b"TZif") { return .None }
+    let z = Zone.empty()
+    let at: u64 = 0
+    let wide: u64 = 4
+    if d.byte(4) >= '2' {
+        // The second part has the same with longer numbers.
+        at = 44 + skipped(d, 0, 4)
+        wide = 8
+        if at + 44 > size { return .None }
+    }
+    let (times, types, letters) = (count_at(d, at, 3), count_at(d, at, 4), count_at(d, at, 5))
+    let end = at + 44 + skipped(d, at, wide)
+    if end > size { return .None }
+    let a = at + 44
+    let b = a + times * wide
+    let c = b + times
+    z.text.push_bytes(d.view_range(c + types * 6, c + types * 6 + letters))
+    for k in 0..types {
+        let from = d.byte(c + k * 6 + 5).to_u64()
+        z.kinds.push(Local { ahead: big(d, c + k * 6, 4), summer: d.byte(c + k * 6 + 4) != 0, name: Span { from, to: std.bytes.find_byte(z.text, from, z.text.len(), 0) } })
+    }
+    for k in 0..times { z.changes.push((big(d, a + k * wide, wide), d.byte(b + k).to_u64())) }
+    if wide == 8 && end + 1 < size {
+        let stop = std.bytes.find_byte(d, end + 1, size, '\n')
+        let rule = std.bytes.Bytes.new()
+        rule.push_bytes(d.view_range(end + 1, stop))
+        if !rule.is_empty() { let _ = z.read_rule(rule) }
+    }
+    .Some(z)
+}
+
+/// One of the six counts in the 44 bytes at `at`.
+priv fn count_at(d: [u8], at: u64, k: u64) -> u64 { big(d, at + 20 + 4 * k, 4).to_u64() }
+
+/// How much follows the 44 bytes at `at` with numbers of `wide` bytes for times.
+priv fn skipped(d: [u8], at: u64, wide: u64) -> u64 {
+    count_at(d, at, 3) * (wide + 1) + count_at(d, at, 4) * 6 + count_at(d, at, 5) + count_at(d, at, 2) * (wide + 4) + count_at(d, at, 1) + count_at(d, at, 0)
+}
+
+/// Reads a rule. False if it isn't one.
+priv fn Zone.read_rule(mut z: Zone, t: [u8]) -> bool {
+    let at: u64 = 0
+    let .Some(first) = z.read_name(t, mut at) else { return false }
+    let ahead: i64 = 0
+    if !read_hours(t, mut at, 24, mut ahead) { return false }
+    z.winter = Local { ahead: 0 - ahead, summer: false, name: first }
+    z.both = false
+    if at < t.len() {
+        let .Some(second) = z.read_name(t, mut at) else { return false }
+        let far = ahead - 3600
+        if at < t.len() && t[at] != ',' { if !read_hours(t, mut at, 24, mut far) { return false } }
+        z.summer = Local { ahead: 0 - far, summer: true, name: second }
+        z.both = true
+        if at == t.len() {
+            z.into = Change { month: 3, week: 2 }
+            z.out_of = Change { month: 11, week: 1 }
+        } else {
+            if !read_change(t, mut at, mut z.into) || !read_change(t, mut at, mut z.out_of) || at != t.len() { return false }
+        }
+    }
+    z.ruled = true
+    true
+}
+
+priv fn Zone.read_name(mut z: Zone, t: [u8], mut at: u64) -> Option<Span> {
+    let from = at
+    if at < t.len() && t[at] == '<' {
+        from += 1
+        while at < t.len() && t[at] != '>' { at += 1 }
+        if at == t.len() { return .None }
+        at += 1
+        let start = z.text.len()
+        z.text.push_bytes(t[from..at - 1])
+        return .Some(Span { from: start, to: z.text.len() })
+    }
+    while at < t.len() && ((t[at] >= 'a' && t[at] <= 'z') || (t[at] >= 'A' && t[at] <= 'Z')) { at += 1 }
+    if at - from < 3 { return .None }
+    let start = z.text.len()
+    z.text.push_bytes(t[from..at])
+    .Some(Span { from: start, to: z.text.len() })
+}
+
+priv fn read_number(t: [u8], mut at: u64, mut n: i64) -> bool {
+    let from = at
+    n = 0
+    while at < t.len() && t[at] >= '0' && t[at] <= '9' && n < 100000 {
+        n = n * 10 + (t[at] - '0').to_i64()
+        at += 1
+    }
+    at > from
+}
+
+/// Reads hours, minutes and seconds.
+priv fn read_hours(t: [u8], mut at: u64, most: i64, mut into: i64) -> bool {
+    let sign: i64 = 1
+    if at < t.len() && (t[at] == '-' || t[at] == '+') {
+        if t[at] == '-' { sign = -1 }
+        at += 1
+    }
+    let n: i64 = 0
+    if !read_number(t, mut at, mut n) || n > most { return false }
+    let sum = n * 3600
+    for unit in [60i64, 1] {
+        if at >= t.len() || t[at] != ':' { break }
+        at += 1
+        if !read_number(t, mut at, mut n) || n > 59 { return false }
+        sum += n * unit
+    }
+    into = sum * sign
+    true
+}
+
+priv fn read_change(t: [u8], mut at: u64, mut c: Change) -> bool {
+    if at >= t.len() || t[at] != ',' { return false }
+    at += 1
+    let k = Change { kind: 'N' }
+    if at < t.len() && t[at] == 'M' {
+        k.kind = 'M'
+        at += 1
+        if !read_number(t, mut at, mut k.month) || at >= t.len() || t[at] != '.' { return false }
+        at += 1
+        if !read_number(t, mut at, mut k.week) || at >= t.len() || t[at] != '.' { return false }
+        at += 1
+        if !read_number(t, mut at, mut k.day) || k.month < 1 || k.month > 12 || k.week < 1 || k.week > 5 || k.day > 6 { return false }
+    } else {
+        if at < t.len() && t[at] == 'J' {
+            k.kind = 'J'
+            at += 1
+        }
+        if !read_number(t, mut at, mut k.day) || k.day > 365 { return false }
+    }
+    if at < t.len() && t[at] == '/' {
+        at += 1
+        if !read_hours(t, mut at, 167, mut k.at) { return false }
+    }
+    c = k
+    true
+}
+
+/// Days from 1970 to the first day of `year`.
+pub fn days_before(year: i64) -> i64 {
+    let y = year - 1
+    365 * (year - 1970) + down(y, 4) - down(y, 100) + down(y, 400) - 477
+}
+
+/// `a / b` rounded down.
+pub fn down(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { 0 - (b - 1 - a) / b } }
+
+pub fn is_leap(year: i64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+
+const BEFORE: [i64; 13] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365]
+
+/// Days in `year` before `month`, counted from 0.
+pub fn days_to(year: i64, month: i64) -> i64 { BEFORE[month.to_u64()] + (if month > 1 && is_leap(year) { 1 } else { 0 }) }
+
+/// Seconds from the start of `year` to the change, in the time before it.
+priv fn Change.when(c: Change, year: i64) -> i64 {
+    let day = c.day
+    if c.kind == 'J' { day = c.day - 1 + (if is_leap(year) && c.day > 59 { 1 } else { 0 }) } else if c.kind == 'M' {
+        let first = days_to(year, c.month - 1)
+        let size = days_to(year, c.month) - first
+        let wday = (days_before(year) + first + 4) % 7
+        if wday < 0 { wday += 7 }
+        let k = (c.day - wday + 7) % 7 + (c.week - 1) * 7
+        while k >= size { k -= 7 }
+        day = first + k
+    }
+    day * 86400 + c.at
+}
+
+/// The year that a second after 1970 is in, by UTC.
+pub fn year_of(sec: i64) -> i64 {
+    let days = down(sec, 86400)
+    let year = 1970 + down(days * 400, 146097)
+    while days_before(year) > days { year -= 1 }
+    while days_before(year + 1) <= days { year += 1 }
+    year
+}
+
+/// Which time holds at `sec`: seconds ahead of UTC, whether it is summer time, and its name.
+pub fn Zone.at(z: Zone, sec: i64) -> (i64, bool, Span) {
+    let k = z.kind_at(sec)
+    (k.ahead, k.summer, k.name)
+}
+
+pub fn Zone.name(z: Zone, s: Span) -> [u8] from { z } { z.text.view_range(s.from, s.to) }
+
+priv fn Zone.kind_at(z: Zone, sec: i64) -> Local {
+    let many = z.changes.len()
+    if many > 0 {
+        let (first, _) = z.changes[0]
+        let (last, end) = z.changes[many - 1]
+        if sec < first { return z.oldest() }
+        if sec < last || !z.ruled {
+            if sec >= last { return z.kinds[end] }
+            let low: u64 = 0
+            let high = many
+            while high - low > 1 {
+                let mid = (low + high) / 2
+                let (t, _) = z.changes[mid]
+                if t <= sec { low = mid } else { high = mid }
+            }
+            let (_, k) = z.changes[low]
+            return z.kinds[k]
+        }
+    } else if !z.ruled { return z.oldest() }
+    if !z.both { return z.winter }
+    let year = year_of(sec + z.winter.ahead)
+    let start = days_before(year) * 86400
+    let on = start + z.into.when(year) - z.winter.ahead
+    let off = start + z.out_of.when(year) - z.summer.ahead
+    let warm = if on < off { sec >= on && sec < off } else { !(sec >= off && sec < on) }
+    if warm { z.summer } else { z.winter }
+}
+
+priv fn Zone.oldest(z: Zone) -> Local {
+    for k in z.kinds { if !k.summer { return k } }
+    if z.kinds.is_empty() { z.winter } else { z.kinds[0] }
+}
+
+test "rules say when summer time holds" {
+    let z = Zone.empty()
+    assert z.read_rule(b"EST5EDT")
+    let (a, warm, _) = z.at(1782000000)
+    assert a == -14400
+    assert warm
+    let (b, _, name) = z.at(1798000000)
+    assert b == -18000
+    assert z.name(name) == b"EST"[..]
+    assert !z.read_rule(b"no/zone")
+}
+
+test "days are counted from 1970" {
+    assert days_before(1970) == 0
+    assert days_before(2000) == 10957
+    assert year_of(-1) == 1969
+    assert year_of(1798761599) == 2026
+}

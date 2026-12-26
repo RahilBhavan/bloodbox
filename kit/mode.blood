@@ -1,0 +1,124 @@
+/// File modes as `chmod` reads them: `755`, or `u=rwx,go-w`.
+namespace kit
+
+/// One change: whose bits, `+`, `-` or `=`, and which bits. `from` copies those of the user, group or others if it isn't 0.
+@derive(Copy)
+priv struct Turn { who: u32 = 0, op: u8, bits: u32 = 0, wide_x: bool = false, from: u32 = 0, named: u32 = 0 }
+
+pub struct Mode { changes: Few<Turn> }
+
+const ALL: u32 = 0o7777
+
+/// Reads a mode. None if it isn't one.
+pub fn Mode.read(t: [u8]) -> Option<Mode> {
+    let m = Mode { changes: Few.new<Turn>(Turn { op: '=' }) }
+    if t.is_empty() { return .None }
+    if t[0] >= '0' && t[0] <= '7' {
+        let n: u32 = 0
+        for c in t {
+            if c < '0' || c > '7' { return .None }
+            n = n * 8 + (c - '0').to_u32()
+            if n > ALL { return .None }
+        }
+        // With five digits or more, the bits for set-user-ID and set-group-ID are meant even if they are 0.
+        m.changes.push(Turn { who: ALL, op: '=', bits: n, named: if t.len() < 5 { (n & 0o6000) | 0o1777 } else { ALL } })
+        return .Some(m)
+    }
+    let at: u64 = 0
+    loop {
+        let who: u32 = 0
+        while at < t.len() {
+            match t[at] {
+                'u' => { who |= 0o4700 }
+                'g' => { who |= 0o2070 }
+                'o' => { who |= 0o1007 }
+                'a' => { who |= ALL }
+                _ => break,
+            }
+            at += 1
+        }
+        if at >= t.len() || !(t[at] == '+' || t[at] == '-' || t[at] == '=') { return .None }
+        while at < t.len() && (t[at] == '+' || t[at] == '-' || t[at] == '=') {
+            let c = Turn { who, op: t[at] }
+            at += 1
+            if at < t.len() && t[at] >= '0' && t[at] <= '7' {
+                // A number stands for all bits, whoever they belong to.
+                let n: u32 = 0
+                while at < t.len() && t[at] >= '0' && t[at] <= '7' {
+                    n = n * 8 + (t[at] - '0').to_u32()
+                    if n > ALL { return .None }
+                    at += 1
+                }
+                if who != 0 || (at < t.len() && t[at] != ',') { return .None }
+                c.who = ALL
+                c.bits = n
+                c.named = ALL
+                m.changes.push(c)
+                break
+            }
+            if at < t.len() && (t[at] == 'u' || t[at] == 'g' || t[at] == 'o') {
+                c.from = if t[at] == 'u' { 0o700 } else if t[at] == 'g' { 0o070 } else { 0o007 }
+                at += 1
+            } else {
+                while at < t.len() {
+                    match t[at] {
+                        'r' => { c.bits |= 0o444 }
+                        'w' => { c.bits |= 0o222 }
+                        'x' => { c.bits |= 0o111 }
+                        'X' => { c.wide_x = true }
+                        's' => { c.bits |= 0o6000 }
+                        't' => { c.bits |= 0o1000 }
+                        _ => break,
+                    }
+                    at += 1
+                }
+            }
+            c.named = if who != 0 { who & c.bits } else { c.bits }
+            m.changes.push(c)
+        }
+        if at == t.len() { return .Some(m) }
+        if t[at] != ',' { return .None }
+        at += 1
+    }
+}
+
+/// What `old` becomes, and which bits were asked for. `umask` limits changes that don't say whose bits they mean.
+pub fn Mode.apply(m: Mode, old: u32, folder: bool, umask: u32) -> (u32, u32) {
+    let new = old & ALL
+    let meant: u32 = 0
+    for c in m.changes.all() {
+        // Folders keep these two unless they are named.
+        let kept: u32 = if folder { 0o6000 & (ALL ^ c.named) } else { 0 }
+        let bits = c.bits
+        if c.from != 0 {
+            let b = new & c.from
+            bits = (if b & 0o444 != 0 { 0o444 } else { 0 }) | (if b & 0o222 != 0 { 0o222 } else { 0 }) | (if b & 0o111 != 0 { 0o111 } else { 0 })
+        }
+        if c.wide_x && (folder || new & 0o111 != 0) { bits |= 0o111 }
+        bits = bits & (if c.who != 0 { c.who } else { ALL ^ umask }) & (ALL ^ kept)
+        if c.op == '=' {
+            let left = (if c.who != 0 { ALL ^ c.who } else { 0 }) | kept
+            meant |= ALL ^ left
+            new = (new & left) | bits
+        } else {
+            meant |= bits
+            new = if c.op == '+' { new | bits } else { new & (ALL ^ bits) }
+        }
+    }
+    (new, meant)
+}
+
+fn changed(t: [u8], old: u32) -> u32 {
+    let .Some(m) = Mode.read(t) else { return 0xFFFF }
+    let (new, _) = m.apply(old, false, 0o022)
+    new
+}
+
+test "modes change bits" {
+    assert changed(b"755", 0) == 0o755
+    assert changed(b"u+x,go-r", 0o644) == 0o700
+    assert changed(b"+w", 0) == 0o200
+    assert changed(b"g=u", 0o740) == 0o770
+    assert changed(b"u+", 0o640) == 0o640
+    assert changed(b"rwx", 0) == 0xFFFF
+}

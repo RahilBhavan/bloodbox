@@ -1,0 +1,109 @@
+/// Names with numbers in them, ordered the way people count versions.
+namespace kit
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn sign(a: u64, b: u64) -> i32 { if a < b { -1 } else if a > b { 1 } else { 0 } }
+priv fn compare_text(a: [u8], b: [u8]) -> i32 {
+    for k in 0..std.num.min(a.len(), b.len()) { if a[k] != b[k] { return if a[k] < b[k] { -1 } else { 1 } } }
+    sign(a.len(), b.len())
+}
+
+/// Where a file name's endings such as `.tar.gz` begin. A name never consists of endings alone.
+priv fn endings(t: [u8]) -> u64 {
+    let from = t.len()
+    let at = t.len()
+    while at > 1 {
+        at -= 1
+        let c = t[at]
+        if c == '.' {
+            if at + 1 >= t.len() || !(letter(t[at + 1]) || t[at + 1] == '~') { break }
+            from = at
+        } else if !(letter(c) || digit(c) || c == '~') {
+            break
+        }
+    }
+    from
+}
+
+/// Names that begin with a dot come before all others.
+priv fn rank(t: [u8]) -> u64 {
+    if t.is_empty() { return 0 }
+    if t[0] != '.' { return 4 }
+    if t.len() == 1 { return 1 }
+    if t.len() == 2 && t[1] == '.' { return 2 }
+    3
+}
+
+/// The order of one character in the part before a number: `~`, the end or a digit, letters, the rest.
+priv fn weight(t: [u8], at: u64) -> u64 {
+    if at >= t.len() { return 1 }
+    let c = t[at]
+    if c == '~' { 0 } else if digit(c) { 1 } else if letter(c) { c.to_u64() } else { c.to_u64() + 256 }
+}
+
+priv fn compare_parts(a: [u8], b: [u8]) -> i32 {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        while (i < a.len() && !digit(a[i])) || (j < b.len() && !digit(b[j])) {
+            let c = sign(weight(a, i), weight(b, j))
+            if c != 0 { return c }
+            i += 1
+            j += 1
+        }
+        while i < a.len() && a[i] == '0' { i += 1 }
+        while j < b.len() && b[j] == '0' { j += 1 }
+        let x = i
+        let y = j
+        while i < a.len() && digit(a[i]) { i += 1 }
+        while j < b.len() && digit(b[j]) { j += 1 }
+        let c = sign(i - x, j - y)
+        if c == 0 { c = compare_text(a[x..i], b[y..j]) }
+        if c != 0 { return c }
+    }
+    0
+}
+
+/// Less than 0 if `a` comes first, more than 0 if `b` does.
+pub fn compare_versions(a: [u8], b: [u8]) -> i32 {
+    let c = sign(rank(a), rank(b))
+    if c != 0 { return c }
+    c = compare_parts(a[..endings(a)], b[..endings(b)])
+    if c != 0 { c } else { compare_parts(a, b) }
+}
+
+/// A number that sorts like the version as far as it goes: the rank of the name, then its first letters and first number.
+pub fn version_code(t: [u8]) -> u64 {
+    let bits = rank(t)
+    let name = t[..endings(t)]
+    let at: u64 = 0
+    let left: u64 = 7
+    while left > 0 {
+        let w = weight(name, at)
+        // Letters keep their place, `~`, the end and the rest go around them. What follows a number is left out.
+        bits = (bits << 8) | (if w < 256 { w } else { std.num.min(w - 128, 255) })
+        left -= 1
+        if w == 1 || w >= 256 { break }
+        at += 1
+    }
+    if left > 0 && weight(name, at) == 1 {
+        while at < name.len() && name[at] == '0' { at += 1 }
+        let to = at
+        while to < name.len() && digit(name[to]) { to += 1 }
+        bits = (bits << 8) | std.num.min(to - at, 255)
+        left -= 1
+        while left > 0 && at < to && to - at < 255 {
+            bits = (bits << 8) | name[at].to_u64()
+            at += 1
+            left -= 1
+        }
+    }
+    bits << (8 * left)
+}
+
+test "versions are ordered by their numbers" {
+    assert compare_versions(b"a-1.9", b"a-1.10") < 0
+    assert compare_versions(b"a.tar.gz", b"a-1.tar.gz") < 0
+    assert compare_versions(b".b", b"a") < 0
+}

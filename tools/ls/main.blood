@@ -1,0 +1,201 @@
+/// `ls [OPTION]... [FILE]...`: lists files and what is in folders.
+///
+/// Supports every option of the original except `--help` and `--version`. Names and dates are as in the C locale: one byte is one
+/// character. Security labels are always shown as `?`. Users and groups come from `/etc/passwd` and `/etc/group` only.
+namespace ls
+
+/// A folder that is still to be listed. `named` says that the user named it. An empty path marks the end of a folder whose parents
+/// are being listed.
+struct Task { path: std.bytes.Bytes, named: bool, leave: bool = false }
+
+/// The state of a run.
+struct Run { trouble: i32 = 0, first: bool = true, heads: bool = false, active: Vec<(u64, u64)>, block: std.bytes.Bytes }
+
+fn Run.folder(mut r: Run, mut o: Page, p: Plan, mut c: Palette, n: Needs, t: Task, mut todo: Vec<Task>) needs { kit.Io, std.tasks.Tasks } {
+    let fd = -1i32
+    try { fd = kit.open(t.path, 0o2200000)? } catch {
+        std.os.Errno { code } => {
+            told("cannot open directory ", t.path, code)
+            r.trouble = std.num.max(r.trouble, if t.named { 2 } else { 1 })
+            return
+        }
+    }
+    // Only by following links does one get back to a folder.
+    if p.deep && p.follow == .Always {
+        let st = std.sys.CStat { words: [0; 18] }
+        if (try std.os.Libc.fstat(fd, mut st)).is_ok() {
+            let here = (std.sys.stat_dev(st), std.sys.stat_ino(st))
+            for a in r.active { if a == here {
+                let m = kit.quote(t.path, false)
+                m.push_str(": not listing already-listed directory")
+                kit.complain(m)
+                kit.Sys.close(fd)
+                r.trouble = 2
+                return
+            } }
+            r.active.push(here)
+        }
+    }
+    if r.heads {
+        if !r.first { o.text.push_byte('\n') }
+        r.first = false
+        if p.dired { o.text.push_str("  ") }
+        let from = o.place()
+        if p.links { o.text.push_bytes(o.address(t.path)) }
+        let start = o.place()
+        o.text.push_bytes(p.title(t.path))
+        if p.dired {
+            o.folders.push(from)
+            o.folders.push(o.place())
+        }
+        let _ = start
+        if p.links { o.text.push_str("\x1b]8;;\x1b\\") }
+        o.text.push_str(":\n")
+    }
+    let s = Shelf.new()
+    if p.bare() {
+        p.pour(t.path, fd, mut r.block, mut o, mut s, mut r.trouble)
+        kit.Sys.close(fd)
+        s.tell()
+        return
+    }
+    s.fill(p, n, t.path, fd, mut r.block, mut r.trouble)
+    kit.Sys.close(fd)
+    s.tell()
+    s.arrange(p)
+    if p.format == .Long || p.blocks {
+        let sum: u64 = 0
+        for e in s.entries { sum += e.blocks }
+        if p.dired { o.text.push_str("  ") }
+        o.text.push_str("total ")
+        o.text.push_bytes(scaled(sum * 512, p.block_units))
+        o.text.push_byte(p.end)
+    }
+    let w = s.measure(p, mut o)
+    // What is listed as it comes isn't lined up.
+    if p.order == .Nothing && p.format == .Single && !p.blocks && !p.deep { w.inode = 0 }
+    o.list(p, mut c, t.path, s, w)
+    if p.deep {
+        if p.follow == .Always { todo.push(Task { path: std.bytes.Bytes.new(), named: false, leave: true }) }
+        let k = s.entries.len()
+        while k > 0 {
+            k -= 1
+            let e = s.entries[k]
+            let name = e.name.of(s.text)
+            if e.mode & TYPE != FOLDER || name == b"."[..] || name == b".."[..] { continue }
+            let path = text_of(t.path)
+            if !path.view_of().ends_with(b"/") { path.push_byte('/') }
+            path.push_bytes(name)
+            todo.push(Task { path, named: false })
+        }
+    }
+}
+
+/// The name of a folder above what is in it.
+fn Plan.title(p: Plan, path: [u8]) -> std.bytes.Bytes {
+    // A colon has to be told from the one that follows.
+    if p.quoting == .Escape || p.quoting == .C || p.quoting == .CLocale || p.quoting == .Locale {
+        let b = std.bytes.Bytes.new()
+        let t = p.drawn_as(path, path[..0])
+        for k in 0..t.len() {
+            // Spaces don't matter in front of a colon, but colons do.
+            if t.byte(k) == '\\' && k + 1 < t.len() && t.byte(k + 1) == ' ' { continue }
+            if t.byte(k) == ':' { b.push_byte('\\') }
+            b.push_byte(t.byte(k))
+        }
+        return b
+    }
+    if p.quoting == .ShellEscape || p.quoting == .Shell || p.quoting == .CMaybe { if std.bytes.find_byte(path, 0, path.len(), ':') < path.len() {
+        let q = p.drawn_as(path, path[..0])
+        if q.byte(0) != '\'' && q.byte(0) != '"' {
+            let mark: u8 = if p.quoting == .CMaybe { '"' } else { '\'' }
+            let b = std.bytes.Bytes.new()
+            b.push_byte(mark)
+            b.push_bytes(q)
+            b.push_byte(mark)
+            return b
+        }
+        return q
+    } }
+    p.drawn_as(path, path[..0])
+}
+
+fn run(args: kit.Args) -> i32 needs { kit.Io, std.tasks.Tasks } {
+    let p = read_plan(args.text())
+    let c = if p.colour { p.read_colours() } else { Palette.new() }
+    // Tabs would keep the background colour.
+    if p.colour { p.tab = 0 }
+    let long = p.format == .Long
+    // Links that were named are followed to folders, unless the folder itself or all about the link is asked for.
+    if p.follow == .Default { p.follow = if p.itself || p.mark == .Classify || long { .Never } else { .Folders } }
+    let n = p.needs_of(c)
+    let zone = if long { kit.Zone.local() } else { kit.Zone.named(b"") }
+    let o = Page.new(move zone)
+    let r = Run { active: [], block: std.bytes.Bytes.new() }
+    if long {
+        let t: [i64; 2] = [0; 2]
+        let _ = kit.Sys.clock_gettime(0, mut t)
+        o.now = (t[0], t[1])
+    }
+    let files = Shelf.new()
+    let todo: Vec<Task> = []
+    if p.operands.is_empty() {
+        if p.itself { let _ = files.add(p, n, b"", b".", FOLDER, 0, true, mut r.trouble) } else { todo.push(Task { path: text_of(b"."), named: true }) }
+    }
+    let any = p.operands.len()
+    for name in p.operands { let _ = files.add(p, n, b"", name, 0, 0, true, mut r.trouble) }
+    files.tell()
+    files.arrange(p)
+    // Folders count too when lines are lined up.
+    let w = files.measure(p, mut o)
+    if !p.itself {
+        // Folders are listed after the files.
+        let k = files.entries.len()
+        while k > 0 {
+            k -= 1
+            if files.entries[k].mode & TYPE == FOLDER { todo.push(Task { path: text_of(files.entries[k].name.of(files.text)), named: true }) }
+        }
+        let rest: Vec<Entry> = []
+        for e in files.entries { if e.mode & TYPE != FOLDER { rest.push(e) } }
+        files.entries = rest
+    }
+    if !files.entries.is_empty() {
+        o.list(p, mut c, b"", files, w)
+        if !todo.is_empty() { o.text.push_byte('\n') }
+    }
+    r.heads = p.deep || any > 1 || (any == 1 && !files.entries.is_empty())
+    while !todo.is_empty() {
+        let last = todo.len() - 1
+        let t = Task { path: std.bytes.Bytes.new(), named: false }
+        std.mem.swap(mut t, mut todo[last])
+        todo.truncate(last)
+        if t.leave { r.active.truncate(r.active.len() - 1) } else { r.folder(mut o, p, mut c, n, t, mut todo) }
+    }
+    if c.used && !(c.codes[LEFT].view_of() == b"\x1b["[..] && c.codes[RIGHT].view_of() == b"m"[..]) {
+        o.text.push_bytes(c.codes[LEFT])
+        o.text.push_bytes(c.codes[RIGHT])
+    }
+    if p.dired {
+        for (title, places) in [("//DIRED//", o.names.clone()), ("//SUBDIRED//", o.folders.clone())] {
+            if places.is_empty() { continue }
+            o.text.push_str(title)
+            for k in places {
+                o.text.push_byte(' ')
+                o.text.push_u64(k)
+            }
+            o.text.push_byte('\n')
+        }
+        o.text.push_str("//DIRED-OPTIONS// --quoting-style=")
+        for k in 0..STYLES.len() { if style_of(k) == p.quoting { o.text.push_str(STYLES[k]) } }
+        o.text.push_byte('\n')
+    }
+    o.flush()
+    r.trouble
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys, std.tasks.PoolTasks } {
+        kit.finish(run(kit.Args.load()).to_u8())
+        0
+    }
+}

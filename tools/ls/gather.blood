@@ -1,0 +1,539 @@
+/// Finding out what there is to list, and putting it in order.
+namespace ls
+
+const TYPE: u32 = 0xF000
+const FOLDER: u32 = 0x4000
+const REGULAR: u32 = 0x8000
+const LINK: u32 = 0xA000
+const PIPE: u32 = 0x1000
+const SOCKET: u32 = 0xC000
+const BLOCKS: u32 = 0x6000
+const CHARS: u32 = 0x2000
+
+/// One file. Names are places in the text of its shelf.
+@derive(Copy)
+struct Entry {
+    name: kit.Span
+    /// Permissions and type, or only the type if nothing else was asked.
+    mode: u32 = 0
+    known: bool = false
+    failed: bool = false
+    /// `+` if there is an access list.
+    extra: u8 = 0
+    /// How many columns the name takes, without a mark, and whether it gets quotes.
+    wide: u64 = 0
+    quoted: bool = false
+    /// Where a link leads, what is there, and whether anything is.
+    target: kit.Span = kit.Span { from: 0, to: 0 }
+    target_mode: u32 = 0
+    leads: bool = false
+    inode: u64 = 0
+    links: u64 = 0
+    user: u32 = 0
+    group: u32 = 0
+    size: u64 = 0
+    blocks: u64 = 0
+    device: u64 = 0
+    sec: i64 = 0
+    nsec: i64 = 0
+    /// The first bytes of the name as a number that sorts like them.
+    key: u64 = 0
+}
+
+/// `odd` says that an operand whose name needs quotes isn't there.
+/// Complaints are kept in `notes`, a line each, so that several threads can have some.
+struct Shelf { text: std.bytes.Bytes, entries: Vec<Entry>, odd: bool = false, notes: std.bytes.Bytes }
+
+fn Shelf.new() -> Shelf { Shelf { text: std.bytes.Bytes.new(), entries: [], notes: std.bytes.Bytes.new() } }
+
+/// What has to be known about each file.
+@derive(Copy)
+struct Needs {
+    /// More than its name and type.
+    all: bool
+    /// Its type, if the folder doesn't tell.
+    kind: bool
+    /// Its permissions, if it is a regular file or a folder, for colours and marks.
+    modes: bool
+    folder_modes: bool
+    inode: bool
+    /// Where links lead and what is there.
+    targets: bool
+}
+
+/// Whether it matters what links lead to, and not only where.
+fn Plan.looks_through(p: Plan, c: Palette) -> bool { p.mark == .Type || p.mark == .Classify || p.folders_first || (p.colour && (c.by_target || c.has(ORPHAN) || c.has(MISSING))) }
+
+fn Plan.needs_of(p: Plan, c: Palette) -> Needs {
+    let long = p.format == .Long
+    let all = long || p.blocks || p.order == .Size || p.order == .Time || p.label
+    let folder_modes = p.colour && (c.has(STICKY_OPEN) || c.has(OPEN) || c.has(STICKY))
+    let modes = p.mark == .Classify || (p.colour && (c.has(EXEC) || c.has(SETUID) || c.has(SETGID) || c.has(CAPABLE)))
+    Needs {
+        all, kind: p.colour || p.deep || p.mark != .Nothing || p.folders_first, modes, folder_modes, inode: p.inode || p.links,
+        targets: long || (p.colour && (c.by_target || c.has(ORPHAN) || c.has(MISSING))),
+    }
+}
+
+fn ended(path: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(path.len() + 1)
+    b.push_bytes(path)
+    b.push_byte(0)
+    b
+}
+
+/// `name` in `folder`. The current folder isn't mentioned.
+fn join(folder: [u8], name: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(folder.len() + name.len() + 2)
+    if !folder.is_empty() && folder != b"."[..] {
+        b.push_bytes(folder)
+        if !folder.ends_with(b"/") { b.push_byte('/') }
+    }
+    b.push_bytes(name)
+    b
+}
+
+fn told(before: str, path: [u8], code: i32) needs { kit.Io } { kit.complain(kit.phrase(before, path, ": ", reason_of(code))) }
+
+fn Shelf.told(mut s: Shelf, before: str, path: [u8], code: i32) {
+    s.notes.push_bytes(kit.phrase(before, path, ": ", reason_of(code)))
+    s.notes.push_byte('\n')
+}
+
+/// Says what was noted.
+fn Shelf.tell(mut s: Shelf) needs { kit.Io } {
+    let at: u64 = 0
+    while at < s.notes.len() {
+        let end = std.bytes.find_byte(s.notes, at, s.notes.len(), '\n')
+        kit.complain(s.notes.view_range(at, end))
+        at = end + 1
+    }
+    s.notes.clear()
+}
+
+fn reason_of(code: i32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(kit.reason(code))
+    b
+}
+
+/// The time of `st` that was asked for.
+fn stamp(st: std.sys.CStat, which: Stamp) -> (i64, i64) {
+    let t = match which {
+        .Changed => std.sys.stat_ctime(st),
+        .Accessed => std.sys.stat_atime(st),
+        _ => std.sys.stat_mtime(st),
+    }
+    (t.sec, t.nsec)
+}
+
+/// When the file at `path` was made. No time is known if the file system doesn't keep it.
+fn birth(path: [u8], follow: bool) -> (i64, i64) needs { kit.Sys } {
+    let all: [u64; 32] = [0; 32]
+    try { let _ = kit.Sys.statx(332, -100, path, if follow { 0 } else { 0x100 }, 0x800, mut all)? } catch { _ => return (-1, -1) }
+    if all[0] & 0x800 == 0 { return (-1, -1) }
+    (all[10].to_i64(), (all[11] & 0xFFFFFFFF).to_i64())
+}
+
+/// Adds a file. `kind` is what the folder says about its type, 0 if nothing. False if an operand isn't there.
+fn Shelf.add(mut s: Shelf, p: Plan, n: Needs, folder: [u8], name: [u8], kind: u32, inode: u64, operand: bool, mut trouble: i32) -> bool needs { kit.Sys } {
+    let from = s.text.len()
+    s.text.push_bytes(name)
+    let e = Entry { name: kit.Span { from, to: s.text.len() }, mode: kind, inode }
+    let look = operand || n.all || (n.kind && (kind == 0 || (kind == LINK && p.follow == .Always))) || n.inode
+        || (n.modes && (kind == REGULAR || kind == 0)) || (n.folder_modes && kind == FOLDER)
+        || ((n.targets || p.mark != .Nothing || p.folders_first) && kind == LINK && p.format == .Long)
+    if look || (kind == LINK && (n.targets || p.folders_first)) {
+        let path = ended(join(folder, name))
+        let st = std.sys.CStat { words: [0; 18] }
+        let code = 0i32
+        let followed = p.follow == .Always
+        if look {
+            try {
+                if p.follow == .Always { let _ = kit.Sys.stat(path, mut st)? } else if operand && p.follow != .Never {
+                    // A link that was named may be followed: always, or only to a folder.
+                    let _ = kit.Sys.stat(path, mut st)?
+                    followed = p.follow == .Operands || std.sys.stat_mode(st).to_u32() & TYPE == FOLDER
+                    if !followed { let _ = kit.Sys.lstat(path, mut st)? }
+                } else { let _ = kit.Sys.lstat(path, mut st)? }
+            } catch { std.os.Errno { code: c } => { code = c } }
+            if code != 0 && operand && p.follow != .Always && p.follow != .Never && p.follow != .Operands {
+                // One that leads nowhere is listed itself.
+                followed = false
+                code = try {
+                    let _ = kit.Sys.lstat(path, mut st)?
+                    0i32
+                } catch { std.os.Errno { code: c } => { c } }
+            }
+            if code != 0 {
+                if operand && p.links && name.is_empty() { s.notes.push_str("error canonicalizing '': No such file or directory\n") }
+                s.told("cannot access ", path.view_range(0, path.len() - 1), code)
+                trouble = std.num.max(trouble, if operand { 2 } else { 1 })
+                if operand {
+                    let t = p.drawn(name)
+                    if p.is_quoted(name, t) { s.odd = true }
+                    s.text.truncate(from)
+                    return false
+                }
+                e.failed = true
+                if e.mode == 0 { e.mode = 0 }
+            } else {
+                e.known = true
+                e.mode = std.sys.stat_mode(st).to_u32()
+                e.inode = std.sys.stat_ino(st)
+                e.links = std.sys.stat_nlink(st)
+                e.user = std.sys.stat_uid(st)
+                e.group = std.sys.stat_gid(st)
+                e.size = std.sys.stat_size(st).to_u64()
+                e.blocks = std.sys.stat_blocks(st).to_u64()
+                e.device = std.sys.stat_rdev(st)
+                let (sec, nsec) = if p.stamp == .Born && (p.format == .Long || p.order == .Time) { birth(path, followed) } else { stamp(st, p.stamp) }
+                e.sec = sec
+                e.nsec = nsec
+                if p.format == .Long && e.mode & TYPE != LINK { e.extra = listed(path) }
+            }
+        }
+        if !e.failed && e.mode & TYPE == LINK && (n.targets || p.mark != .Nothing || p.folders_first) {
+            if n.targets && p.format == .Long {
+                let to: [u8; 4096] = [0; 4096]
+                try {
+                    let size = kit.Sys.readlink(path, mut to)?.to_u64()
+                    e.target = kit.Span { from: s.text.len(), to: s.text.len() + size }
+                    s.text.push_bytes(to[..size])
+                } catch { std.os.Errno { code: c } => {
+                    s.told("cannot read symbolic link ", path.view_range(0, path.len() - 1), c)
+                    trouble = std.num.max(trouble, 1)
+                } }
+            }
+            if (try kit.Sys.stat(path, mut st)).is_ok() {
+                e.leads = true
+                e.target_mode = std.sys.stat_mode(st).to_u32()
+            }
+        }
+    }
+    e.key = first_bytes(name)
+    s.entries.push(e)
+    true
+}
+
+/// `+` if the file has an access list.
+fn listed(path: [u8]) -> u8 needs { kit.Sys } {
+    let names: [u8; 1024] = [0; 1024]
+    let size: u64 = 0
+    try { size = kit.Sys.llistxattr(path, mut names)?.to_u64() } catch { _ => return 0 }
+    let at: u64 = 0
+    while at < size {
+        let end = std.bytes.find_byte(names, at, size, 0)
+        if names[at..end].starts_with(b"system.posix_acl_") { return '+' }
+        if names[at..end] == b"security.selinux"[..] { return '.' }
+        at = end + 1
+    }
+    0
+}
+
+/// Whether the name is left out by `-I`, `--hide` or because of its dot.
+fn Plan.leaves_out(p: Plan, name: [u8]) -> bool {
+    if p.all != 2 && name[0] == '.' && (p.all == 0 || name == b"."[..] || name == b".."[..]) { return true }
+    for g in p.ignore { if fits(g, name) { return true } }
+    if p.all == 0 { for g in p.hide { if fits(g, name) { return true } } }
+    false
+}
+
+/// Whether a shell pattern matches a name. A dot at the start has to be written out.
+fn fits(glob: [u8], name: [u8]) -> bool {
+    if name.len() > 0 && name[0] == '.' && !(glob.len() > 0 && (glob[0] == '.' || (glob.len() > 1 && glob[0] == '\\' && glob[1] == '.'))) { return false }
+    let g: u64 = 0
+    let n: u64 = 0
+    // Where to go on after the last star if something doesn't fit.
+    let star: Option<(u64, u64)> = .None
+    loop {
+        let ok = false
+        if g < glob.len() && glob[g] == '*' {
+            star = .Some((g + 1, n))
+            g += 1
+            continue
+        }
+        if n == name.len() { if g == glob.len() { return true } } else if g < glob.len() {
+            match glob[g] {
+                '?' => {
+                    ok = true
+                    g += 1
+                }
+                '[' => {
+                    if bracket(glob, g, name[n]) is .Some(r) {
+                        let (yes, next) = r
+                        ok = yes
+                        if yes { g = next }
+                    } else {
+                        ok = name[n] == '['
+                        if ok { g += 1 }
+                    }
+                }
+                '\\' => {
+                    if g + 1 < glob.len() {
+                        ok = glob[g + 1] == name[n]
+                        if ok { g += 2 }
+                    }
+                }
+                _ => {
+                    ok = glob[g] == name[n]
+                    if ok { g += 1 }
+                }
+            }
+        }
+        if ok {
+            n += 1
+            continue
+        }
+        let .Some((from, at)) = star else { return false }
+        if at == name.len() { return false }
+        g = from
+        n = at + 1
+        star = .Some((from, at + 1))
+    }
+}
+
+/// Whether `c` is in the set that starts at `at`, and where the pattern goes on. None if the set has no end.
+fn bracket(glob: [u8], at: u64, c: u8) -> Option<(bool, u64)> {
+    let k = at + 1
+    let not = k < glob.len() && (glob[k] == '!' || glob[k] == '^')
+    if not { k += 1 }
+    let first = true
+    let found = false
+    loop {
+        if k >= glob.len() { return .None }
+        if glob[k] == ']' && !first { return .Some((found != not, k + 1)) }
+        first = false
+        if glob[k] == '[' && k + 1 < glob.len() && glob[k + 1] == ':' {
+            let end = k + 2
+            while end + 1 < glob.len() && !(glob[end] == ':' && glob[end + 1] == ']') { end += 1 }
+            if end + 1 < glob.len() {
+                if kit.in_class(glob[k + 2..end], c) { found = true }
+                k = end + 2
+                continue
+            }
+        }
+        if glob[k] == '\\' && k + 1 < glob.len() { k += 1 }
+        let low = glob[k]
+        let high = low
+        k += 1
+        if k + 1 < glob.len() && glob[k] == '-' && glob[k + 1] != ']' {
+            k += 1
+            if glob[k] == '\\' && k + 1 < glob.len() { k += 1 }
+            high = glob[k]
+            k += 1
+        }
+        if c >= low && c <= high { found = true }
+    }
+}
+
+/// A name as the folder gives it.
+@derive(Copy)
+struct Raw { name: kit.Span, kind: u32, inode: u64 }
+
+/// From this many files on, several threads look at them.
+const MANY: u64 = 400
+const LANES: u64 = 4
+
+/// Reads what is in the folder `fd` into `s`. `block` is room for it that is used again.
+fn Shelf.fill(mut s: Shelf, p: Plan, n: Needs, folder: [u8], fd: i32, mut block: std.bytes.Bytes, mut trouble: i32) needs { kit.Sys, std.os.Libc, std.tasks.Tasks } {
+    let text = std.bytes.Bytes.new()
+    let found: Vec<Raw> = []
+    if block.is_empty() { block.resize(32768, 0) }
+    loop {
+        let got: u64 = 0
+        try { got = kit.Sys.getdents64(fd, mut block.slice_mut(0, 32768))?.to_u64() } catch {
+            std.os.Errno { code } => {
+                s.told("reading directory ", folder, code)
+                trouble = std.num.max(trouble, 1)
+            }
+        }
+        if got == 0 { break }
+        let at: u64 = 0
+        while at < got {
+            let b = block.view_range(at, got)
+            let size = b[16].to_u64() | (b[17].to_u64() << 8)
+            let name = b[19..std.bytes.find_byte(b, 19, size, 0)]
+            let inode: u64 = 0
+            for k in 0..8u64 { inode |= b[k].to_u64() << (8 * k) }
+            at += size
+            if p.leaves_out(name) { continue }
+            let from = text.len()
+            text.push_bytes(name)
+            found.push(Raw { name: kit.Span { from, to: text.len() }, kind: b[18].to_u32() << 12, inode })
+        }
+    }
+    let many = found.len()
+    if many < MANY || !(n.all || n.inode || n.modes) {
+        for r in found { let _ = s.add(p, n, folder, r.name.of(text), r.kind, r.inode, false, mut trouble) }
+        return
+    }
+    let claimed = std.sync.Atomic.new(0u64)
+    let parts = std.tasks.run_workers(LANES) { _ =>
+        let k = claimed.fetch_add(1, .Relaxed)
+        let part = Shelf.new()
+        let bad = 0i32
+        for r in found[many * k / LANES..many * (k + 1) / LANES] { let _ = part.add(p, n, folder, r.name.of(text), r.kind, r.inode, false, mut bad) }
+        (k, part, bad)
+    }
+    for k in 0..LANES { for (place, part, bad) in parts { if place == k {
+        let shift = s.text.len()
+        s.text.push_bytes(part.text)
+        s.notes.push_bytes(part.notes)
+        for e in part.entries {
+            let x = e
+            x.name = kit.Span { from: e.name.from + shift, to: e.name.to + shift }
+            x.target = kit.Span { from: e.target.from + shift, to: e.target.to + shift }
+            s.entries.push(x)
+        }
+        trouble = std.num.max(trouble, bad)
+    } } }
+}
+
+fn compare_names(a: Entry, b: Entry, text: [u8]) -> std.Ordering {
+    if a.key != b.key { return a.key.cmp(b.key) }
+    compare_bytes(a.name.of(text), b.name.of(text))
+}
+
+fn compare_bytes(a: [u8], b: [u8]) -> std.Ordering {
+    for k in 0..std.num.min(a.len(), b.len()) { if a[k] != b[k] { return a[k].cmp(b[k]) } }
+    a.len().cmp(b.len())
+}
+
+/// What comes after the last dot, with it.
+fn extension(name: [u8]) -> [u8] from { name } { if std.bytes.rfind_byte(name, '.') is .Some(k) { name[k..] } else { name[name.len()..] } }
+
+fn Entry.is_folder(e: Entry) -> bool { e.mode & TYPE == FOLDER || (e.mode & TYPE == LINK && e.leads && e.target_mode & TYPE == FOLDER) }
+
+/// A number that sorts like the entry as far as it goes. Entries with the same one need a closer look.
+fn Entry.rank(e: Entry, p: Plan, text: [u8]) -> u64 {
+    match p.order {
+        .Size => 0xFFFFFFFFFFFFFFFF - e.size,
+        // Seconds alone, newest first.
+        .Time => if e.sec < 0 { 0x8000000000000000 + (0 - e.sec).to_u64() } else { 0x7FFFFFFFFFFFFFFF - e.sec.to_u64() },
+        .Extension => first_bytes(extension(e.name.of(text))),
+        .Version => kit.version_code(e.name.of(text)),
+        .Width => e.wide,
+        _ => e.key,
+    }
+}
+
+fn first_bytes(name: [u8]) -> u64 {
+    if name.len() >= 8 { return std.bytes.load_u64_be(name, 0) }
+    let key: u64 = 0
+    for k in 0..8u64 { key = key << 8 | if k < name.len() { name[k].to_u64() } else { 0 } }
+    key
+}
+
+/// Puts the entries in the order that was asked for.
+fn Shelf.arrange(mut s: Shelf, p: Plan) {
+    if p.order == .Nothing || s.entries.len() < 2 { return }
+    let all: Vec<Entry> = []
+    std.mem.swap(mut all, mut s.entries)
+    let text = s.text.view_of()
+    if p.order == .Width {
+        let any = false
+        for k in 0..all.len() {
+            p.look_at_name(mut all[k], text)
+            if all[k].quoted { any = true }
+        }
+        // Where some names get quotes, the others get a space.
+        if any && p.lines_up() { for k in 0..all.len() { if !all[k].quoted { all[k].wide += 1 } } }
+    }
+    let order: Vec<(u64, u64)> = []
+    for k in 0..all.len() { order.push((all[k].rank(p, text), k)) }
+    std.slice.sort_by(mut order, |x, y| {
+        let (a, i) = x
+        let (b, j) = y
+        if a != b { a.cmp(b) } else { p.compare(all[i], all[j], text) }
+    })
+    s.entries = Vec.with_capacity(all.len())
+    let many = order.len()
+    for round in 0..if p.folders_first { 2u64 } else { 1 } { for k in 0..many {
+        let (_, i) = order[if p.backwards { many - 1 - k } else { k }]
+        if p.folders_first && all[i].is_folder() != (round == 0) { continue }
+        s.entries.push(all[i])
+    } }
+}
+
+fn Plan.compare(p: Plan, a: Entry, b: Entry, text: [u8]) -> std.Ordering {
+    let o: std.Ordering = match p.order {
+        .Size => b.size.cmp(a.size),
+        .Time => if a.sec != b.sec { b.sec.cmp(a.sec) } else { b.nsec.cmp(a.nsec) },
+        .Extension => compare_bytes(extension(a.name.of(text)), extension(b.name.of(text))),
+        .Version => {
+            let c = kit.compare_versions(a.name.of(text), b.name.of(text))
+            if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+        }
+        _ => .Equal,
+    }
+    if o == .Equal { compare_names(a, b, text) } else { o }
+}
+
+/// Whether nothing but names is asked for, one on a line, so that they can go straight from the folder to the output.
+fn Plan.bare(p: Plan) -> bool {
+    p.format == .Single && (p.order == .Name || p.order == .Nothing) && p.quoting == .Literal && p.mark == .Nothing
+        && !(p.masked || p.colour || p.inode || p.blocks || p.label || p.links || p.folders_first || p.deep || p.dired)
+}
+
+/// Lists the folder `fd` for `bare`.
+fn Plan.pour(p: Plan, folder: [u8], fd: i32, mut block: std.bytes.Bytes, mut o: Page, mut s: Shelf, mut trouble: i32) needs { kit.Io } {
+    let text = std.bytes.Bytes.new()
+    let order: Vec<(u64, u64)> = []
+    // Whether any name has a line end in it.
+    let broken = false
+    if block.is_empty() { block.resize(32768, 0) }
+    loop {
+        let got: u64 = 0
+        try { got = kit.Sys.getdents64(fd, mut block.slice_mut(0, 32768))?.to_u64() } catch {
+            std.os.Errno { code } => {
+                s.told("reading directory ", folder, code)
+                trouble = std.num.max(trouble, 1)
+            }
+        }
+        if got == 0 { break }
+        let at: u64 = 0
+        while at < got {
+            let b = block.view_range(at, got)
+            let size = b[16].to_u64() | (b[17].to_u64() << 8)
+            let name = b[19..std.bytes.find_byte(b, 19, size, 0)]
+            at += size
+            if p.leaves_out(name) { continue }
+            // Names are at most 255 bytes long.
+            if p.order == .Name { order.push((first_bytes(name), text.len() * 256 + name.len())) }
+            let from = text.len()
+            text.push_bytes(name)
+            if std.bytes.find_byte(name, 0, name.len(), '\n') < name.len() { broken = true }
+            if broken && p.order == .Nothing { p.mend(mut text, from) }
+            text.push_byte(p.end)
+        }
+    }
+    if p.order == .Nothing {
+        o.text.push_bytes(text)
+        return
+    }
+    std.slice.sort_by(mut order, |x, y| {
+        let (a, i) = x
+        let (b, j) = y
+        if a != b { a.cmp(b) } else { compare_bytes(text.view_range(i / 256, i / 256 + i % 256), text.view_range(j / 256, j / 256 + j % 256)) }
+    })
+    let many = order.len()
+    for k in 0..many {
+        let (_, i) = order[if p.backwards { many - 1 - k } else { k }]
+        let from = o.text.len()
+        o.text.push_bytes(text.view_range(i / 256, i / 256 + i % 256))
+        if broken { p.mend(mut o.text, from) }
+        o.text.push_byte(p.end)
+    }
+}
+
+/// Line ends in names are shown as `?`, unless names are shown as they are.
+fn Plan.mend(p: Plan, mut text: std.bytes.Bytes, from: u64) { if !p.shown { for k in from..text.len() { if text.byte(k) == '\n' { text.set(k, '?') } } } }
+
+test "shell patterns" {
+    assert fits(b"*.txt", b"a.txt")
+    assert !fits(b"*.txt", b".txt")
+    assert fits(b"[!a-c]?", b"dx")
+    assert fits(b"a*b*c", b"aXbYbc")
+    assert !fits(b"[[:upper:]]", b"a")
+}
