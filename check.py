@@ -65,11 +65,11 @@ TEXT = [name for name in FILES if not name.startswith(OWN)]
 
 # These can destroy data or signal other processes, so they never run without the sandbox.
 RISKY = {'rm', 'rmdir', 'unlink', 'mv', 'cp', 'dd', 'ln', 'install', 'truncate', 'chmod', 'rsync', 'kill', 'pkill',
-         'pidwait', 'tar', 'cpio', 'unzip', 'xargs', 'find', 'git', 'make', 'sync', 'sed', 'mkdir'}
+         'timeout', 'pidwait', 'tar', 'cpio', 'unzip', 'xargs', 'find', 'git', 'make', 'sync', 'sed', 'mkdir'}
 
 
 def sandbox(folder):
-    box = ['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--unshare-pid', '--unshare-net',
+    box = ['/usr/bin/bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--unshare-pid', '--unshare-net',
            '--die-with-parent', '--bind', folder, folder, '--chdir', folder]
     try:
         works = subprocess.run(box + ['true'], capture_output=True, timeout=10).returncode == 0
