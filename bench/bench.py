@@ -8,7 +8,7 @@ WORK = f'{ROOT}/.bench'
 SINK = f'/dev/shm/bloodbox-{os.getpid()}'
 GOALS = {'speed': 10.0, 'startup': 2.0, 'memory': 2.0}   # times better than the original
 ROUNDS = {'big': 15, 'small': 200}
-SIZES = {'rm': '64 MB file or directory of 1,000 files in memory', 'printf': 'one format and its arguments', 'echo': 'a few words', 'mkdir': 'a few folders', 'git': '10,000 commits or 10,000 files', 'rg': '64 MB or 10,000 files', 'cp': '64 MB or 10,000 files', 'ls': '20,000 names or 10,000 files'}
+SIZES = {'find': '20,000 names or 10,000 files', 'rm': '64 MB file or directory of 1,000 files in memory', 'printf': 'one format and its arguments', 'echo': 'a few words', 'mkdir': 'a few folders', 'git': '10,000 commits or 10,000 files', 'rg': '64 MB or 10,000 files', 'cp': '64 MB or 10,000 files', 'ls': '20,000 names or 10,000 files'}
 QUIET = max(1, os.cpu_count() / 8)   # other work slows the threaded tools far more than the originals
 
 def inputs():
@@ -151,14 +151,15 @@ def main():
     files = inputs()
     if name in ('git', 'rg', 'ls'):
         repositories(files)
+    if name in ('git', 'rg', 'ls', 'find'):
         many_names(files)
-    if name == 'cp':
+    if name in ('cp', 'find'):
         many_files(files)
     subprocess.run(['cc', '-O2', '-static', '-o', f'{WORK}/measure', f'{ROOT}/bench/measure.c'], check=True)
     def sample(rounds, commands, size):
         if name == 'rm':
             return measure(rounds, commands, source=files[size]['text'])
-        if name == 'timeout':
+        if name in ('timeout', 'find'):
             with tempfile.TemporaryDirectory(dir='/dev/shm') as folder:
                 return measure(rounds, commands, box=isolated(folder), sink=os.path.join(folder, 'out'))
         return measure(rounds, commands)
@@ -178,7 +179,7 @@ def main():
         cases.append(entry)
     worst = {goal: min(case['times_better'][goal] for case in cases) for goal in GOALS}
     with tempfile.TemporaryDirectory() as folder:
-        box = isolated(folder) if name in ('rm', 'timeout') else []
+        box = isolated(folder) if name in ('rm', 'timeout', 'find') else []
         version = subprocess.run([*box, *original, '--version'], capture_output=True, text=True).stdout.splitlines() if name != 'logs' else ['oracles/logs.py']
     cpu = next((line.split(':')[1].strip() for line in open('/proc/cpuinfo') if line.startswith('model name')), 'unknown')
     result = {'tool': name, 'date': datetime.date.today().isoformat(), 'original': version[0] if version else 'unknown',
