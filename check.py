@@ -112,7 +112,11 @@ def play(scenario, command):
     """Runs one scenario in a fresh folder."""
     with tempfile.TemporaryDirectory() as folder:
         os.mkdir(os.path.join(folder, 'folder'))
-        return scenario(sandbox(folder) + command, folder)
+        box = sandbox(folder)
+        name = os.path.basename(command[0])
+        if name in RISKY and not box and os.environ.get('BLOODBOX_CONTAINED') != '1':
+            sys.exit(f'{name} scenario requires isolation.')
+        return scenario(box + command, folder)
 
 
 def main():
@@ -183,4 +187,5 @@ def main():
     sys.exit(failed > 0)
 
 
-main()
+if __name__ == '__main__':
+    main()

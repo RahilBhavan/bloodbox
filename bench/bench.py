@@ -1,5 +1,5 @@
 """Benchmark a tool against the original: bench.py NAME. Inputs are synthetic, from a fixed seed."""
-import datetime, glob, json, os, platform, random, runpy, shutil, statistics, subprocess, sys
+import datetime, glob, json, os, platform, random, runpy, shutil, statistics, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = f'{ROOT}/.bench'
@@ -8,7 +8,7 @@ WORK = f'{ROOT}/.bench'
 SINK = f'/dev/shm/bloodbox-{os.getpid()}'
 GOALS = {'speed': 10.0, 'startup': 2.0, 'memory': 2.0}   # times better than the original
 ROUNDS = {'big': 15, 'small': 200}
-SIZES = {'echo': 'a few words', 'mkdir': 'a few folders', 'git': '10,000 commits or 10,000 files', 'rg': '64 MB or 10,000 files', 'cp': '64 MB or 10,000 files', 'ls': '20,000 names or 10,000 files'}
+SIZES = {'rm': '64 MB file or directory of 1,000 files in memory', 'printf': 'one format and its arguments', 'echo': 'a few words', 'mkdir': 'a few folders', 'git': '10,000 commits or 10,000 files', 'rg': '64 MB or 10,000 files', 'cp': '64 MB or 10,000 files', 'ls': '20,000 names or 10,000 files'}
 QUIET = max(1, os.cpu_count() / 8)   # other work slows the threaded tools far more than the originals
 
 def inputs():
@@ -71,9 +71,47 @@ def many_files(made):
             os.rename(place + '.new', place)
 
 
-def launch(kind, rounds, commands):
+def isolated(folder):
+    # The same boundary as the correctness checks. The timer itself starts inside the sandbox.
+    if not hasattr(isolated, 'sandbox'):
+        isolated.sandbox = runpy.run_path(f'{ROOT}/check.py')['sandbox']
+    box = isolated.sandbox(folder)
+    if not box:
+        sys.exit('This benchmark requires the check.py sandbox.')
+    return box
+
+
+def fresh_runs(kind, rounds, commands, source):
+    """Rotate order as in measure.c. Each command gets a new target before the timer starts."""
+    runs = [[] for _ in commands]
+    with tempfile.TemporaryDirectory(dir='/dev/shm') as folder:
+        box = isolated(folder)
+        target = os.path.join(folder, 'target')
+        for r in range(rounds):
+            for k in range(len(commands)):
+                index = (r + k) % len(commands)
+                command = commands[index]
+                if command[1:] == ['target']:
+                    shutil.copyfile(source, target)
+                elif command[1:] == ['-r', 'target']:
+                    os.mkdir(target)
+                    count = 1000 if os.path.getsize(source) > 1_000_000 else 1
+                    with open(source, 'rb') as data:
+                        for i in range(count):
+                            with open(os.path.join(target, str(i)), 'xb') as out:
+                                out.write(data.read(64000))
+                elif command[1:] != ['nothing']:
+                    sys.exit('Unexpected command in the deletion benchmark.')
+                sample = launch(kind, 1, [command], box=box, sink=os.path.join(folder, 'out'))[0]
+                if len(sample) != 1 or os.path.lexists(target):
+                    sys.exit('Deletion benchmark did not remove exactly its synthetic target.')
+                runs[index].extend(sample)
+    return runs
+
+
+def launch(kind, rounds, commands, box=(), sink=SINK):
     flat = [part for command in commands for part in ['--', *command]]
-    done = subprocess.run([f'{WORK}/measure', kind, str(rounds), SINK, *flat], capture_output=True, text=True,
+    done = subprocess.run([*box, f'{WORK}/measure', kind, str(rounds), sink, *flat], capture_output=True, text=True,
                           check=True, env={**os.environ, 'LC_ALL': 'C', 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1'})
     runs = [[int(x) for x in line.split()] for line in done.stdout.splitlines()]
     if any(run[4] for run in runs):
@@ -81,9 +119,14 @@ def launch(kind, rounds, commands):
     return [[run for run in runs if run[0] == index] for index in range(len(commands))]
 
 
-def measure(rounds, commands):
+def measure(rounds, commands, source=None, box=(), sink=SINK):
+    def samples(kind, count):
+        if source is not None:
+            return fresh_runs(kind, count, commands, source)
+        return launch(kind, count, commands, box, sink)
+
     result = []
-    for timed, peaks in zip(launch('time', rounds, commands), launch('peak', min(rounds, ROUNDS['big']), commands)):
+    for timed, peaks in zip(samples('time', rounds), samples('peak', min(rounds, ROUNDS['big']))):
         wall = [run[1] / 1e6 for run in timed]
         result.append({'wall_ms': round(statistics.median(wall), 3), 'wall_min_ms': round(min(wall), 3),
                        'cpu_ms': round(statistics.median(run[2] / 1e3 for run in timed), 3),
@@ -112,21 +155,31 @@ def main():
     if name == 'cp':
         many_files(files)
     subprocess.run(['cc', '-O2', '-static', '-o', f'{WORK}/measure', f'{ROOT}/bench/measure.c'], check=True)
-    empty = measure(ROUNDS['small'], [[f'{WORK}/measure', 'nothing']])[0]
+    def sample(rounds, commands, size):
+        if name == 'rm':
+            return measure(rounds, commands, source=files[size]['text'])
+        if name == 'timeout':
+            with tempfile.TemporaryDirectory(dir='/dev/shm') as folder:
+                return measure(rounds, commands, box=isolated(folder), sink=os.path.join(folder, 'out'))
+        return measure(rounds, commands)
+
+    empty = sample(ROUNDS['small'], [[f'{WORK}/measure', 'nothing']], 'small')[0]
     cases = []
     for args in bench:
         entry = {'args': ' '.join(args)}
         for size in ('big', 'small'):
             filled = [part.format(**files[size]) for part in args]
             commands = [[binary, *filled], [*original, *filled]]
-            measure(1, commands)                                   # warm the page cache
-            entry[size] = dict(zip(('ours', 'original'), measure(ROUNDS[size], commands)))
+            sample(1, commands, size)                                   # warm the page cache
+            entry[size] = dict(zip(('ours', 'original'), sample(ROUNDS[size], commands, size)))
         ratio = lambda size, key: round(entry[size]['original'][key] / max(entry[size]['ours'][key], 1e-3), 2)
         entry['times_better'] = {'speed': ratio('big', 'wall_ms'), 'cpu': ratio('big', 'cpu_ms'),
                                  'startup': ratio('small', 'wall_ms'), 'memory': ratio('big', 'peak_mb')}
         cases.append(entry)
     worst = {goal: min(case['times_better'][goal] for case in cases) for goal in GOALS}
-    version = subprocess.run([*original, '--version'], capture_output=True, text=True).stdout.splitlines() if name != 'logs' else ['oracles/logs.py']
+    with tempfile.TemporaryDirectory() as folder:
+        box = isolated(folder) if name in ('rm', 'timeout') else []
+        version = subprocess.run([*box, *original, '--version'], capture_output=True, text=True).stdout.splitlines() if name != 'logs' else ['oracles/logs.py']
     cpu = next((line.split(':')[1].strip() for line in open('/proc/cpuinfo') if line.startswith('model name')), 'unknown')
     result = {'tool': name, 'date': datetime.date.today().isoformat(), 'original': version[0] if version else 'unknown',
               'blood': '0.0.21', 'cpu': cpu, 'kernel': platform.release(), 'load_before': round(load, 1),
@@ -139,8 +192,9 @@ def main():
         print(f'{goal}: {worst[goal]}x of {GOALS[goal]}x', 'REACHED' if result['reached'][goal] else 'open')
 
 
-try:
-    main()
-finally:
-    for left in [*glob.glob(SINK), *glob.glob(SINK + '.*')]:
-        shutil.rmtree(left) if os.path.isdir(left) else os.remove(left)
+if __name__ == '__main__':
+    try:
+        main()
+    finally:
+        for left in [*glob.glob(SINK), *glob.glob(SINK + '.*')]:
+            shutil.rmtree(left) if os.path.isdir(left) else os.remove(left)
