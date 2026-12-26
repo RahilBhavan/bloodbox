@@ -1,0 +1,177 @@
+/// rm [OPTION]... [FILE]... Supports -f -i -I -d -r -R -v, their long forms, --interactive,
+/// --one-file-system, --no-preserve-root and --preserve-root[=all]. Refuses help and version.
+/// Run only through check.py in a disposable sandbox.
+namespace rm
+
+const INTERACTIVE: u8 = 1
+const ONE_FS: u8 = 2
+const PRESERVE: u8 = 3
+const NO_PRESERVE: u8 = 4
+const HERE: i32 = -100
+const FOLDER: u32 = 0x4000
+const LINK: u32 = 0xA000
+
+struct Work {
+    force: bool = false
+    ask: bool = false
+    once: bool = false
+    terminal: bool = false
+    recursive: bool = false
+    dirs: bool = false
+    verbose: bool = false
+    one: bool = false
+    preserve: bool = true
+    all: bool = false
+    failed: bool = false
+    root: std.sys.CStat
+    out: kit.Out
+}
+
+fn next_item(mut walk: kit.Walk, text: [u8]) -> kit.Item needs { kit.Io } {
+    // When a name looks like a short option, the original suggests an unambiguous spelling.
+    if !walk.operands_only && walk.letter == 0 && walk.at + 1 < text.len() && text[walk.at] == '-' && text[walk.at + 1] != '-' {
+        let end = std.bytes.find_byte(text, walk.at, text.len(), 0)
+        for k in walk.at + 1..end {
+            if std.bytes.find_byte(b"fiIdrRv", 0, 7, text[k]) < 7 { continue }
+            let st = std.sys.CStat { words: [0; 18] }
+            if (try kit.Sys.lstat(text[walk.at..end + 1], mut st)).is_ok() {
+                let msg = kit.phrase_plain("invalid option -- '", text[k..k + 1])
+                msg.push_byte(39)
+                kit.complain(msg)
+                let hint = kit.phrase_plain("Try '", kit.program())
+                hint.push_str(" ./")
+                hint.push_bytes(text[walk.at..end])
+                hint.push_str("' to remove the file ")
+                hint.push_bytes(kit.quote(text[walk.at..end], true))
+                hint.push_str(".\n")
+                let _ = try kit.write_all(2, hint)
+                kit.advise(1)
+            }
+            break
+        }
+    }
+    walk.next(text, b"fiIdrRv", [
+        kit.Long { name: "force", takes: .Nothing, code: 'f' },
+        kit.Long { name: "interactive", takes: .Maybe, code: INTERACTIVE },
+        kit.Long { name: "one-file-system", takes: .Nothing, code: ONE_FS },
+        kit.Long { name: "no-preserve-root", takes: .Nothing, code: NO_PRESERVE },
+        kit.Long { name: "preserve-root", takes: .Maybe, code: PRESERVE },
+        kit.Long { name: "recursive", takes: .Nothing, code: 'r' },
+        kit.Long { name: "dir", takes: .Nothing, code: 'd' },
+        kit.Long { name: "verbose", takes: .Nothing, code: 'v' },
+        kit.Long { name: "help", takes: .Nothing, code: 5 },
+        kit.Long { name: "version", takes: .Nothing, code: 6 },
+    ], 1)
+}
+
+fn interactive(d: [u8]) -> u8 needs { kit.Io } {
+    if !d.is_empty() {
+        if std.bytes.starts_with(b"never", d) || std.bytes.starts_with(b"no", d) || std.bytes.starts_with(b"none", d) { return 0 }
+        if std.bytes.starts_with(b"once", d) { return 'I' }
+        if std.bytes.starts_with(b"always", d) || std.bytes.starts_with(b"yes", d) { return 'i' }
+    }
+    kit.complain(kit.phrase_value(if d.is_empty() { "ambiguous argument " } else { "invalid argument " }, d, " for '--interactive'", b""))
+    let _ = try kit.write_all(2, b"Valid arguments are:\n  - 'never', 'no', 'none'\n  - 'once'\n  - 'always', 'yes'\n")
+    kit.advise(1)
+    0
+}
+
+fn answer(line: [u8]) -> bool needs { kit.Io } {
+    let _ = try kit.write_all(2, line)
+    let first = true
+    let yes = false
+    let byte: [u8; 1] = [0]
+    loop {
+        if (try kit.read(0, mut byte)).unwrap_or(0) == 0 || byte[0] == 10 { break }
+        if first { yes = (byte[0] | 32) == 'y' }
+        first = false
+    }
+    yes
+}
+
+fn ended(path: [u8]) -> std.bytes.Bytes {
+    let s = std.bytes.Bytes.new()
+    s.push_bytes(path)
+    s.push_byte(0)
+    s
+}
+
+fn dots(name: [u8]) -> bool { name == b"."[..] || name == b".."[..] }
+
+fn run(text: [u8]) -> u8 needs { kit.Io } {
+    let w = Work { out: kit.Out.new(), root: std.sys.CStat { words: [0; 18] }, terminal: kit.Sys.isatty(0) == 1 }
+    let args = kit.Few.new(kit.Span { from: 0, to: 0 })
+    let walk = kit.Walk.start(text)
+    loop {
+        let start = walk.at
+        match next_item(mut walk, text) {
+            .End => break,
+            .Operand { at } => args.push(at),
+            .Opt { code, value } => match code {
+                'v' => { w.verbose = true }
+                'd' => { w.dirs = true }
+                'r' | 'R' => { w.recursive = true }
+                ONE_FS => { w.one = true }
+                PRESERVE => {
+                    w.preserve = true
+                    if value is .Some(v) {
+                        if v.of(text) != b"all"[..] {
+                            kit.complain(kit.phrase_value("unrecognized --preserve-root argument: ", v.of(text), "", b""))
+                            return 1
+                        }
+                        w.all = true
+                    }
+                }
+                NO_PRESERVE => {
+                    if text[start..walk.at - 1] != b"--no-preserve-root"[..] {
+                        kit.complain(b"you may not abbreviate the --no-preserve-root option")
+                        return 1
+                    }
+                    w.preserve = false
+                    w.all = false
+                }
+                _ => {
+                    let mode = code
+                    if code == INTERACTIVE { mode = if value is .Some(v) { interactive(v.of(text)) } else { 'i' } }
+                    if mode != 0 { w.force = mode == 'f' }
+                    w.ask = mode == 'i'
+                    w.once = mode == 'I'
+                }
+            },
+        }
+    }
+    if args.len() == 0 {
+        if w.force { return 0 }
+        kit.usage(b"missing operand", 1)
+        return 1
+    }
+    if w.once && (args.len() > 3 || w.recursive) {
+        let line = kit.program()
+        line.push_str(": remove ")
+        line.push_u64(args.len())
+        line.push_str(if args.len() == 1 { " argument" } else { " arguments" })
+        if w.recursive { line.push_str(" recursively") }
+        line.push_str("? ")
+        if !answer(line) { return 0 }
+    }
+    if w.preserve && w.recursive && !kit.stat(b"/", mut w.root) {
+        kit.complain(b"cannot stat '/'")
+        return 1
+    }
+    for arg in args.all() {
+        let path = arg.of(text)
+        let n = path.len()
+        while n > 1 && path[n - 1] == '/' && path[n - 2] == '/' { n -= 1 }
+        let _ = w.remove(HERE, ended(path[..n]), path[..n], 0)
+    }
+    w.out.flush()
+    if w.failed { 1 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys } {
+        let args = kit.Args.load()
+        kit.finish(run(args.text()))
+        0
+    }
+}

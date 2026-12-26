@@ -31,6 +31,10 @@ pub shareable extern service Sys {
     /// Sets the mask for new files and returns the old one.
     fn umask(mask: u32) -> u32 = "umask";
     fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
+    fn openat(dir: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
+    fn fstatat(dir: i32, @ptr path: [u8], mut st: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
+    fn faccessat(dir: i32, @ptr path: [u8], mode: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat";
+    fn unlinkat(dir: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat";
     fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink";
     fn linkat(folder: i32, @ptr from: [u8], other: i32, @ptr to: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat";
     fn symlink(@ptr to: [u8], @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlink";

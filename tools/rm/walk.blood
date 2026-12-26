@@ -1,0 +1,168 @@
+/// Directory entries are looked up relative to their open parent. Only the displayed name grows.
+namespace rm
+
+fn Work.fail_path(mut w: Work, path: [u8], code: i32) -> bool needs { kit.Io } {
+    if w.force && (code == 2 || code == 20 || code == 22 || code == 84) { return true }
+    kit.complain(kit.phrase("cannot remove ", path, ": ", std.bytes.of_str(kit.reason(code))))
+    w.failed = true
+    false
+}
+
+fn file_type(st: std.sys.CStat) -> str {
+    match std.sys.stat_mode(st).to_u32() & 0xF000 {
+        FOLDER => "directory",
+        LINK => "symbolic link",
+        0x8000 => if std.sys.stat_size(st) == 0 { "regular empty file" } else { "regular file" },
+        0x1000 => "fifo",
+        0xC000 => "socket",
+        0x2000 => "character special file",
+        0x6000 => "block special file",
+        _ => "unknown file type",
+    }
+}
+
+fn Work.confirm(w: Work, parent: i32, name: [u8], path: [u8], st: std.sys.CStat, descend: bool) -> bool needs { kit.Io } {
+    if !w.ask && (w.force || !w.terminal) { return true }
+    let protected = std.sys.stat_mode(st).to_u32() & 0xF000 != LINK && kit.Sys.geteuid() != 0 && (try kit.Sys.faccessat(parent, name, 2, 0)).is_err()
+    if !w.ask && !protected { return true }
+    let line = kit.program()
+    line.push_str(if descend { ": descend into " } else { ": remove " })
+    if protected { line.push_str("write-protected ") }
+    line.push_str(file_type(st))
+    line.push_byte(' ')
+    line.push_bytes(kit.quote(path, true))
+    line.push_str("? ")
+    answer(line)
+}
+
+fn Work.unlink(mut w: Work, parent: i32, name: [u8], path: [u8], dir: bool) -> bool needs { kit.Io } {
+    try { let _ = kit.Sys.unlinkat(parent, name, if dir { 512 } else { 0 })? }
+    catch { std.os.Errno { code } => return w.fail_path(path, code) }
+    if w.verbose {
+        if dir { w.out.push(b"removed directory ") } else { w.out.push(b"removed ") }
+        w.out.push(kit.quote(path, true))
+        w.out.push_byte(10)
+    }
+    true
+}
+
+fn last(path: [u8]) -> [u8] {
+    let end = path.len()
+    while end > 0 && path[end - 1] == '/' { end -= 1 }
+    let from = end
+    while from > 0 && path[from - 1] != '/' { from -= 1 }
+    path[from..end]
+}
+
+fn same(a: std.sys.CStat, b: std.sys.CStat) -> bool { a.words[0] == b.words[0] && a.words[1] == b.words[1] }
+
+fn Work.remove(mut w: Work, parent: i32, name: [u8], path: [u8], device: u64) -> bool needs { kit.Io } {
+    let st = std.sys.CStat { words: [0; 18] }
+    try { let _ = kit.Sys.fstatat(parent, name, mut st, 256)? }
+    catch { std.os.Errno { code } => {
+        if code == 2 && path.len() > 1 && path[path.len() - 1] == '/' && !w.ask {
+            let bare = ended(path[..path.len() - 1])
+            if (try kit.Sys.fstatat(parent, bare, mut st, 256)).is_ok() { return w.fail_path(path, 20) }
+        }
+        return w.fail_path(path, code)
+    } }
+    if std.sys.stat_mode(st).to_u32() & 0xF000 != FOLDER {
+        if !w.confirm(parent, name, path, st, false) { return true }
+        return w.unlink(parent, name, path, false)
+    }
+    if w.recursive && parent == HERE && dots(last(path)) {
+        kit.complain(kit.phrase("refusing to remove '.' or '..' directory: skipping ", path, "", b""))
+        w.failed = true
+        return false
+    }
+    if !w.recursive && !w.dirs { return w.fail_path(path, 21) }
+    if w.recursive && w.preserve && same(st, w.root) {
+        kit.complain(b"it is dangerous to operate recursively on '/'")
+        kit.complain(b"use --no-preserve-root to override this failsafe")
+        w.failed = true
+        return false
+    }
+    if !w.recursive && !w.ask && !w.terminal { return w.unlink(parent, name, path, true) }
+    let dev = st.words[0].to_u64()
+    if w.one && parent != HERE && dev != device {
+        kit.complain(kit.phrase("skipping ", path, ", since it's on a different device", b""))
+        w.failed = true
+        return false
+    }
+    let fd: i32 = 0
+    try { fd = kit.Sys.openat(parent, name, 0o2600000, 0)? }
+    catch { std.os.Errno { code } => {
+        if code == 13 && w.ask && w.dirs {
+            if w.recursive {
+                if !w.confirm(parent, name, path, st, false) { return false }
+            } else {
+                let prompt = kit.program()
+                prompt.push_str(": attempt removal of inaccessible directory ")
+                prompt.push_bytes(kit.quote(path, true))
+                prompt.push_str("? ")
+                if !answer(prompt) { return false }
+                return w.unlink(parent, name, path, true)
+            }
+        }
+        if code == 13 && !w.ask && (try kit.Sys.unlinkat(parent, name, 512)).is_ok() {
+            if w.verbose {
+                w.out.push(b"removed directory ")
+                w.out.push(kit.quote(path, true))
+                w.out.push_byte(10)
+            }
+            return true
+        }
+        return w.fail_path(path, code)
+    } }
+    defer { kit.Sys.close(fd) }
+    let current = std.sys.CStat { words: [0; 18] }
+    if (try kit.Sys.fstatat(fd, b".\0", mut current, 256)).is_err() || !same(current, st) { return w.fail_path(path, 20) }
+    if w.all && parent == HERE {
+        let above = std.sys.CStat { words: [0; 18] }
+        if (try kit.Sys.fstatat(fd, b"..\0", mut above, 256)).is_err() || above.words[0] != st.words[0] {
+            kit.complain(kit.phrase("skipping ", path, ", since it's on a different device", b""))
+            w.failed = true
+            return false
+        }
+    }
+    let names = std.bytes.Bytes.new()
+    try { entries(fd, mut names)? } catch { std.os.Errno { code } => return w.fail_path(path, code) }
+    if !names.is_empty() {
+        if !w.recursive { return w.fail_path(path, 21) }
+        if !w.confirm(parent, name, path, st, true) { return false }
+        let ok = true
+        let child = std.bytes.Bytes.new()
+        child.push_bytes(path)
+        if path[path.len() - 1] != '/' { child.push_byte('/') }
+        let base = child.len()
+        let at: u64 = 0
+        while at < names.len() {
+            let end = std.bytes.find_byte(names, at, names.len(), 0)
+            child.truncate(base)
+            child.push_bytes(names.view_range(at, end))
+            if !w.remove(fd, names.view_range(at, end + 1), child, dev) { ok = false }
+            at = end + 1
+        }
+        if !ok { return false }
+    }
+    if !w.confirm(parent, name, path, st, false) { return true }
+    w.unlink(parent, name, path, true)
+}
+
+fn entries(fd: i32, mut names: std.bytes.Bytes) needs { kit.Sys } fails { std.os.Errno } {
+    let block: [u8; 8192] = [0; 8192]
+    loop {
+        let got = kit.Sys.getdents64(fd, mut block)?.to_u64()
+        if got == 0 { break }
+        let at: u64 = 0
+        while at < got {
+            let b = block[at..got]
+            let size = b[16].to_u64() | (b[17].to_u64() << 8)
+            let name = b[19..std.bytes.find_byte(b, 19, size, 0)]
+            at += size
+            if dots(name) { continue }
+            names.push_bytes(name)
+            names.push_byte(0)
+        }
+    }
+}
