@@ -1,0 +1,89 @@
+namespace kit
+
+/// Whether a shell pattern matches a name. With protect_dot, a leading dot must be explicit.
+pub fn glob_matches(glob: [u8], name: [u8], protect_dot: bool) -> bool {
+    if protect_dot && name.len() > 0 && name[0] == '.' && !(glob.len() > 0 && (glob[0] == '.' || (glob.len() > 1 && glob[0] == '\\' && glob[1] == '.'))) { return false }
+    let g: u64 = 0
+    let n: u64 = 0
+    // Where to go on after the last star if something doesn't fit.
+    let star: Option<(u64, u64)> = .None
+    loop {
+        let ok = false
+        if g < glob.len() && glob[g] == '*' {
+            star = .Some((g + 1, n))
+            g += 1
+            continue
+        }
+        if n == name.len() { if g == glob.len() { return true } } else if g < glob.len() {
+            match glob[g] {
+                '?' => {
+                    ok = true
+                    g += 1
+                }
+                '[' => {
+                    if glob_bracket(glob, g, name[n]) is .Some(r) {
+                        let (yes, next) = r
+                        ok = yes
+                        if yes { g = next }
+                    } else {
+                        ok = name[n] == '['
+                        if ok { g += 1 }
+                    }
+                }
+                '\\' => {
+                    if g + 1 < glob.len() {
+                        ok = glob[g + 1] == name[n]
+                        if ok { g += 2 }
+                    }
+                }
+                _ => {
+                    ok = glob[g] == name[n]
+                    if ok { g += 1 }
+                }
+            }
+        }
+        if ok {
+            n += 1
+            continue
+        }
+        let .Some((from, at)) = star else { return false }
+        if at == name.len() { return false }
+        g = from
+        n = at + 1
+        star = .Some((from, at + 1))
+    }
+}
+
+/// Whether `c` is in the set that starts at `at`, and where the pattern goes on. None if the set has no end.
+priv fn glob_bracket(glob: [u8], at: u64, c: u8) -> Option<(bool, u64)> {
+    let k = at + 1
+    let not = k < glob.len() && (glob[k] == '!' || glob[k] == '^')
+    if not { k += 1 }
+    let first = true
+    let found = false
+    loop {
+        if k >= glob.len() { return .None }
+        if glob[k] == ']' && !first { return .Some((found != not, k + 1)) }
+        first = false
+        if glob[k] == '[' && k + 1 < glob.len() && glob[k + 1] == ':' {
+            let end = k + 2
+            while end + 1 < glob.len() && !(glob[end] == ':' && glob[end + 1] == ']') { end += 1 }
+            if end + 1 < glob.len() {
+                if in_class(glob[k + 2..end], c) { found = true }
+                k = end + 2
+                continue
+            }
+        }
+        if glob[k] == '\\' && k + 1 < glob.len() { k += 1 }
+        let low = glob[k]
+        let high = low
+        k += 1
+        if k + 1 < glob.len() && glob[k] == '-' && glob[k + 1] != ']' {
+            k += 1
+            if glob[k] == '\\' && k + 1 < glob.len() { k += 1 }
+            high = glob[k]
+            k += 1
+        }
+        if c >= low && c <= high { found = true }
+    }
+}
