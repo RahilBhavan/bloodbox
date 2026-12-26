@@ -8,7 +8,7 @@ WORK = f'{ROOT}/.bench'
 SINK = f'/dev/shm/bloodbox-{os.getpid()}'
 GOALS = {'speed': 10.0, 'startup': 2.0, 'memory': 2.0}   # times better than the original
 ROUNDS = {'big': 15, 'small': 200}
-SIZES = {'find': '20,000 names or 10,000 files', 'rm': '64 MB file or directory of 1,000 files in memory', 'printf': 'one format and its arguments', 'echo': 'a few words', 'mkdir': 'a few folders', 'git': '10,000 commits or 10,000 files', 'rg': '64 MB or 10,000 files', 'cp': '64 MB or 10,000 files', 'ls': '20,000 names or 10,000 files'}
+SIZES = {'ps': 'isolated process namespace', 'find': '20,000 names or 10,000 files', 'rm': '64 MB file or directory of 1,000 files in memory', 'printf': 'one format and its arguments', 'echo': 'a few words', 'mkdir': 'a few folders', 'git': '10,000 commits or 10,000 files', 'rg': '64 MB or 10,000 files', 'cp': '64 MB or 10,000 files', 'ls': '20,000 names or 10,000 files'}
 QUIET = max(1, os.cpu_count() / 8)   # other work slows the threaded tools far more than the originals
 
 def inputs():
@@ -159,7 +159,7 @@ def main():
     def sample(rounds, commands, size):
         if name == 'rm':
             return measure(rounds, commands, source=files[size]['text'])
-        if name in ('timeout', 'find'):
+        if name in ('timeout', 'find', 'ps'):
             with tempfile.TemporaryDirectory(dir='/dev/shm') as folder:
                 return measure(rounds, commands, box=isolated(folder), sink=os.path.join(folder, 'out'))
         return measure(rounds, commands)
@@ -179,7 +179,7 @@ def main():
         cases.append(entry)
     worst = {goal: min(case['times_better'][goal] for case in cases) for goal in GOALS}
     with tempfile.TemporaryDirectory() as folder:
-        box = isolated(folder) if name in ('rm', 'timeout', 'find') else []
+        box = isolated(folder) if name in ('rm', 'timeout', 'find', 'ps') else []
         version = subprocess.run([*box, *original, '--version'], capture_output=True, text=True).stdout.splitlines() if name != 'logs' else ['oracles/logs.py']
     cpu = next((line.split(':')[1].strip() for line in open('/proc/cpuinfo') if line.startswith('model name')), 'unknown')
     result = {'tool': name, 'date': datetime.date.today().isoformat(), 'original': version[0] if version else 'unknown',

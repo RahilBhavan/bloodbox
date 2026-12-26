@@ -65,7 +65,7 @@ TEXT = [name for name in FILES if not name.startswith(OWN)]
 
 # These can destroy data or signal other processes, so they never run without the sandbox.
 RISKY = {'rm', 'rmdir', 'unlink', 'mv', 'cp', 'dd', 'ln', 'install', 'truncate', 'chmod', 'rsync', 'kill', 'pkill',
-         'timeout', 'pidwait', 'tar', 'cpio', 'unzip', 'xargs', 'find', 'git', 'make', 'sync', 'sed', 'mkdir'}
+         'timeout', 'pidwait', 'tar', 'cpio', 'unzip', 'xargs', 'find', 'ps', 'git', 'make', 'sync', 'sed', 'mkdir'}
 
 
 def sandbox(folder):
