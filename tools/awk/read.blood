@@ -76,8 +76,7 @@ fn Run.open_next(mut r: Run, p: Program) -> bool needs { Effects } {
             if name.is_empty() { continue }
             if r.operand_ids[index - 1] is .Some(id) {
                 if assignment(name) is .Some(eq) {
-                    r.csv_warning(id, 0)
-                    r.vars[id] = input(unescape(name.view_range(eq + 1, name.len())))
+                    r.assign(id, input(unescape(name.view_range(eq + 1, name.len()))), 0)
                     continue
                 }
             }

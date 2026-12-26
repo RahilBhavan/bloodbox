@@ -95,6 +95,8 @@ fn Pattern.find(mut pat: Pattern, d: [u8], at: u64) -> Option<kit.Span> {
 }
 
 struct Run {
+    mode: u64 = FS
+    widths: Vec<Width> = []
     csv: bool = false
     warned_fs: bool = false
     warned_rs: bool = false
@@ -127,6 +129,7 @@ fn Run.new(p: Program) -> Run {
     }
     for _ in p.rules { r.ranges.push(false) }
     r.vars[FS] = string(b" ")
+    r.vars[FPAT] = string(b"[^[:space:]]+")
     r.vars[OFS] = string(b" ")
     r.vars[RS] = string(b"\n")
     r.vars[ORS] = string(b"\n")
@@ -198,7 +201,19 @@ fn Run.record(mut r: Run, d: [u8]) needs { kit.Io } {
     fields.push(input(d))
     let fs = r.vars[FS].text()
     if r.csv { csv_fields(d, mut fields) }
-    else { r.split(d, fs, false, mut fields) }
+    else if r.mode == FPAT { r.pattern_fields(d, mut fields) }
+    else if r.mode == FIELDWIDTHS { r.fixed_fields(d, mut fields) }
+    else if !d.is_empty() && fs.len() == 1 && fs.byte(0) != 32 && r.vars[RS].text().is_empty() {
+        // In paragraph mode a literal separator also splits on newline.
+        let start: u64 = 0
+        for i in 0..d.len() {
+            if d[i] == 10 || d[i] == fs.byte(0) {
+                fields.push(input(d[start..i]))
+                start = i + 1
+            }
+        }
+        fields.push(input(d[start..]))
+    } else { r.split(d, fs, false, mut fields) }
     r.vars[NF] = num((fields.len() - 1).to_f64())
     r.fields = fields
 }

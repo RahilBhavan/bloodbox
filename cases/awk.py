@@ -108,12 +108,6 @@ CHECKS += [
 ]
 
 
-# check.py interprets leading uppercase assignments as environment settings.
-# Keep awk source containing comparisons and assignments in the argument list.
-CHECKS = [['--', *case] if case and not case[0].startswith('-') and '=' in case[0]
-           and case[0].split('=')[0].isupper() else case for case in CHECKS]
-
-
 def random_case(rng):
     flags = rng.choice([[], ['-F:'], ['-F','[ :]+'], ['-F','\\t'], ['-v','OFS=,']])
     program = rng.choice(PROGRAMS)
@@ -185,3 +179,22 @@ CHECKS += [
     ['function f(x,y){x=4;y=5} BEGIN{x=8;y=9;f(x,y);print x,y}'],
     ['function f(x,y){print x,y} BEGIN{i=1;f(i,i++);print i}'],
 ]
+
+CHECKS += [
+    ['-v','FIELDWIDTHS=2 1:3 *','{print NF,$1,$2,$3,split($0,a)}','rows','fields.txt'],
+    ['-v','FIELDWIDTHS=4 2 1','{print NF,$1,$2,$3}', 'plain.txt'],
+    ['BEGIN{FIELDWIDTHS="3 2";print PROCINFO["FS"]} {print NF,$1,$2;FS=FS;print PROCINFO["FS"]}', 'rows'],
+    ['-v','FPAT=[[:digit:]]+','{print NF,$1,$2,$3,$NF}', 'rows'],
+    ['BEGIN{FPAT="[^:]*"} {print NF,$1,$2,$NF,PROCINFO["FS"]}', 'fields.txt'],
+    ['-v','RS=', '-F:', '{print NF,$1,$2,$3,$NF,split($0,a),length(RT)}','fields.txt','rows'],
+    ['-v','RS=', '-F[:;]', '{print NF,$1,$2,$NF,split($0,a)}','fields.txt','rows'],
+    ['-v','FIELDWIDTHS=3 0:4','1','empty.txt'],
+    ['-v','FIELDWIDTHS=1 * 2','1','empty.txt'],
+    ['BEGIN{FIELDWIDTHS="x"}'],
+    ['BEGIN{print FIELDWIDTHS,FPAT,PROCINFO["FS"]}'],
+]
+
+# check.py interprets leading uppercase assignments as environment settings.
+# Keep awk source containing comparisons and assignments in the argument list.
+CHECKS = [['--', *case] if case and not case[0].startswith('-') and '=' in case[0]
+           and case[0].split('=')[0].isupper() else case for case in CHECKS]

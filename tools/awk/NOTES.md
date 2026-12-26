@@ -6,7 +6,7 @@ Input is read in blocks, keeping the unfinished record across reads. Field assig
 
 ## Limits
 
-The checked subset covers byte strings, field and record separators, named and standard input, expressions, loops, functions with scalar and array arguments, arrays, substitutions, formatted output and the BEGIN, BEGINFILE, ENDFILE and END phases. Programs run in the check sandbox. Named files support getline, print and printf redirection, close and fflush. CSV mode handles quoted fields, embedded newlines and default split. Shell commands, extensions, locale-specific behavior and additional diagnostics remain open. Array iteration order can differ.
+The checked subset covers byte strings, field and record separators, FIELDWIDTHS, FPAT, named and standard input, expressions, loops, functions with scalar and array arguments, arrays, substitutions, formatted output and the BEGIN, BEGINFILE, ENDFILE and END phases. Programs run in the check sandbox. Named files support getline, print and printf redirection, close and fflush. CSV mode handles quoted fields, embedded newlines and default split. Shell commands, extensions, locale-specific behavior and additional diagnostics remain open. Array iteration order can differ.
 
 ## Performance
 

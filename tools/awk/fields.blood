@@ -1,0 +1,73 @@
+namespace awk
+
+struct Width { skip: u64, size: u64 }
+
+fn Run.widths_from(mut r: Run, d: [u8]) needs { kit.Io } {
+    r.widths.clear()
+    let i: u64 = 0
+    while i < d.len() {
+        if white(d[i]) { i += 1
+            continue
+        }
+        let start = i
+        while i < d.len() && !white(d[i]) { i += 1 }
+        let word = d[start..i]
+        if word == b"*"[..] {
+            while i < d.len() && white(d[i]) { i += 1 }
+            if i < d.len() { r.fatal(b"`*' must be the last designator in FIELDWIDTHS") }
+            r.widths.push(Width { skip: 0, size: 0 })
+            break
+        }
+        let colon = std.bytes.find_byte(word, 0, word.len(), ':')
+        let skip = if colon == word.len() { 0u64 } else { kit.natural(word[..colon]).unwrap_or(0) }
+        let size = kit.natural(if colon == word.len() { word } else { word[colon + 1..] }).unwrap_or(0)
+        if (colon < word.len() && skip == 0) || size == 0 {
+            let m = std.bytes.of_str("invalid FIELDWIDTHS value, for field ")
+            m.push_u64(r.widths.len() + 1)
+            m.push_str(", near `")
+            m.push_bytes(d[start..])
+            m.push_byte(39)
+            r.fatal(m)
+        }
+        r.widths.push(Width { skip, size })
+    }
+}
+
+fn Run.assign(mut r: Run, id: u64, move v: Value, line: u64) needs { kit.Io } {
+    if id == FS || id == FPAT || id == FIELDWIDTHS || id == RS {
+        if r.csv { r.csv_warning(id, line) }
+        else if id != RS {
+            if id == FIELDWIDTHS { r.widths_from(v.text()) }
+            r.mode = id
+            let label = if id == FS { "FS" } else if id == FPAT { "FPAT" } else { "FIELDWIDTHS" }
+            r.arrays[PROCINFO].put(b"FS", string(std.bytes.of_str(label)))
+        }
+    }
+    r.vars[id] = v
+}
+
+fn Run.fixed_fields(r: Run, d: [u8], mut fields: Vec<Value>) {
+    let i: u64 = 0
+    for width in r.widths {
+        if i == d.len() { break }
+        i += std.num.min(width.skip, d.len() - i)
+        let end = if width.size == 0 { d.len() } else { i + std.num.min(width.size, d.len() - i) }
+        fields.push(input(d[i..end]))
+        i = end
+    }
+}
+
+fn Run.pattern_fields(mut r: Run, d: [u8], mut fields: Vec<Value>) needs { kit.Io } {
+    if d.is_empty() { return }
+    let pattern = r.vars[FPAT].text()
+    let k = r.pattern(pattern)
+    let at: u64 = 0
+    let previous = false
+    while at <= d.len() {
+        let .Some(m) = r.patterns[k].find(d, at) else { break }
+        let empty = m.from == m.to
+        if !empty || !previous || m.from > at { fields.push(input(d[m.from..m.to])) }
+        previous = !empty
+        at = if empty { m.to + 1 } else { m.to }
+    }
+}

@@ -57,13 +57,12 @@ fn Run.get(r: Run, loc: Place) -> Value {
 
 fn Run.set(mut r: Run, loc: Place, move v: Value) needs { kit.Io } {
     if loc.kind == ID {
-        r.csv_warning(loc.index, r.line)
         if loc.index == NF {
             let count = v.number().to_i64()
             if count < 0 { r.fatal(b"NF set to negative value") }
             r.resize(count.to_u64())
             r.rebuild()
-        } else { r.vars[loc.index] = v }
+        } else { r.assign(loc.index, v, r.line) }
     } else if loc.kind == ARRAY {
         r.arrays[loc.index].entries[loc.item].value = v
     } else if loc.index == 0 { r.record(v.text()) }

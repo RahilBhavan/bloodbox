@@ -125,8 +125,7 @@ fn run(text: [u8]) -> u8 needs { Effects } {
     if r.csv { r.arrays[PROCINFO].put(b"CSV", num(1.0)) }
     r.arrays[PROCINFO].put(b"FS", string(b"FS"))
     for initial in args.initial {
-        r.csv_warning(initial.id, 0)
-        r.vars[initial.id] = initial.value.clone()
+        r.assign(initial.id, initial.value.clone(), 0)
     }
     r.vars[ARGC] = num((args.files.len() + 1).to_f64())
     r.arrays[ARGV].put(b"0", string(b"awk"))
