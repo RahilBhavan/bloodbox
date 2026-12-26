@@ -1,0 +1,8 @@
+Package {
+    name: "curl"
+    deps: [
+        Dep { name: "kit", allow_ffi: true, caps: [.Env] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {}
+}

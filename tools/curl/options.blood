@@ -1,0 +1,323 @@
+/// What the user asked for.
+namespace curl
+
+@derive(Eq, Copy)
+enum Flag { Agent, Ascii, Binary, Cacert, Cookie, ConnectTime, CreateDirs, Data, Encoded, FailBody, Fail, Get, Glob, Head, Header, Include, Json, Location, MaxRedirs, MaxTime, Nothing, NoMeter, Output, PathAsIs, Raw, Referer, RemoteName, Request, ShowError, Silent, Url, User, WriteOut }
+
+struct Entry { name: str, letter: u8 = 0, takes: bool = false, flag: Flag }
+
+const TABLE: [Entry; 39] = [
+    Entry { name: "cacert", takes: true, flag: .Cacert }, Entry { name: "connect-timeout", takes: true, flag: .ConnectTime }, Entry { name: "cookie", letter: 'b', takes: true, flag: .Cookie },
+    Entry { name: "create-dirs", flag: .CreateDirs }, Entry { name: "data", letter: 'd', takes: true, flag: .Data }, Entry { name: "data-ascii", takes: true, flag: .Ascii },
+    Entry { name: "data-binary", takes: true, flag: .Binary }, Entry { name: "data-raw", takes: true, flag: .Raw }, Entry { name: "data-urlencode", takes: true, flag: .Encoded },
+    Entry { name: "fail", letter: 'f', flag: .Fail }, Entry { name: "fail-with-body", flag: .FailBody }, Entry { name: "get", letter: 'G', flag: .Get }, Entry { name: "globoff", letter: 'g', flag: .Glob },
+    Entry { name: "head", letter: 'I', flag: .Head }, Entry { name: "header", letter: 'H', takes: true, flag: .Header }, Entry { name: "http1.1", flag: .Nothing }, Entry { name: "include", letter: 'i', flag: .Include },
+    Entry { name: "show-headers", flag: .Include }, Entry { name: "json", takes: true, flag: .Json }, Entry { name: "location", letter: 'L', flag: .Location }, Entry { name: "max-redirs", takes: true, flag: .MaxRedirs },
+    Entry { name: "max-time", letter: 'm', takes: true, flag: .MaxTime }, Entry { name: "no-progress-meter", flag: .NoMeter }, Entry { name: "output", letter: 'o', takes: true, flag: .Output },
+    Entry { name: "path-as-is", flag: .PathAsIs }, Entry { name: "referer", letter: 'e', takes: true, flag: .Referer },
+    Entry { name: "remote-name", letter: 'O', flag: .RemoteName }, Entry { name: "request", letter: 'X', takes: true, flag: .Request }, Entry { name: "show-error", letter: 'S', flag: .ShowError },
+    Entry { name: "silent", letter: 's', flag: .Silent }, Entry { name: "url", takes: true, flag: .Url }, Entry { name: "user", letter: 'u', takes: true, flag: .User }, Entry { name: "user-agent", letter: 'A', takes: true, flag: .Agent },
+    Entry { name: "write-out", letter: 'w', takes: true, flag: .WriteOut }, Entry { name: "disable", letter: 'q', flag: .Nothing }, Entry { name: "no-buffer", letter: 'N', flag: .Nothing }, Entry { name: "ipv4", letter: '4', flag: .Nothing },
+    Entry { name: "tlsv1.3", flag: .Nothing }, Entry { name: "no-keepalive", flag: .Nothing },
+]
+
+/// Options of the original that this rebuild knows of but doesn't have. Any other name is unknown to both.
+const REFUSED: str = " append parallel cert compressed config cookie-jar continue-at dump-header ftp-port form insecure http2 http3 key limit-rate list-only location-trusted manual max-filesize netrc netrc-file next noproxy oauth2-bearer output-dir proto proxy proxy-user progress-bar quote range rate remote-header-name remote-name-all remote-time resolve retry retry-all-errors retry-connrefused retry-delay retry-max-time speed-limit speed-time stderr telnet-option time-cond tls-max tlsv1.0 tlsv1.1 tlsv1.2 trace trace-ascii trace-time unix-socket upload-file use-ascii variable verbose help version http1.0 http0.9 ssl-reqd interface doh-url expand-url fail-early form-string hsts happy-eyeballs-timeout-ms key-type libcurl local-port mail-from metalink negotiate ntlm basic digest anyauth pinnedpubkey post301 post302 post303 preproxy proxy-header raw styled-output tcp-fastopen tcp-nodelay tr-encoding url-query xattr "
+const REFUSED_LETTERS: str = "aBcCDEFhjJkKlMnpPQrRtTUvVxyYzZ0236#:"
+
+struct Plan {
+    urls: Vec<std.bytes.Bytes>
+    /// Where each address goes, in order: a file, or `None` for the name in the address.
+    outputs: Vec<Option<std.bytes.Bytes>>
+    method: Option<std.bytes.Bytes> = .None
+    body: Option<std.bytes.Bytes> = .None
+    json: bool = false
+    query: bool = false
+    head: bool = false
+    include: bool = false
+    headers: Vec<std.bytes.Bytes>
+    agent: Option<std.bytes.Bytes> = .None
+    referer: Option<std.bytes.Bytes> = .None
+    cookie: Option<std.bytes.Bytes> = .None
+    user: Option<std.bytes.Bytes> = .None
+    follow: bool = false
+    redirects: i64 = 50
+    fail: bool = false
+    fail_body: bool = false
+    silent: bool = false
+    errors: bool = false
+    meter: bool = true
+    glob: bool = true
+    as_is: bool = false
+    folders: bool = false
+    cacert: Option<std.bytes.Bytes> = .None
+    connect_ms: u64 = 0
+    all_ms: u64 = 0
+    after: Option<std.bytes.Bytes> = .None
+}
+
+/// Says what is wrong with an option and ends the program.
+fn wrong(name: [u8], why: str, code: i32) needs { kit.Io } {
+    let b = text("option ")
+    b.push_bytes(name)
+    b.push_str(": ")
+    b.push_str(why)
+    kit.complain(b)
+    kit.complain(b"try 'curl --help' for more information")
+    kit.Sys.exit(code)
+}
+
+fn read_file(path: [u8]) -> Option<std.bytes.Bytes> needs { kit.Io } {
+    let b = std.bytes.Bytes.new()
+    try {
+        let own = path != b"-"[..]
+        let fd = if own { kit.open(path, 0x80000)? } else { 0i32 }
+        defer { if own { kit.Sys.close(fd) } }
+        loop {
+            let old = b.len()
+            b.resize(old + 65536, 0)
+            let got = kit.read(fd, mut b.slice_mut(old, old + 65536))?
+            b.truncate(old + got)
+            if got == 0 { return .Some(b) }
+        }
+    } catch { _ => return .None }
+    .None
+}
+
+/// Seconds with decimals as milliseconds.
+fn millis(name: [u8], v: [u8]) -> u64 needs { kit.Io } {
+    let n: u64 = 0
+    let scale: u64 = 1000
+    let point = false
+    let any = false
+    for c in v {
+        if c == '.' && !point { point = true } else if c >= '0' && c <= '9' && n < 1000000000000 {
+            any = true
+            if !point { n = n * 10 + (c - '0').to_u64() * 1000 } else {
+                scale = scale / 10
+                n += (c - '0').to_u64() * scale
+            }
+        } else {
+            any = false
+            break
+        }
+    }
+    if !any { wrong(name, "expected a proper numerical parameter", 2) }
+    n
+}
+
+fn encoded(t: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for c in t {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' { b.push_byte(c) } else if c == ' ' { b.push_byte('+') } else {
+            b.push_byte('%')
+            b.push_byte(b"0123456789ABCDEF"[(c >> 4).to_u64()])
+            b.push_byte(b"0123456789ABCDEF"[(c & 15).to_u64()])
+        }
+    }
+    b
+}
+
+/// Adds to the body, with a `&` in between.
+fn Plan.add_data(mut p: Plan, d: [u8], join: bool) {
+    let old = std.bytes.Bytes.new()
+    if p.body is .Some(b) {
+        old.push_bytes(b)
+        if join && !b.is_empty() { old.push_byte('&') }
+    }
+    old.push_bytes(d)
+    p.body = .Some(old)
+}
+
+/// A file with data that can't be read. `at` is its name after an `@`.
+fn Plan.lost_file(p: Plan, name: [u8], at: [u8]) needs { kit.Io } {
+    let b = text("Failed to open ")
+    b.push_bytes(at[1..])
+    if !p.silent || p.errors { kit.complain(b) }
+    wrong(name, "error encountered when reading a file", 26)
+}
+
+fn Plan.set(mut p: Plan, flag: Flag, name: [u8], v: [u8]) needs { kit.Io } {
+    match flag {
+        .Agent => { p.agent = .Some(copy_of(v)) }
+        .Data | .Ascii | .Binary | .Json => {
+            let d = copy_of(v)
+            if v.starts_with(b"@") {
+                let .Some(f) = read_file(v[1..]) else {
+                    p.lost_file(name, v)
+                    return
+                }
+                d = f.clone()
+                if flag == .Data || flag == .Ascii {
+                    // Line ends and NULs are left out.
+                    d = std.bytes.Bytes.new()
+                    for c in f.view_of() { if c != '\n' && c != '\r' && c != 0 { d.push_byte(c) } }
+                }
+            }
+            if flag == .Json { p.json = true }
+            p.add_data(d, flag != .Json)
+        }
+        .Raw => p.add_data(v, true),
+        .Encoded => {
+            let k: u64 = 0
+            while k < v.len() && v[k] != '=' && v[k] != '@' { k += 1 }
+            let d = std.bytes.Bytes.new()
+            if k < v.len() {
+                if k > 0 {
+                    d.push_bytes(v[..k])
+                    d.push_byte('=')
+                }
+                if v[k] == '=' { d.push_bytes(encoded(v[k + 1..])) } else {
+                    let .Some(f) = read_file(v[k + 1..]) else {
+                        p.lost_file(name, v[k..])
+                        return
+                    }
+                    d.push_bytes(encoded(f))
+                }
+            } else { d = encoded(v) }
+            p.add_data(d, true)
+        }
+        .Cacert => {
+            let st = std.sys.CStat { words: [0; 18] }
+            if !kit.stat(v, mut st) {
+                let b = text("The file '")
+                b.push_bytes(v)
+                b.push_str("' provided to --cacert does not exist")
+                if !p.silent || p.errors { kit.complain(b) }
+                wrong(name, "is badly used here", 2)
+            }
+            p.cacert = .Some(copy_of(v))
+        }
+        .Cookie => {
+            if std.bytes.find_byte(v, 0, v.len(), '=') == v.len() { wrong(name, "this rebuild has no cookie files", 2) }
+            let old = std.bytes.Bytes.new()
+            if p.cookie is .Some(b) {
+                old.push_bytes(b)
+                old.push_str("; ")
+            }
+            old.push_bytes(v)
+            p.cookie = .Some(old)
+        }
+        .ConnectTime => { p.connect_ms = millis(name, v) }
+        .MaxTime => { p.all_ms = millis(name, v) }
+        .CreateDirs => { p.folders = true }
+        .Fail => {
+            if p.fail_body && !p.silent { let _ = try kit.write_all(2, b"Warning: --fail deselects --fail-with-body here\n") }
+            p.fail = true
+            p.fail_body = false
+        }
+        .FailBody => {
+            if p.fail && !p.silent { let _ = try kit.write_all(2, b"Warning: --fail-with-body deselects --fail here\n") }
+            p.fail_body = true
+            p.fail = false
+        }
+        .Get => { p.query = true }
+        .Glob => { p.glob = false }
+        .Head => { p.head = true }
+        .Header => {
+            if v.starts_with(b"@") { wrong(name, "this rebuild has no header files", 2) }
+            if std.bytes.find_byte(v, 0, v.len(), ':') == v.len() && std.bytes.find_byte(v, 0, v.len(), ';') == v.len() && !p.silent {
+                let b = text("Warning: The provided HTTP header '")
+                b.push_bytes(v)
+                b.push_str("' does not look like a header?\n")
+                let _ = try kit.write_all(2, b)
+            }
+            p.headers.push(copy_of(v))
+        }
+        .Include => { p.include = true }
+        .Location => { p.follow = true }
+        .MaxRedirs => {
+            let n: i64 = 0
+            let digits = if v.starts_with(b"-") { v[1..] } else { v }
+            for c in digits { if c < '0' || c > '9' || n > 100000000 { wrong(name, "expected a proper numerical parameter", 2) } else { n = n * 10 + (c - '0').to_i64() } }
+            if digits.is_empty() { wrong(name, "expected a proper numerical parameter", 2) }
+            if digits.len() < v.len() && n != 1 { wrong(name, "expected a positive numerical parameter", 2) }
+            p.redirects = if digits.len() < v.len() { -1 } else { n }
+        }
+        .NoMeter => { p.meter = false }
+        .Output => p.outputs.push(.Some(copy_of(v))),
+        .RemoteName => p.outputs.push(.None),
+        .PathAsIs => { p.as_is = true }
+        .Referer => { p.referer = .Some(copy_of(v)) }
+        .Request => { p.method = .Some(copy_of(v)) }
+        .ShowError => { p.errors = true }
+        .Silent => { p.silent = true }
+        .Url => p.urls.push(copy_of(v)),
+        .User => { p.user = .Some(copy_of(v)) }
+        .WriteOut => {
+            if v.starts_with(b"@") { wrong(name, "this rebuild has no format files", 2) }
+            p.after = .Some(copy_of(v))
+        }
+        .Nothing => (),
+    }
+}
+
+fn holds(list: str, word: [u8]) -> bool {
+    let b = text(" ")
+    b.push_bytes(word)
+    b.push_byte(' ')
+    find(text(list), b).is_some()
+}
+
+fn read_plan(args: [u8]) -> Plan needs { kit.Io } {
+    let p = Plan { urls: [], outputs: [], headers: [] }
+    let at = std.bytes.find_byte(args, 0, args.len(), 0) + 1
+    let only = false
+    while at < args.len() {
+        let end = std.bytes.find_byte(args, at, args.len(), 0)
+        let a = args[at..end]
+        at = end + 1
+        if only || a.len() < 2 || a[0] != '-' {
+            if a.is_empty() { wrong(b"", "blank argument where content is expected", 2) }
+            p.urls.push(copy_of(a))
+            continue
+        }
+        if a == b"--"[..] {
+            only = true
+            continue
+        }
+        if a[1] == '-' {
+            let found: Option<u64> = .None
+            for k in 0..TABLE.len() { if text(TABLE[k].name).view_of() == a[2..] { found = .Some(k) } }
+            let .Some(k) = found else {
+                wrong(a, if holds(REFUSED, a[2..]) { "this rebuild doesn't have it" } else { "is unknown" }, 2)
+                return p
+            }
+            let v = a[..0]
+            if TABLE[k].takes {
+                if at >= args.len() { wrong(a, "requires parameter", 2) }
+                let stop = std.bytes.find_byte(args, at, args.len(), 0)
+                v = args[at..stop]
+                at = stop + 1
+            }
+            p.set(TABLE[k].flag, a, v)
+            continue
+        }
+        let i: u64 = 1
+        while i < a.len() {
+            let name = text("-")
+            name.push_byte(a[i])
+            let found: Option<u64> = .None
+            for k in 0..TABLE.len() { if TABLE[k].letter == a[i] { found = .Some(k) } }
+            let .Some(k) = found else {
+                wrong(name, if std.bytes.find_byte(text(REFUSED_LETTERS), 0, text(REFUSED_LETTERS).len(), a[i]) < text(REFUSED_LETTERS).len() { "this rebuild doesn't have it" } else { "is unknown" }, 2)
+                return p
+            }
+            i += 1
+            if !TABLE[k].takes {
+                p.set(TABLE[k].flag, name, b"")
+                continue
+            }
+            let v = a[i..]
+            if v.is_empty() {
+                if at >= args.len() { wrong(name, "requires parameter", 2) }
+                let stop = std.bytes.find_byte(args, at, args.len(), 0)
+                v = args[at..stop]
+                at = stop + 1
+            }
+            p.set(TABLE[k].flag, name, v)
+            break
+        }
+    }
+    p
+}

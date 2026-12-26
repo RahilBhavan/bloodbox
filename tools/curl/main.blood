@@ -1,0 +1,683 @@
+/// `curl [OPTION]... URL...`: fetches what web addresses lead to.
+///
+/// A subset: GET, POST and other requests with a body from the command line, over HTTP/1.1, plain or with TLS 1.3. Supports `-A -b
+/// -d -e -f -g -G -H -i -I -L -m -N -o -O -q -s -S -u -w -X`, `--cacert`, `--connect-timeout`, `--create-dirs`, `--data-ascii`,
+/// `--data-binary`, `--data-raw`, `--data-urlencode`, `--fail-with-body`, `--http1.1`, `--json`, `--max-redirs`,
+/// `--no-progress-meter`, `--path-as-is`, `--tlsv1.3` and `--url`. Everything else is refused, such as `-k`, `-v`, cookie files,
+/// proxies, uploads, HTTP/2 and patterns in addresses.
+///
+/// TLS comes from Blood's own package, which is early and unaudited. Don't send secrets with this.
+namespace curl
+
+const AGENT: str = "curl/8.23.0"
+
+/// What is known about a transfer when it is over.
+struct Report {
+    code: u32 = 0
+    kind: std.bytes.Bytes
+    size: u64 = 0
+    head_size: u64 = 0
+    sent: u64 = 0
+    up: u64 = 0
+    redirects: u64 = 0
+    next: std.bytes.Bytes
+    url: std.bytes.Bytes
+    method: std.bytes.Bytes
+    scheme: str = ""
+    ip: std.bytes.Bytes
+    port: u16 = 0
+    connects: u64 = 0
+    begun: u64 = 0
+    exit: i32 = 0
+    why: std.bytes.Bytes
+}
+
+fn Report.new() -> Report { Report { kind: std.bytes.Bytes.new(), next: std.bytes.Bytes.new(), url: std.bytes.Bytes.new(), method: std.bytes.Bytes.new(), ip: std.bytes.Bytes.new(), why: std.bytes.Bytes.new() } }
+
+/// Where a body goes. The file is made when there is something to write, or at the end.
+struct Sink { path: Option<std.bytes.Bytes>, folders: bool, fd: i32 = -1 }
+
+fn Sink.open(mut s: Sink) -> bool needs { kit.Io } {
+    if s.fd >= 0 { return true }
+    let .Some(path) = s.path else {
+        s.fd = 1
+        return true
+    }
+    if s.folders {
+        for k in 1..path.len() { if path.byte(k) == '/' { let _ = try kit.mkdir(path.view_range(0, k), 0o750) } }
+    }
+    try { s.fd = kit.open(path, 0x80241)? } catch { _ => return false }
+    true
+}
+
+fn Sink.put(mut s: Sink, d: [u8]) needs { kit.Io } fails { Trouble } {
+    if d.is_empty() { return }
+    let good = s.open()
+    if good { try { kit.write_all(s.fd, d)? } catch { _ => { good = false } } }
+    if !good {
+        let why = text("client returned ERROR on write of ")
+        why.push_u64(d.len())
+        why.push_str(" bytes")
+        fail Trouble { code: 23, why }
+    }
+}
+
+fn Sink.close(mut s: Sink) needs { kit.Io } {
+    if s.fd > 1 { kit.Sys.close(s.fd) }
+    s.fd = -1
+}
+
+/// The name of a header line, in small letters.
+fn name_of(line: [u8]) -> std.bytes.Bytes {
+    let k: u64 = 0
+    while k < line.len() && line[k] != ':' && line[k] != ';' { k += 1 }
+    lowered(line[..k])
+}
+
+fn Plan.gives(p: Plan, name: [u8]) -> bool {
+    for h in p.headers { if name_of(h).view_of() == name { return true } }
+    false
+}
+
+/// The request for `u`. `own` says that this is the host the user named, which gets the password.
+fn Plan.request(p: Plan, u: Url, method: [u8], body: Option<std.bytes.Bytes>, own: bool) -> std.bytes.Bytes {
+    let b = copy_of(method)
+    b.push_byte(' ')
+    b.push_bytes(u.target())
+    b.push_str(" HTTP/1.1\r\n")
+    let host: Option<std.bytes.Bytes> = .None
+    for h in p.headers { if name_of(h).view_of() == b"host"[..] && host.is_none() { host = .Some(h.clone()) } }
+    if host is .Some(h) {
+        // One that is empty leaves it out.
+        if h.byte(h.len() - 1) != ':' { b.push_bytes(h) }
+        if h.byte(h.len() - 1) != ':' { b.push_str("\r\n") }
+    } else {
+        b.push_str("Host: ")
+        b.push_bytes(u.place())
+        b.push_str("\r\n")
+    }
+    let user: Option<std.bytes.Bytes> = if u.user.is_some() && p.user.is_none() { u.user.clone() } else if own { p.user.clone() } else { .None }
+    if user is .Some(v) { if !p.gives(b"authorization") {
+        b.push_str("Authorization: Basic ")
+        base64(v, mut b)
+        b.push_str("\r\n")
+    } }
+    if !p.gives(b"user-agent") {
+        let a = p.agent ?? text(AGENT)
+        if !a.is_empty() {
+            b.push_str("User-Agent: ")
+            b.push_bytes(a)
+            b.push_str("\r\n")
+        }
+    }
+    if !p.json && !p.gives(b"accept") { b.push_str("Accept: */*\r\n") }
+    if p.referer is .Some(r) { if !p.gives(b"referer") && !r.is_empty() {
+        b.push_str("Referer: ")
+        b.push_bytes(r)
+        b.push_str("\r\n")
+    } }
+    if p.cookie is .Some(c) { if !p.gives(b"cookie") {
+        b.push_str("Cookie: ")
+        b.push_bytes(c)
+        b.push_str("\r\n")
+    } }
+    for h in p.headers {
+        let name = name_of(h)
+        if name.view_of() == b"host"[..] { continue }
+        if !own && (name.view_of() == b"authorization"[..] || name.view_of() == b"cookie"[..]) { continue }
+        let k = name.len()
+        if k == h.len() { continue }
+        if h.byte(k) == ';' {
+            // `Name;` is a header without a value.
+            if k + 1 != h.len() { continue }
+            b.push_bytes(h.view_range(0, k))
+            b.push_str(":\r\n")
+            continue
+        }
+        let v = k + 1
+        while v < h.len() && (h.byte(v) == ' ' || h.byte(v) == '\t') { v += 1 }
+        if v == h.len() { continue }
+        b.push_bytes(h)
+        b.push_str("\r\n")
+    }
+    if p.json {
+        if !p.gives(b"content-type") { b.push_str("Content-Type: application/json\r\n") }
+        if !p.gives(b"accept") { b.push_str("Accept: application/json\r\n") }
+    }
+    if body is .Some(d) {
+        if !p.gives(b"content-length") {
+            b.push_str("Content-Length: ")
+            b.push_u64(d.len())
+            b.push_str("\r\n")
+        }
+        if !p.json && !p.gives(b"content-type") { b.push_str("Content-Type: application/x-www-form-urlencoded\r\n") }
+    }
+    b.push_str("\r\n")
+    b
+}
+
+fn base64(d: [u8], mut out: std.bytes.Bytes) {
+    let signs = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let k: u64 = 0
+    while k < d.len() {
+        let n = d[k].to_u64() << 16 | (if k + 1 < d.len() { d[k + 1].to_u64() << 8 } else { 0 }) | (if k + 2 < d.len() { d[k + 2].to_u64() } else { 0 })
+        out.push_byte(signs[n >> 18])
+        out.push_byte(signs[(n >> 12) & 63])
+        out.push_byte(if k + 1 < d.len() { signs[(n >> 6) & 63] } else { '=' })
+        out.push_byte(if k + 2 < d.len() { signs[n & 63] } else { '=' })
+        k += 3
+    }
+}
+
+/// How the body of an answer ends.
+@derive(Eq, Copy)
+enum Ending { Never, Size, Chunks, Close }
+
+struct Answer { code: u32, lines: std.bytes.Bytes, ending: Ending, size: u64 = 0, closes: bool = false, location: Option<std.bytes.Bytes> = .None, kind: std.bytes.Bytes }
+
+fn trimmed(t: [u8]) -> [u8] from { t } {
+    let a: u64 = 0
+    let b = t.len()
+    while a < b && (t[a] == ' ' || t[a] == '\t') { a += 1 }
+    while b > a && (t[b - 1] == ' ' || t[b - 1] == '\t' || t[b - 1] == '\r') { b -= 1 }
+    t[a..b]
+}
+
+/// Reads the header lines in `t`, which end with an empty one.
+fn read_answer(t: [u8], head: bool) -> Option<Answer> {
+    if !t.starts_with(b"HTTP/1.") || t.len() < 12 { return .None }
+    let code: u32 = 0
+    for c in t[9..12] { if c >= '0' && c <= '9' { code = code * 10 + (c - '0').to_u32() } else { return .None } }
+    let a = Answer { code, lines: copy_of(t), ending: .Close, kind: std.bytes.Bytes.new(), closes: t[7] == '0' }
+    let at = std.bytes.find_byte(t, 0, t.len(), '\n') + 1
+    while at < t.len() {
+        let end = std.bytes.find_byte(t, at, t.len(), '\n')
+        let line = t[at..end]
+        at = end + 1
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == line.len() { continue }
+        let name = lowered(line[..colon])
+        let v = trimmed(line[colon + 1..])
+        if name.view_of() == b"content-length"[..] && a.ending != .Chunks {
+            a.ending = .Size
+            a.size = 0
+            for c in v { if c >= '0' && c <= '9' { a.size = a.size * 10 + (c - '0').to_u64() } }
+        } else if name.view_of() == b"transfer-encoding"[..] && find(lowered(v), b"chunked").is_some() { a.ending = .Chunks } else if name.view_of() == b"location"[..] { a.location = .Some(copy_of(v)) } else if name.view_of() == b"content-type"[..] { a.kind = copy_of(v) } else if name.view_of() == b"connection"[..] {
+            let w = lowered(v)
+            if find(w, b"close").is_some() { a.closes = true } else if find(w, b"keep-alive").is_some() { a.closes = false }
+        }
+    }
+    if head || code == 204 || code == 304 || code < 200 { a.ending = .Never }
+    if a.ending == .Close { a.closes = true }
+    .Some(a)
+}
+
+/// The connection that may be used again, and where it leads.
+struct Line { link: Option<Link>, place: std.bytes.Bytes, ip: std.bytes.Bytes }
+
+/// Keeps `link` for the next request.
+fn Line.keep(mut l: Line, move link: Link) needs { std.sys.Net } {
+    let new: Option<Link> = .Some(move link)
+    std.mem.swap(mut new, mut l.link)
+    if move new is .Some(k) { (move k).close() }
+}
+
+fn Line.drop(mut l: Line) needs { std.sys.Net } {
+    let old: Option<Link> = .None
+    std.mem.swap(mut old, mut l.link)
+    if move old is .Some(k) { (move k).close() }
+}
+
+bundle Web = { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock }
+
+/// Sends a request and reads the answer up to its body. What came after the headers is left in `rest`.
+fn exchange(p: Plan, u: Url, trust: Trust, ask: [u8], body: Option<std.bytes.Bytes>, head: bool, lim: Limits, mut line: Line, mut r: Report, mut rest: std.bytes.Bytes) -> Answer needs { kit.Io, Web } fails { Trouble } {
+    let place = u.place()
+    place.push_byte(if u.secure { 's' } else { 'p' })
+    let again = line.link.is_some() && line.place.view_of() == place.view_of()
+    if !again { line.drop() }
+    for round in 0..2u64 {
+        let old: Option<Link> = .None
+        std.mem.swap(mut old, mut line.link)
+        let fresh = old.is_none()
+        let link = if move old is .Some(k) { move k } else {
+            line.place = place.clone()
+            line.ip.clear()
+            try { dial(u, trust, lim, mut line.ip)? } catch { Trouble { code, why } => {
+                r.ip = line.ip.clone()
+                if !r.ip.is_empty() { r.connects += 1 }
+                fail Trouble { code, why }
+            } }
+        }
+        r.ip = line.ip.clone()
+        if fresh { r.connects += 1 }
+        link = (move link).send(ask, lim)?
+        r.sent += ask.len()
+        r.up = 0
+        if body is .Some(d) {
+            link = (move link).send(d, lim)?
+            r.up = d.len()
+            r.sent += d.len()
+        }
+        rest.clear()
+        loop {
+            // Headers end with an empty line.
+            let end: Option<u64> = .None
+            if find(rest, b"\r\n\r\n") is .Some(k) { end = .Some(k + 4) } else if find(rest, b"\n\n") is .Some(k) { end = .Some(k + 2) }
+            if rest.len() >= 5 && !rest.view_of().starts_with(b"HTTP/") {
+                (move link).close()
+                if again && round == 0 { fail trouble(8, "Invalid status line") }
+                fail trouble(1, "Received HTTP/0.9 when not allowed")
+            }
+            if end is .Some(k) {
+                let .Some(a) = read_answer(rest.view_range(0, k), head) else {
+                    (move link).close()
+                    fail trouble(8, "Weird server reply")
+                }
+                rest = copy_of(rest.view_range(k, rest.len()))
+                r.head_size += k
+                if a.code < 200 { continue }
+                line.keep(move link)
+                return a
+            }
+            let (next, got) = (move link).take(mut rest, lim)
+            link = move next
+            if got == .Some { continue }
+            (move link).close()
+            if got == .Late { fail late(lim, 0) }
+            if !rest.is_empty() { fail trouble(56, "Recv failure: Connection reset by peer") }
+            // A connection that was used before may have been closed in the meantime.
+            if again && round == 0 { break }
+            if got == .Broken { fail trouble(56, if u.secure { "TLS connection ended without notice" } else { "Recv failure: Connection reset by peer" }) }
+            fail trouble(52, "Empty reply from server")
+        }
+    }
+    fail trouble(52, "Empty reply from server")
+}
+
+fn u_secure(l: Link) -> bool { l is .Secure { .. } }
+
+/// Reads the body of `a` into `out`, or nowhere if `skip`. `lines` says that headers after it are wanted too.
+fn receive(a: Answer, lim: Limits, skip: bool, lines: bool, mut line: Line, mut r: Report, mut rest: std.bytes.Bytes, mut out: Sink) needs { kit.Io, Web } fails { Trouble } {
+    if a.ending == .Never { return }
+    let left = a.size
+    // Within chunks: 0 before a size, 1 in the data, 2 after it, 3 in the trailer.
+    let stage: u64 = 0
+    let old: Option<Link> = .None
+    std.mem.swap(mut old, mut line.link)
+    let .Some(link) = move old else { return }
+    let buf = std.bytes.Bytes.new()
+    std.mem.swap(mut buf, mut rest)
+    let wrong: Option<Trouble> = .None
+    let over = a.ending == .Size && left == 0
+    while !over {
+        let at: u64 = 0
+        while at < buf.len() && !over && wrong.is_none() {
+            if a.ending == .Chunks && stage != 1 {
+                let end = std.bytes.find_byte(buf, at, buf.len(), '\n')
+                if end == buf.len() { break }
+                let t = trimmed(buf.view_range(at, end))
+                if stage == 0 {
+                    let n: u64 = 0
+                    let k: u64 = 0
+                    while k < t.len() && hex(t[k]) < 16 && n < 0x100000000000000 {
+                        n = n * 16 + hex(t[k]).to_u64()
+                        k += 1
+                    }
+                    if k == 0 { wrong = .Some(trouble(56, "Illegal or missing hexadecimal sequence in chunked-encoding")) }
+                    left = n
+                    stage = if n == 0 { 3 } else { 1 }
+                } else if stage == 2 { stage = 0 } else if t.is_empty() { over = true } else {
+                    // Headers that come after the body.
+                    r.head_size += end + 1 - at
+                    if lines { try { out.put(buf.view_range(at, end + 1))? } catch { Trouble { code, why } => { wrong = .Some(Trouble { code, why }) } } }
+                }
+                at = end + 1
+                continue
+            }
+            let take = if a.ending == .Close { buf.len() - at } else { std.num.min(buf.len() - at, left) }
+            if !skip {
+                try { out.put(buf.view_range(at, at + take))? } catch { Trouble { code, why } => { wrong = .Some(Trouble { code, why }) } }
+            }
+            if wrong.is_none() { r.size += take }
+            at += take
+            if a.ending != .Close {
+                left -= take
+                if left == 0 { if a.ending == .Size { over = true } else { stage = 2 } }
+            }
+        }
+        if at == buf.len() { buf.clear() } else if at > 0 { buf = copy_of(buf.view_range(at, buf.len())) }
+        if over || wrong.is_some() { break }
+        let (next, got) = (move link).take(mut buf, lim)
+        link = move next
+        if got == .Some { continue }
+        if got == .Broken && u_secure(link) {
+            wrong = .Some(trouble(56, "TLS connection ended without notice"))
+        } else if got == .Late {
+            let why = text("Operation timed out after ")
+            why.push_u64(now() - lim.begun)
+            why.push_str(" milliseconds with ")
+            why.push_u64(r.size)
+            if a.ending == .Size {
+                why.push_str(" out of ")
+                why.push_u64(a.size)
+            }
+            why.push_str(" bytes received")
+            wrong = .Some(Trouble { code: 28, why })
+        } else if a.ending == .Close { break } else if a.ending == .Size {
+            let why = text("end of response with ")
+            why.push_u64(left)
+            why.push_str(" bytes missing")
+            wrong = .Some(Trouble { code: 18, why })
+        } else { wrong = .Some(trouble(18, "transfer closed with outstanding read data remaining")) }
+        break
+    }
+    if a.closes || wrong.is_some() { (move link).close() } else { line.keep(move link) }
+    if wrong is .Some(t) { fail Trouble { code: t.code, why: t.why.clone() } }
+}
+
+/// Fetches one address, following redirects if that was asked.
+fn fetch(p: Plan, given: [u8], trust: Trust, mut line: Line, mut r: Report, mut out: Sink) needs { kit.Io, Web } fails { Trouble } {
+    r.method = if p.method is .Some(m) { m.clone() } else { text(if p.head { "HEAD" } else if p.body.is_some() && !p.query { "POST" } else { "GET" }) }
+    let u = try { Url.read(given, p.as_is)? } catch { BadUrl { code, why } => fail Trouble { code, why } }
+    r.scheme = if u.secure { "https" } else { "http" }
+    let body = p.body.clone()
+    if p.query {
+        if body is .Some(d) {
+            for c in d.view_of() { if c <= ' ' || c == 127 { fail trouble(3, "URL rejected: Bad query") } }
+            let q = std.bytes.Bytes.new()
+            if u.query is .Some(old) {
+                q.push_bytes(old)
+                if !q.is_empty() { q.push_byte('&') }
+            }
+            q.push_bytes(d)
+            if !q.is_empty() || u.query.is_some() { u.query = .Some(q) }
+        }
+        body = .None
+    }
+    let usual = text(if p.head { "HEAD" } else if body.is_some() { "POST" } else { "GET" })
+    let method = p.method ?? usual
+    let home = u.place()
+    let home_secure = u.secure
+    let lim = Limits { begun: r.begun, connect: if p.connect_ms > 0 { r.begun + p.connect_ms } else { 0 }, all: if p.all_ms > 0 { r.begun + p.all_ms } else { 0 } }
+    let rest = std.bytes.Bytes.new()
+    r.url = u.whole()
+    loop {
+        let own = u.place().view_of() == home.view_of() && u.secure == home_secure
+        r.method = method.clone()
+        r.scheme = if u.secure { "https" } else { "http" }
+        r.port = u.port
+        let ask = p.request(u, method, body, own)
+        let head = p.head
+        let a = exchange(p, u, trust, ask, body, head, lim, mut line, mut r, mut rest)?
+        r.code = a.code
+        r.kind = a.kind.clone()
+        r.next.clear()
+        let onward = a.code >= 300 && a.code < 400 && a.location.is_some()
+        let next: Option<Url> = .None
+        if onward { try {
+            next = .Some(u.follow(a.location ?? std.bytes.Bytes.new())?)
+        } catch { BadUrl { code, why } => { if p.follow { fail Trouble { code, why } } } } }
+        let bad = a.code >= 400
+        if p.include || p.head {
+            // Line by line, which shows if one can't be written.
+            let from: u64 = 0
+            while from < a.lines.len() {
+                let end = std.bytes.find_byte(a.lines, from, a.lines.len(), '\n') + 1
+                try { out.put(a.lines.view_range(from, end))? } catch { Trouble { code, why } => {
+                    r.head_size -= a.lines.len()
+                    fail Trouble { code, why }
+                } }
+                from = end
+            }
+        }
+        if p.fail && bad {
+            line.drop()
+            let why = text("The requested URL returned error: ")
+            why.push_u64(a.code.to_u64())
+            fail Trouble { code: 22, why }
+        }
+        let going = p.follow && next.is_some()
+        r.size = 0
+        try { receive(a, lim, going, p.include, mut line, mut r, mut rest, mut out)? } catch { Trouble { code, why } => {
+            // That the server said no counts more than a file that can't be written.
+            if !(p.fail_body && bad && code == 23) { fail Trouble { code, why } }
+        } }
+        if a.closes { line.drop() }
+        if next is .Some(n) { if !going { r.next = n.whole() } }
+        if going {
+            if p.redirects >= 0 && r.redirects.to_i64() >= p.redirects {
+                let why = text("Maximum (")
+                why.push_i64(p.redirects)
+                why.push_str(") redirects followed")
+                fail Trouble { code: 47, why }
+            }
+            r.redirects += 1
+            if next is .Some(n) {
+                r.url = n.whole()
+                u = n.clone()
+            }
+            // After these, a request with a body becomes a plain one.
+            if a.code == 303 || ((a.code == 301 || a.code == 302) && body.is_some()) {
+                body = .None
+                if p.method.is_none() && !p.head { method = text("GET") }
+            }
+            continue
+        }
+        if p.fail_body && bad {
+            let why = text("The requested URL returned error: ")
+            why.push_u64(a.code.to_u64())
+            fail Trouble { code: 22, why }
+        }
+        return
+    }
+}
+
+/// Writes what `-w` asks for.
+fn Report.show(r: Report, format: [u8], url: [u8], number: u64) needs { kit.Io } {
+    let out = std.bytes.Bytes.new()
+    let fd = 1i32
+    let k: u64 = 0
+    while k < format.len() {
+        let c = format[k]
+        if c == '\\' && k + 1 < format.len() {
+            let d = format[k + 1]
+            k += 2
+            match d {
+                'n' => out.push_byte('\n'),
+                'r' => out.push_byte('\r'),
+                't' => out.push_byte('\t'),
+                _ => {
+                    out.push_byte('\\')
+                    out.push_byte(d)
+                }
+            }
+            continue
+        }
+        if c != '%' || k + 1 >= format.len() || (format[k + 1] != '{' && format[k + 1] != '%') {
+            out.push_byte(c)
+            k += 1
+            continue
+        }
+        if format[k + 1] == '%' {
+            out.push_byte('%')
+            k += 2
+            continue
+        }
+        let end = std.bytes.find_byte(format, k, format.len(), '}')
+        if end == format.len() {
+            out.push_str("%{")
+            k += 2
+            continue
+        }
+        let name = text(" ")
+        name.push_bytes(format[k + 2..end])
+        name.push_byte(' ')
+        k = end + 1
+        match find(b" response_code http_code size_download content_type url_effective num_redirects exitcode errormsg method scheme http_version size_header size_request size_upload redirect_url remote_ip remote_port num_connects url urlnum stdout stderr time_total speed_download onerror ", name) ?? 9999 {
+            0 | 14 => {
+                if r.code < 100 { out.push_byte('0') }
+                if r.code < 10 { out.push_byte('0') }
+                out.push_u64(r.code.to_u64())
+            }
+            24 => out.push_u64(r.size),
+            38 => out.push_bytes(r.kind),
+            51 => out.push_bytes(r.url),
+            65 => out.push_u64(r.redirects),
+            79 => out.push_i64(r.exit.to_i64()),
+            88 => if r.exit == 23 && r.why.is_empty() { out.push_str("Failed writing received data to disk/application") } else if r.exit == 22 && r.size > 0 { out.push_str("HTTP response code said error") } else { out.push_bytes(r.why.view_range(0, std.bytes.find_byte(r.why, 0, r.why.len(), '\n'))) },
+            97 => out.push_bytes(r.method),
+            104 => out.push_str(r.scheme),
+            111 => out.push_str(if r.code > 0 { "1.1" } else { "0" }),
+            124 => out.push_u64(r.head_size),
+            136 => out.push_u64(r.sent),
+            149 => out.push_u64(r.up),
+            161 => out.push_bytes(r.next),
+            174 => out.push_bytes(r.ip),
+            184 => out.push_u64(r.port.to_u64()),
+            196 => out.push_u64(r.connects),
+            209 => out.push_bytes(url),
+            213 => out.push_u64(number),
+            220 | 227 => {
+                kit.emit(out)
+                out.clear()
+                fd = if name.view_of() == b" stderr "[..] { 2 } else { 1 }
+            }
+            234 => {
+                let ms = now() - r.begun
+                out.push_u64(ms / 1000)
+                out.push_byte('.')
+                let part = text("")
+                part.push_u64(1000 + ms % 1000)
+                out.push_bytes(part.view_range(1, 4))
+                out.push_str("000")
+            }
+            245 => out.push_u64(r.size * 1000 / std.num.max(now() - r.begun, 1)),
+            260 => { if r.exit == 0 { break } }
+            _ => {
+                let line = text("unknown --write-out variable: '")
+                line.push_bytes(name.view_range(1, name.len() - 1))
+                line.push_byte('\'')
+                kit.complain(line)
+            }
+        }
+    }
+    let _ = try kit.write_all(fd, out)
+}
+
+fn Plan.trust(p: Plan) -> Trust needs { kit.Io } {
+    let given = if p.cacert is .Some(c) { c.clone() } else { std.os.env_bytes("CURL_CA_BUNDLE") ?? std.os.env_bytes("SSL_CERT_FILE") ?? text("/etc/ssl/certs/ca-certificates.crt") }
+    let why = text("error adding trust anchors from file: ")
+    why.push_bytes(given)
+    let d = read_file(given) ?? std.bytes.Bytes.new()
+    try {
+        let t = tls.TrustStore.from_pem(d)?
+        if t.len() > 0 { return Trust { store: .Some(t), why } }
+    } catch { _ => {} }
+    Trust { store: .None, why }
+}
+
+const MISSING: str = "URL using bad/illegal format or missing URL"
+
+fn run(args: kit.Args) -> i32 needs { kit.Io, Web } {
+    let p = read_plan(args.text())
+    if p.urls.is_empty() {
+        // Without any argument there is nothing to say but this.
+        let t = args.text()
+        if std.bytes.find_byte(t, 0, t.len(), 0) + 1 < t.len() { kit.complain(b"(2) no URL specified") }
+        kit.complain(b"try 'curl --help' for more information")
+        return 2
+    }
+    if p.head && p.body.is_some() && !p.query {
+        if !p.silent { let _ = try kit.write_all(2, b"Warning: You can only select one HTTP request method! You asked for both POST \nWarning: (-d, --data) and HEAD (-I, --head).\n") }
+        return 2
+    }
+    let line = Line { link: .None, place: std.bytes.Bytes.new(), ip: std.bytes.Bytes.new() }
+    let trust = Trust { store: .None, why: std.bytes.Bytes.new() }
+    let looked = false
+    // Some mistakes in an address end everything: 1 if a file name was wanted from it, 2 if data was to be added to it.
+    let halt = 0i32
+    let status = 0i32
+    for k in 0..p.urls.len() {
+        let given = p.urls[k].view_of()
+        let r = Report.new()
+        r.begun = now()
+        let out = Sink { path: .None, folders: p.folders }
+        try {
+            if p.glob { for c in given { if c == '{' || c == '}' || (c == '[' && find(given, b"://[").is_none()) { fail trouble(3, "this rebuild has no patterns in addresses; -g takes them as they are") } } }
+            if k < p.outputs.len() { if p.outputs[k] is .Some(path) { out.path = .Some(path.clone()) } else {
+                let u = try { Url.read(given, p.as_is)? } catch { BadUrl { code, why } => {
+                    let _ = why
+                    halt = 1
+                    fail Trouble { code, why: text(MISSING) }
+                } }
+                let end = u.path.len()
+                while end > 0 && u.path.byte(end - 1) == '/' { end -= 1 }
+                let from = if std.bytes.rfind_byte(u.path.view_range(0, end), '/') is .Some(i) { i + 1 } else { 0 }
+                out.path = .Some(if from >= end { text("curl_response") } else { copy_of(u.path.view_range(from, end)) })
+            } }
+            if p.query && p.body.is_some() && (try Url.read(given, p.as_is)).is_err() {
+                halt = 2
+                fail trouble(3, MISSING)
+            }
+            // Plain addresses can lead to secure ones.
+            if !looked && (p.follow || lowered(given).view_of().starts_with(b"https:")) {
+                trust = p.trust()
+                looked = true
+            }
+            fetch(p, given, trust, mut line, mut r, mut out)?
+            // An empty answer still makes a file.
+            if out.path.is_some() && r.size == 0 && r.code != 304 { if !out.open() { r.exit = 23 } }
+        } catch { Trouble { code, why } => {
+            r.exit = code
+            r.why = why.clone()
+            // What is left of an answer would be taken for the next one.
+            if r.sent > 0 || r.connects > 0 { line.drop() }
+        } }
+        out.close()
+        // The last one decides.
+        status = r.exit
+        if r.exit != 0 {
+            if (!p.silent || p.errors) && !r.why.is_empty() {
+                if halt == 1 { kit.complain(b"Failed to extract a filename from the URL to use for storage") }
+                let m = text("(")
+                m.push_i64(r.exit.to_i64())
+                m.push_str(") ")
+                if halt == 2 { m.push_str("Could not parse the URL, failed to set query") } else { m.push_bytes(r.why) }
+                kit.complain(m)
+            }
+        }
+        let shown = copy_of(given)
+        if p.query { if p.body is .Some(d) { if !d.is_empty() {
+            let ask = std.bytes.find_byte(given, 0, given.len(), '?')
+            if ask == given.len() { shown.push_byte('?') } else if ask + 1 < given.len() { shown.push_byte('&') }
+            shown.push_bytes(d)
+        } } }
+        if p.after is .Some(f) { r.show(f, shown, k) }
+        if halt > 0 { break }
+    }
+    let Line { link, place: _, ip: _ } = move line
+    if move link is .Some(k) { (move k).close() }
+    status
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } {
+    provide { kit.Sys, std.os.Libc, std.os.FdAtSys } {
+        kit.finish(run(kit.Args.load()).to_u8())
+        0
+    }
+}
+
+test "headers say how the body ends" {
+    let a = read_answer(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n", false)
+    assert a is .Some(x) && x.size == 12 && x.ending == .Size && x.closes
+    let b = read_answer(b"HTTP/1.1 200 OK\r\ntransfer-encoding: Chunked\r\n\r\n", false)
+    assert b is .Some(y) && y.ending == .Chunks && !y.closes
+    assert read_answer(b"SSH-2.0-x\r\n\r\n", false).is_none()
+}
+
+test "passwords are sent in base 64" {
+    let out = std.bytes.Bytes.new()
+    base64(b"me:pw", mut out)
+    assert out.view_of() == b"bWU6cHc="[..]
+}

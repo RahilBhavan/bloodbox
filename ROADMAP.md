@@ -20,6 +20,7 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 | `ls` | correct, not measured yet | | read folders ahead on several threads for `-R` |
 | `echo` | correct, not measured yet | | nothing left but process start |
 | `mkdir` | correct, not measured yet | | nothing left but process start |
+| `curl` | subset, correct for the options at the top of its source; not measured yet | | the progress meter; `bench.py` needs a server to measure against |
 
 ## What every tool can reuse
 
@@ -32,6 +33,8 @@ Order: `tools.csv`. Open tools get another turn after every tool has had one. Re
 - `kit/regex.blood` matches basic and extended regular expressions, for whole lines or places in them. `kit.Needle` finds a text, and `kit.Sieve` finds places by which bytes the first three may be. `kit.Inflater` undoes DEFLATE compression. `kit.Few` is a list that stays off the heap while it is short.
 - `kit.Zone` reads time zones, `kit.Moment.put` writes dates in the formats of `date`, and `kit.compare_versions` orders names by the numbers in them.
 - `kit.Mode` reads file modes as `chmod` does and says which bits they mention.
+- Blood's own packages can be used: a tool names them in `package.blood`, `workspace.blood` grants what they need, `package.lock` pins them, and `./dev setup` fetches them.
+- `cases/curl_server.py` is a web server for checks that need one.
 - `READS_ONLY = True` in `cases/NAME.py` lets the harness run several cases at once, for tools that change nothing. `PREPARE` adds files to the folder that all cases share.
 - A mapped output file would be faster than writing, but a full disk would crash the program.
 - `bench.py` refuses to measure on a busy machine. A last argument `<{text}` in `BENCH` is standard input.

@@ -8,15 +8,20 @@ need() { [[ $name =~ ^[a-z][a-z0-9_]*$ ]] || { echo "usage: ./dev $cmd NAME"; ex
 blood() {
   mkdir -p .blood
   podman run --rm --network none --cap-drop=all --security-opt no-new-privileges --memory 4g --cpus 6 \
-    -e BLOOD_OFFLINE=1 -v "$PWD/workspace.blood:/work/workspace.blood:ro" -v "$PWD/kit:/work/kit:ro" \
-    -v "$PWD/tools:/work/tools:ro" -v "$PWD/.blood:/work/.blood" -v "$PWD/bin:/out" "$image" blood "$@"
+    -e BLOOD_OFFLINE=1 -v "$PWD/workspace.blood:/work/workspace.blood:ro" -v "$PWD/package.lock:/work/package.lock:ro" -v "$PWD/kit:/work/kit:ro" \
+    -v "$PWD/tools:/work/tools:ro" -v "$PWD/.blood:/work/.blood" -v "$PWD/.toolchain/cache:/root/.cache/blood" -v "$PWD/bin:/out" "$image" blood "$@"
 }
 mkdir -p bin
 case $cmd in
   setup) mkdir -p .toolchain; archive=blood-0.0.21-linux-x86_64.tar.gz
          [ -f ".toolchain/$archive" ] || curl -fsSL --proto '=https' --retry 3 -o ".toolchain/$archive" \
            "https://github.com/anomalyco/blood/releases/download/v0.0.21/$archive"
-         podman build -t "$image" -f toolchain/Containerfile .toolchain ;;  # the build verifies the SHA-256
+         podman build -t "$image" -f toolchain/Containerfile .toolchain   # the build verifies the SHA-256
+         # Blood's own packages that tools use. package.lock pins their contents, and later builds have no network.
+         mkdir -p .toolchain/cache
+         podman run --rm --cap-drop=all --security-opt no-new-privileges -v "$PWD/workspace.blood:/work/workspace.blood:ro" \
+           -v "$PWD/package.lock:/work/package.lock:ro" -v "$PWD/kit:/work/kit:ro" -v "$PWD/tools:/work/tools:ro" \
+           -v "$PWD/.toolchain/cache:/root/.cache/blood" "$image" blood pkg fetch ;;
   bench) need; python3 -I bench/bench.py "$name" ;;
   table) python3 -I bench/table.py ;;
   originals) podman build -t bloodbox-originals -f toolchain/Originals toolchain ;;

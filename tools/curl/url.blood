@@ -1,0 +1,215 @@
+/// Addresses: `http://user:password@host:port/path?query#fragment`.
+namespace curl
+
+struct Url {
+    secure: bool = false
+    user: Option<std.bytes.Bytes> = .None
+    host: std.bytes.Bytes
+    port: u16 = 80
+    /// Whether the address names a port that isn't the usual one.
+    odd_port: bool = false
+    path: std.bytes.Bytes
+    query: Option<std.bytes.Bytes> = .None
+    fragment: Option<std.bytes.Bytes> = .None
+}
+
+/// Something is wrong with an address: the exit code and what is said about it.
+struct BadUrl { code: i32, why: std.bytes.Bytes }
+
+fn text(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+/// Where `what` begins in `t`.
+fn find(t: [u8], what: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while at + what.len() <= t.len() {
+        let k = std.bytes.find_byte(t, at, t.len(), what[0])
+        if k + what.len() > t.len() { return .None }
+        if t[k..k + what.len()] == what { return .Some(k) }
+        at = k + 1
+    }
+    .None
+}
+
+fn copy_of(t: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(t.len())
+    b.push_bytes(t)
+    b
+}
+
+fn lowered(t: [u8]) -> std.bytes.Bytes {
+    let b = copy_of(t)
+    for k in 0..b.len() { if b.byte(k) >= 'A' && b.byte(k) <= 'Z' { b.set(k, b.byte(k) + 32) } }
+    b
+}
+
+fn hex(c: u8) -> u8 { if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 16 } }
+
+/// Undoes `%41`.
+fn decoded(t: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < t.len() {
+        if t[k] == '%' && k + 2 < t.len() && hex(t[k + 1]) < 16 && hex(t[k + 2]) < 16 {
+            b.push_byte(hex(t[k + 1]) * 16 + hex(t[k + 2]))
+            k += 3
+            continue
+        }
+        b.push_byte(t[k])
+        k += 1
+    }
+    b
+}
+
+fn bad(code: i32, why: str) -> BadUrl { BadUrl { code, why: text(why) } }
+
+fn Url.read(t: [u8], as_is: bool) -> Url fails { BadUrl } {
+    let u = Url { host: std.bytes.Bytes.new(), path: std.bytes.Bytes.new() }
+    let rest = t
+    // One slash or three will do as well.
+    let mark = find(t, b":/")
+    if mark is .Some(k) { if std.bytes.find_byte(t, 0, k, '/') == k && std.bytes.find_byte(t, 0, k, '?') == k && std.bytes.find_byte(t, 0, k, '@') == k {
+        let scheme = lowered(t[..k])
+        if scheme.view_of() == b"https"[..] { u.secure = true } else if scheme.view_of() != b"http"[..] {
+            let why = text("Protocol \"")
+            why.push_bytes(scheme)
+            why.push_str("\" not supported")
+            fail BadUrl { code: 1, why }
+        }
+        rest = t[k + 1..]
+        for _ in 0..3u64 { if rest.len() > 0 && rest[0] == '/' { rest = rest[1..] } }
+    } }
+    u.port = if u.secure { 443 } else { 80 }
+    let end: u64 = 0
+    while end < rest.len() && rest[end] != '/' && rest[end] != '?' && rest[end] != '#' { end += 1 }
+    let place = rest[..end]
+    let tail = rest[end..]
+    if place.starts_with(b"@") { fail bad(3, "URL using bad/illegal format or missing URL") }
+    if std.bytes.rfind_byte(place, '@') is .Some(k) {
+        u.user = .Some(decoded(place[..k]))
+        if std.bytes.find_byte(place, 0, k, ':') == k {
+            let v = decoded(place[..k])
+            v.push_byte(':')
+            u.user = .Some(v)
+        }
+        place = place[k + 1..]
+    }
+    if place.is_empty() { fail bad(3, "URL rejected: No host present") }
+    let name = place
+    if place.len() > 0 && place[0] == '[' {
+        let close = std.bytes.find_byte(place, 0, place.len(), ']')
+        if close == place.len() { fail bad(3, "URL rejected: Bad IPv6 address") }
+        name = place[..close + 1]
+    } else if std.bytes.rfind_byte(place, ':') is .Some(k) { name = place[..k] }
+    if name.len() < place.len() {
+        let digits = place[name.len() + 1..]
+        let n: u32 = 0
+        for c in digits {
+            if c < '0' || c > '9' || n > 65535 { fail bad(3, "URL rejected: Port number was not a decimal number between 0 and 65535") }
+            n = n * 10 + (c - '0').to_u32()
+        }
+        if n > 65535 { fail bad(3, "URL rejected: Port number was not a decimal number between 0 and 65535") }
+        if !digits.is_empty() {
+            u.odd_port = n != u.port.to_u32()
+            u.port = n.to_u16()
+        }
+    }
+    if name.is_empty() { fail bad(3, "URL rejected: No host part in the URL") }
+    u.host = decoded(name)
+    for c in u.host.view_of() { if c <= ' ' || c == 127 { fail bad(3, "URL rejected: Bad hostname") } }
+    let hash = std.bytes.find_byte(tail, 0, tail.len(), '#')
+    for k in 0..tail.len() { if tail[k] <= ' ' || tail[k] == 127 { fail bad(3, if k > hash { "URL rejected: Bad fragment" } else if k > std.bytes.find_byte(tail, 0, tail.len(), '?') { "URL rejected: Bad query" } else { "URL rejected: Bad path" }) } }
+    if hash < tail.len() { u.fragment = .Some(copy_of(tail[hash + 1..])) }
+    let ask = std.bytes.find_byte(tail, 0, hash, '?')
+    if ask < hash { u.query = .Some(copy_of(tail[ask + 1..hash])) }
+    u.path = if as_is { copy_of(tail[..ask]) } else { straight(tail[..ask]) }
+    if u.path.is_empty() { u.path.push_byte('/') }
+    u
+}
+
+/// A path without `.` and `..`.
+fn straight(t: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < t.len() {
+        // Each round takes a slash and the name after it.
+        let end = std.bytes.find_byte(t, at + 1, t.len(), '/')
+        let part = t[at..end]
+        let last = end == t.len()
+        if part == b"/."[..] { if last { out.push_byte('/') } } else if part == b"/.."[..] {
+            out.truncate(if std.bytes.rfind_byte(out, '/') is .Some(k) { k } else { 0 })
+            if last { out.push_byte('/') }
+        } else { out.push_bytes(part) }
+        at = end
+    }
+    out
+}
+
+/// The address with everything written out.
+fn Url.whole(u: Url) -> std.bytes.Bytes {
+    let b = text(if u.secure { "https://" } else { "http://" })
+    b.push_bytes(u.place())
+    b.push_bytes(u.target())
+    if u.fragment is .Some(f) {
+        b.push_byte('#')
+        b.push_bytes(f)
+    }
+    b
+}
+
+/// The host, and the port if it isn't the usual one.
+fn Url.place(u: Url) -> std.bytes.Bytes {
+    let b = u.host.clone()
+    if u.odd_port {
+        b.push_byte(':')
+        b.push_u64(u.port.to_u64())
+    }
+    b
+}
+
+/// What is asked for on the host.
+fn Url.target(u: Url) -> std.bytes.Bytes {
+    let b = u.path.clone()
+    if u.query is .Some(q) {
+        b.push_byte('?')
+        b.push_bytes(q)
+    }
+    b
+}
+
+/// Where a `Location` header leads from here.
+fn Url.follow(u: Url, to: [u8]) -> Url fails { BadUrl } {
+    let colon = std.bytes.find_byte(to, 0, to.len(), ':')
+    let slash = std.bytes.find_byte(to, 0, to.len(), '/')
+    if colon < slash && colon + 2 < to.len() && to[colon + 1] == '/' { return Url.read(to, false)? }
+    let b = text(if u.secure { "https:" } else { "http:" })
+    if to.starts_with(b"//") { b.push_bytes(to) } else {
+        b.push_str("//")
+        b.push_bytes(u.place())
+        if to.starts_with(b"/") { b.push_bytes(to) } else if to.starts_with(b"?") {
+            b.push_bytes(u.path)
+            b.push_bytes(to)
+        } else if to.starts_with(b"#") {
+            b.push_bytes(u.target())
+            b.push_bytes(to)
+        } else {
+            let cut = if std.bytes.rfind_byte(u.path, '/') is .Some(k) { k + 1 } else { 0 }
+            b.push_bytes(u.path.view_range(0, cut))
+            b.push_bytes(to)
+        }
+    }
+    Url.read(b, false)?
+}
+
+test "addresses are taken apart" {
+    let u = Url.read(b"HTTP://a:b%40@h.x:81/p/../q?z#f", false)?
+    assert u.host.view_of() == b"h.x"[..]
+    assert u.port == 81
+    assert u.target().view_of() == b"/q?z"[..]
+    assert (u.user ?? text("")).view_of() == b"a:b@"[..]
+    assert u.follow(b"r/s")?.whole().view_of() == b"http://h.x:81/r/s"[..]
+    assert u.follow(b"https://y/")?.port == 443
+}

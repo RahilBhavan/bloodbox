@@ -1,0 +1,241 @@
+/// A connection to a server, plain or with TLS.
+namespace curl
+
+enum Link { Plain { fd: std.os.Fd }, Secure { stream: tls.io.Stream } }
+
+/// Why something didn't work: the exit code and what is said about it.
+struct Trouble { code: i32, why: std.bytes.Bytes }
+
+/// When to give up, in milliseconds of the clock that never goes back. 0 is never.
+@derive(Copy)
+struct Limits { begun: u64, connect: u64 = 0, all: u64 = 0 }
+
+fn now() -> u64 needs { kit.Sys } {
+    let t: [i64; 2] = [0; 2]
+    let _ = kit.Sys.clock_gettime(1, mut t)
+    t[0].to_u64() * 1000 + t[1].to_u64() / 1000000
+}
+
+fn trouble(code: i32, why: str) -> Trouble { Trouble { code, why: text(why) } }
+
+/// Milliseconds that are left until `end`. -1 if there is no end.
+fn left(end: u64) -> i32 needs { kit.Sys } {
+    if end == 0 { return -1 }
+    let t = now()
+    if t >= end { 0 } else { std.num.min(end - t, 0x7FFFFFFF).to_i32() }
+}
+
+/// Waits until `fd` can be read or written. False if time ran out.
+fn wait_for(fd: i32, write: bool, end: u64) -> bool needs { kit.Sys } {
+    loop {
+        let e = [fd.to_u64() | (if write { 4u64 } else { 1 }) << 32]
+        let ms = left(end)
+        let got = kit.Sys.poll(mut e, ms)
+        if got > 0 { return true }
+        if got == 0 { return false }
+    }
+}
+
+fn number_of(fd: std.os.Fd) -> i32 { fd.borrow().raw_fd() }
+
+/// Who may vouch for servers, or why nobody can.
+struct Trust { store: Option<tls.TrustStore>, why: std.bytes.Bytes }
+
+/// Connects to `u`. `ip` becomes the address that answered.
+fn dial(u: Url, trust: Trust, lim: Limits, mut ip: std.bytes.Bytes) -> Link needs { kit.Io, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } fails { Trouble } {
+    let host = u.host.clone()
+    if host.len() > 2 && host.byte(0) == '[' { host = copy_of(host.view_range(1, host.len() - 1)) }
+    let name = try { host.to_str()? } catch { _ => fail trouble(3, "URL rejected: Bad hostname") }
+    let found = try { std.sys.Dns.resolve(name)? } catch { _ => {
+        let why = text("Could not resolve host: ")
+        why.push_bytes(host)
+        fail Trouble { code: 6, why }
+    } }
+    let end = if lim.connect > 0 && (lim.all == 0 || lim.connect < lim.all) { lim.connect } else { lim.all }
+    for a in found {
+        let address = try { std.sys.IpAddr.parse(a)? } catch { _ => continue }
+        let to = match address {
+            .V4(ip) => std.sys.SocketAddr.V4 { ip, port: u.port },
+            .V6(ip) => std.sys.SocketAddr.V6 { ip, port: u.port },
+        }
+        let ms = left(end)
+        let limit: Option<std.os.Timespec> = if ms < 0 { .None } else { .Some(std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: (ms % 1000).to_i64() * 1000000 }) }
+        let fd = try { std.sys.Net.connect(to, limit)? } catch { _ => {
+            if left(end) == 0 {
+                let why = text("Connection timed out after ")
+                why.push_u64(now() - lim.begun)
+                why.push_str(" milliseconds")
+                fail Trouble { code: 28, why }
+            }
+            continue
+        } }
+        ip = text(a)
+        try { std.sys.Net.set_nonblocking(fd, true)? } catch { _ => {} }
+        if !u.secure { return .Plain { fd: move fd } }
+        return greet(name, trust, move fd, lim, end)?
+    }
+    let why = text("Failed to connect to ")
+    why.push_bytes(u.host)
+    why.push_byte(':')
+    why.push_u64(u.port.to_u64())
+    why.push_str(" after ")
+    why.push_u64(now() - lim.begun)
+    why.push_str(" ms: Could not connect to server")
+    fail Trouble { code: 7, why }
+}
+
+const DISTRUST: str = "\nMore details here: https://curl.se/docs/sslcerts.html\n\ncurl failed to verify the legitimacy of the server and therefore could not\nestablish a secure connection to it. To learn more about this situation and\nhow to fix it, please visit the webpage mentioned above."
+
+/// Starts TLS.
+fn greet(name: str, trust: Trust, move fd: std.os.Fd, lim: Limits, end: u64) -> Link needs { kit.Io, std.sys.Net, std.sys.Random, std.sys.Clock } fails { Trouble } {
+    let raw = number_of(fd)
+    let who = try { tls.ServerName.parse(name)? } catch { _ => {
+        std.sys.Net.close_quiet(move fd)
+        fail trouble(3, "URL rejected: Bad hostname")
+    } }
+    let bytes = try { std.sys.Random.bytes(32)? } catch { _ => {
+        std.sys.Net.close_quiet(move fd)
+        fail trouble(35, "no randomness")
+    } }
+    let seed: [u8; 32] = [0; 32]
+    for k in 0..32u64 { seed[k] = bytes[k] }
+    let roots = if trust.store is .Some(t) { t.clone() } else {
+        std.sys.Net.close_quiet(move fd)
+        fail Trouble { code: 77, why: trust.why.clone() }
+    }
+    let hs = tls.io.Handshake.client_manual(tls.ClientConfig { server_name: who, roots, alpn: ["http/1.1"] }, move fd, seed, std.sys.Clock.wall())
+    loop {
+        let step = try { (move hs).advance()? } catch { e => fail refused(e) }
+        match step {
+            .Open { stream } => return .Secure { stream: move stream },
+            .Waiting { hs: next } => {
+                hs = move next
+                if !wait_for(raw, hs.wants_write(), end) {
+                    (move hs).close()
+                    let why = text("SSL connection timeout")
+                    fail Trouble { code: 28, why }
+                }
+            }
+        }
+    }
+}
+
+/// What a failed handshake means.
+fn refused(e: tls.Error) -> Trouble {
+    match e {
+        .Cert { fault, .. } => {
+            let b = text("SSL certificate OpenSSL verify result: ")
+            b.push_str(match fault {
+                .UnknownIssuer => "unable to get local issuer certificate (20)",
+                .Expired => "certificate has expired (10)",
+                .NotYetValid => "certificate is not yet valid (9)",
+                .NameMismatch => "hostname mismatch (62)",
+                _ => "certificate rejected",
+            })
+            b.push_str(DISTRUST)
+            Trouble { code: 60, why: b }
+        }
+        .Alert { .. } => trouble(35, "TLS connect error: the server refused"),
+        .Truncated { .. } | .Io { .. } => trouble(35, "TLS connect error: the connection was closed"),
+        .Protocol { .. } => trouble(35, "TLS connect error: the server doesn't speak TLS 1.3"),
+    }
+}
+
+/// Sends all of `d`. The link is gone if that fails.
+fn Link.send(move l: Link, d: [u8], lim: Limits) -> Link needs { kit.Io, std.sys.Net } fails { Trouble } {
+    match move l {
+        .Plain { fd } => {
+            let raw = number_of(fd)
+            let at: u64 = 0
+            while at < d.len() {
+                try { at += std.sys.Net.send_vectored2(fd, d[at..], d[..0])? } catch { std.sys.IoError { kind, .. } => {
+                    if kind == .WouldBlock { if wait_for(raw, true, lim.all) { continue } }
+                    // The server may have answered already, so reading goes on.
+                    if kind != .WouldBlock { return .Plain { fd: move fd } }
+                    std.sys.Net.close_quiet(move fd)
+                    fail late(lim, 0)
+                } }
+            }
+            .Plain { fd: move fd }
+        }
+        .Secure { stream } => {
+            let s = move stream
+            let raw = s.borrow_fd().raw_fd()
+            let at: u64 = 0
+            while at < d.len() || s.wants_write() {
+                let (next, flow) = (move s).write(d[at..std.num.min(at + 65536, d.len())])
+                s = move next
+                match flow {
+                    .Moved { n } => { at += n }
+                    .Blocked => {}
+                    _ => return .Secure { stream: move s },
+                }
+                if s.wants_write() {
+                    if !wait_for(raw, true, lim.all) {
+                        (move s).close()
+                        fail late(lim, 0)
+                    }
+                    if at == d.len() { let _ = s.flush() }
+                }
+            }
+            .Secure { stream: move s }
+        }
+    }
+}
+
+fn late(lim: Limits, got: u64) -> Trouble needs { kit.Sys } {
+    let why = text("Operation timed out after ")
+    why.push_u64(now() - lim.begun)
+    why.push_str(" milliseconds with ")
+    why.push_u64(got)
+    why.push_str(" bytes received")
+    Trouble { code: 28, why }
+}
+
+/// What `take` brought: something, the end, a broken connection, or no time left.
+@derive(Eq, Copy)
+enum Got { Some, End, Broken, Late }
+
+/// Appends what the server sends next to `into`.
+fn Link.take(move l: Link, mut into: std.bytes.Bytes, lim: Limits) -> (Link, Got) needs { kit.Io, std.sys.Net } {
+    match move l {
+        .Plain { fd } => {
+            let raw = number_of(fd)
+            loop {
+                let old = into.len()
+                into.resize(old + 65536, 0)
+                let n: i64 = -1
+                try { n = kit.read(raw, mut into.slice_mut(old, old + 65536))?.to_i64() } catch { std.os.Errno { code } => { if code != 11 { n = -2 } } }
+                into.truncate(old + (if n > 0 { n.to_u64() } else { 0 }))
+                if n > 0 { return (.Plain { fd: move fd }, .Some) }
+                if n == 0 { return (.Plain { fd: move fd }, .End) }
+                if n == -2 { return (.Plain { fd: move fd }, .Broken) }
+                if !wait_for(raw, false, lim.all) { return (.Plain { fd: move fd }, .Late) }
+            }
+        }
+        .Secure { stream } => {
+            let s = move stream
+            let raw = s.borrow_fd().raw_fd()
+            loop {
+                let (next, flow) = (move s).read(mut into)
+                s = move next
+                match flow {
+                    .Moved { .. } => return (.Secure { stream: move s }, .Some),
+                    .Ended => return (.Secure { stream: move s }, .End),
+                    .Failed { .. } => return (.Secure { stream: move s }, .Broken),
+                    .Blocked => {}
+                }
+                if !wait_for(raw, s.wants_write(), lim.all) { return (.Secure { stream: move s }, .Late) }
+            }
+        }
+    }
+}
+
+fn Link.close(move l: Link) needs { std.sys.Net } {
+    match move l {
+        .Plain { fd } => std.sys.Net.close_quiet(move fd),
+        .Secure { stream } => {
+            let _ = (move stream).shutdown_write().close()
+        }
+    }
+}
